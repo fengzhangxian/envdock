@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>EnvDock</title>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#14362f"/>
+  <path d="M15 28v15l17 9 17-9V28" stroke="#e9f6ee" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m23 36 9 5 9-5V24l-9-5-9 5z" fill="#9ee4bd"/>
+  <path d="m23 24 9 5 9-5M32 29v12" stroke="#14362f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 11v4" stroke="#9ee4bd" stroke-width="2.5" stroke-linecap="round"/>
+</svg>

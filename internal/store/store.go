@@ -1,0 +1,256 @@
+// Package store persists EnvDock records, credentials and audit entries locally.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound      = sql.ErrNoRows
+	ErrConflict      = errors.New("backup record already exists")
+	ErrInvalidRecord = errors.New("record requires nonblank kind and ID and valid UTF-8 JSON data")
+)
+
+// Record.Data is public metadata. Put credentials only in Secret, never in Data.
+// Secret is write-only here; callers must use Reveal to read it.
+type Record struct {
+	Kind       string          `json:"kind"`
+	ID         string          `json:"id"`
+	Data       json.RawMessage `json:"data"`
+	Secret     string          `json:"secret,omitempty"`
+	KeepSecret bool            `json:"keepSecret,omitempty"`
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+const schema = `
+CREATE TABLE records (
+	kind TEXT NOT NULL,
+	id TEXT NOT NULL,
+	data BLOB NOT NULL,
+	secret BLOB,
+	PRIMARY KEY (kind, id)
+) WITHOUT ROWID;
+CREATE TABLE audit_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	at INTEGER NOT NULL,
+	action TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	result TEXT NOT NULL,
+	details BLOB NOT NULL
+);
+CREATE INDEX audit_log_order ON audit_log(at DESC, id DESC);
+PRAGMA user_version = 1;
+`
+
+const auditPolicySchema = `
+CREATE TABLE audit_policy (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	days INTEGER NOT NULL CHECK (days > 0),
+	max_entries INTEGER NOT NULL CHECK (max_entries > 0),
+	entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
+);
+CREATE TRIGGER audit_count_insert AFTER INSERT ON audit_log BEGIN
+	UPDATE audit_policy SET entry_count = entry_count + 1 WHERE id = 1;
+END;
+CREATE TRIGGER audit_count_delete AFTER DELETE ON audit_log BEGIN
+	UPDATE audit_policy SET entry_count = entry_count - 1 WHERE id = 1;
+END;
+PRAGMA user_version = 2;
+`
+
+// Open creates or opens envdock.db in dir.
+func Open(dir string) (*Store, error) {
+	if dir == "" {
+		return nil, errors.New("store directory is required")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.ToSlash(filepath.Join(dir, "envdock.db"))
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path // SQLite file URI for a Windows drive path.
+	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(5000)&_txlock=immediate"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	store := &Store{db: db}
+	if err := store.initialize(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize store: %w", err)
+	}
+	return store, nil
+}
+
+func (s *Store) initialize(ctx context.Context) error {
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		var version int
+		if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+			return err
+		}
+		switch version {
+		case 0:
+			if _, err := tx.ExecContext(ctx, schema); err != nil {
+				return err
+			}
+			fallthrough
+		case 1:
+			if _, err := tx.ExecContext(ctx, auditPolicySchema); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO audit_policy (id, days, max_entries, entry_count)
+				VALUES (1, ?, ?, (SELECT COUNT(*) FROM audit_log))`, DefaultAuditDays, DefaultAuditMax); err != nil {
+				return err
+			}
+		case 2:
+		default:
+			return fmt.Errorf("unsupported store schema version %d", version)
+		}
+		return prune(ctx, tx, time.Now())
+	})
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := run(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func validKey(value string) bool {
+	return utf8.ValidString(value) && strings.TrimSpace(value) != "" && !strings.ContainsRune(value, '\x00')
+}
+
+func validRecord(kind, id string, data json.RawMessage) bool {
+	return validKey(kind) && validKey(id) && utf8.Valid(data) && json.Valid(data)
+}
+
+func (s *Store) List(ctx context.Context, kind string) ([]Record, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, data FROM records WHERE kind = ? ORDER BY id`, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	records := make([]Record, 0)
+	for rows.Next() {
+		record := Record{Kind: kind}
+		if err := rows.Scan(&record.ID, &record.Data); err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+func (s *Store) Get(ctx context.Context, kind, id string) (Record, error) {
+	record := Record{Kind: kind, ID: id}
+	if err := s.db.QueryRowContext(ctx, `SELECT data FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&record.Data); err != nil {
+		return Record{}, err
+	}
+	return record, nil
+}
+
+// Put upserts by (kind, id). An empty Secret clears the stored credential
+// unless KeepSecret is true; a new record with KeepSecret has no credential.
+func (s *Store) Put(ctx context.Context, record Record) error {
+	return putRecord(ctx, s.db, record)
+}
+
+// PutBatch applies Put semantics to each record in order, atomically.
+func (s *Store) PutBatch(ctx context.Context, records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		for _, record := range records {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := putRecord(ctx, tx, record); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type recordWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func putRecord(ctx context.Context, writer recordWriter, record Record) error {
+	if !validRecord(record.Kind, record.ID, record.Data) {
+		return ErrInvalidRecord
+	}
+	if record.KeepSecret && record.Secret != "" {
+		return errors.New("keepSecret and secret are mutually exclusive")
+	}
+	plaintext := []byte(record.Secret)
+	defer clear(plaintext)
+	ciphertext, err := protectSecret(plaintext)
+	if err != nil {
+		return err
+	}
+	_, err = writer.ExecContext(ctx, `INSERT INTO records (kind, id, data, secret) VALUES (?, ?, ?, ?)
+		ON CONFLICT(kind, id) DO UPDATE SET data = excluded.data,
+		secret = CASE WHEN ? THEN records.secret ELSE excluded.secret END`,
+		record.Kind, record.ID, []byte(record.Data), ciphertext, record.KeepSecret)
+	return err
+}
+
+func (s *Store) Reveal(ctx context.Context, kind, id string) (string, error) {
+	var ciphertext []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT secret FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&ciphertext); err != nil {
+		return "", err
+	}
+	plaintext, err := unprotectSecret(ciphertext)
+	defer clear(plaintext)
+	return string(plaintext), err
+}
+
+// Delete atomically removes the given IDs. Missing IDs are ignored.
+func (s *Store) Delete(ctx context.Context, kind string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE kind = ? AND id = ?`, kind, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

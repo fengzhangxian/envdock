@@ -1,0 +1,134 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+const (
+	DefaultAuditDays = 30
+	DefaultAuditMax  = 10_000
+	defaultLogPage   = 100
+	auditDayMillis   = int64(24 * time.Hour / time.Millisecond)
+	auditCutoffSQL   = `? - (SELECT days FROM audit_policy WHERE id = 1) * ?`
+)
+
+// Entry is structured audit data. Callers must supply only allowlisted, redacted
+// details and safe labels. Never forward raw records, environment values or errors.
+// ID is assigned by SQLite. A zero Time uses the current UTC time.
+type Entry struct {
+	ID       int64             `json:"id"`
+	Time     time.Time         `json:"time"`
+	Action   string            `json:"action"`
+	Kind     string            `json:"kind,omitempty"`
+	TargetID string            `json:"targetId,omitempty"`
+	Result   string            `json:"result,omitempty"`
+	Details  map[string]string `json:"details,omitempty"`
+}
+
+// Audit inserts an entry and enforces the stored retention policy in one transaction.
+func (s *Store) Audit(ctx context.Context, entry Entry) error {
+	if !validKey(entry.Action) {
+		return errors.New("audit action is required")
+	}
+	now := time.Now()
+	if entry.Time.IsZero() {
+		entry.Time = now
+	}
+	if entry.Time.After(now) {
+		return errors.New("audit time cannot be in the future")
+	}
+	details, err := json.Marshal(entry.Details)
+	if err != nil {
+		return err
+	}
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, action, kind, target_id, result, details)
+			VALUES (?, ?, ?, ?, ?, ?)`, entry.Time.UnixMilli(), entry.Action, entry.Kind, entry.TargetID, entry.Result, details); err != nil {
+			return err
+		}
+		return prune(ctx, tx, now)
+	})
+}
+
+// Logs returns newest entries first, using ID to break timestamp ties.
+// A zero limit requests the default page size.
+func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
+	if limit < 0 || offset < 0 {
+		return nil, errors.New("log limit and offset cannot be negative")
+	}
+	if limit == 0 {
+		limit = defaultLogPage
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, at, action, kind, target_id, result, details
+		FROM audit_log WHERE at >= (`+auditCutoffSQL+`) ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`,
+		time.Now().UnixMilli(), auditDayMillis, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entries := make([]Entry, 0)
+	for rows.Next() {
+		var entry Entry
+		var at int64
+		var details []byte
+		if err := rows.Scan(&entry.ID, &at, &entry.Action, &entry.Kind, &entry.TargetID, &entry.Result, &details); err != nil {
+			return nil, err
+		}
+		entry.Time = time.UnixMilli(at).UTC()
+		if err := json.Unmarshal(details, &entry.Details); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (s *Store) ClearLogs(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM audit_log`)
+	return err
+}
+
+// Prune stores and immediately applies the supplied retention bounds atomically.
+// Zero resets that bound to its default; negative bounds are invalid.
+func (s *Store) Prune(ctx context.Context, days, max int) error {
+	if days < 0 || max < 0 {
+		return errors.New("audit retention bounds cannot be negative")
+	}
+	if days == 0 {
+		days = DefaultAuditDays
+	}
+	if max == 0 {
+		max = DefaultAuditMax
+	}
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE audit_policy SET days = ?, max_entries = ? WHERE id = 1`, days, max); err != nil {
+			return err
+		}
+		return prune(ctx, tx, time.Now())
+	})
+}
+
+func prune(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE at < (`+auditCutoffSQL+`)`, now.UnixMilli(), auditDayMillis); err != nil {
+		return err
+	}
+	// The count is maintained by SQLite triggers; the index retrieves only the
+	// oldest excess entries, without counting or skipping retained entries.
+	var excess int64
+	if err := tx.QueryRowContext(ctx, `SELECT entry_count - max_entries FROM audit_policy WHERE id = 1`).Scan(&excess); err != nil {
+		return err
+	}
+	if excess <= 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE id IN
+		(SELECT id FROM audit_log ORDER BY at ASC, id ASC LIMIT ?)`, excess)
+	return err
+}

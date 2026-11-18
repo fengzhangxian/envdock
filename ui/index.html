@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>环境坞 · EnvDock</title>
+  <link rel="icon" href="./envdock.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到工作区</a>
+  <aside class="rail">
+    <header class="brand">
+      <img src="./envdock.svg" width="40" height="40" alt="">
+      <div><strong>环境坞</strong><span>EnvDock</span></div>
+    </header>
+    <nav aria-label="工作区导航" id="nav">
+      <div class="nav-group"><p>环境</p>
+        <button type="button" class="nav-link" data-page="middleware" aria-current="page"><span aria-hidden="true">01</span>中间件</button>
+        <button type="button" class="nav-link" data-page="config"><span aria-hidden="true">02</span>环境配置</button>
+        <button type="button" class="nav-link" data-page="env"><span aria-hidden="true">03</span>环境变量</button>
+      </div>
+      <div class="nav-group"><p>工作区</p>
+        <button type="button" class="nav-link" data-page="favorite"><span aria-hidden="true">04</span>收藏</button>
+        <button type="button" class="nav-link" data-page="mcp"><span aria-hidden="true">05</span>MCP</button>
+      </div>
+      <div class="nav-group"><p>应用</p>
+        <button type="button" class="nav-link" data-page="audit"><span aria-hidden="true">06</span>审计日志</button>
+        <button type="button" class="nav-link" data-page="backup"><span aria-hidden="true">07</span>备份</button>
+        <button type="button" class="nav-link" data-page="settings"><span aria-hidden="true">08</span>设置</button>
+      </div>
+    </nav>
+    <div class="host-status" role="status" id="host-status" data-state="waiting">正在连接本地应用</div>
+  </aside>
+  <main id="main" tabindex="-1">
+    <div class="workspace">
+      <header class="page-header">
+        <div><h1 id="page-title" tabindex="-1">中间件</h1><p id="page-description">检测本机实例，登记后可批量启停并保存为场景。</p></div>
+        <div class="actions" id="page-actions"></div>
+      </header>
+      <div id="feedback" class="feedback" hidden></div>
+      <section id="view" aria-label="当前工作区" aria-busy="true">
+        <div class="panel skeleton" role="status">正在读取中间件…</div>
+      </section>
+      <noscript>环境坞需要 JavaScript 才能连接本地应用。</noscript>
+    </div>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form" autocomplete="off">
+      <header class="dialog-header"><h2 id="dialog-title"></h2></header>
+      <div id="dialog-body" class="dialog-body"></div>
+      <p id="dialog-error" class="feedback" role="alert" hidden></p>
+      <footer class="dialog-footer actions">
+        <button type="button" id="dialog-cancel">取消</button>
+        <button type="submit" id="dialog-submit" class="primary">保存</button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

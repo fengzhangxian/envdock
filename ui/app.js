@@ -1,0 +1,171 @@
+import { button, empty, h, makeDialog } from './components.js';
+import { environmentPages } from './environment.js';
+import { workspacePages, applyAppearance } from './workspace.js';
+
+const pages = { ...environmentPages, ...workspacePages };
+const byId = (id) => document.getElementById(id);
+const view = byId('view');
+const title = byId('page-title');
+const pageActions = byId('page-actions');
+const feedback = byId('feedback');
+const connection = byId('host-status');
+const prompt = makeDialog();
+const stateByPage = Object.create(null);
+let current;
+let globalBusy = false;
+let appearanceVisited = false;
+
+function setConnection(state) {
+  if (connection.dataset.state === state) return;
+  connection.dataset.state = state;
+  connection.textContent = { waiting: '正在连接本地应用', connected: '本地应用已连接', offline: '本地应用未连接' }[state];
+}
+
+async function call(action, payload = {}) {
+  if (typeof window.envdockCall !== 'function') {
+    setConnection('offline');
+    throw new Error('未检测到 EnvDock 本地接口，请在桌面应用中打开此页面。');
+  }
+  const result = await window.envdockCall(action, payload);
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    throw new Error('本地接口返回了无效响应，请检查应用版本。');
+  }
+  setConnection('connected');
+  return result;
+}
+
+function notify(message = '', error = false) {
+  feedback.hidden = !message;
+  feedback.dataset.state = error ? 'error' : 'success';
+  feedback.setAttribute('role', error ? 'alert' : 'status');
+  feedback.textContent = message;
+}
+
+function selection(sets, name, items, key = 'id') {
+  const valid = new Set(items.map((item) => String(item[key])));
+  const values = new Set([...(sets[name] ?? [])].filter((id) => valid.has(id)));
+  sets[name] = values;
+  return {
+    keys: () => [...values],
+    has: (id) => values.has(id),
+    set: (id, checked) => { if (checked) values.add(id); else values.delete(id); },
+    clear: () => values.clear(),
+  };
+}
+
+function getState(page) {
+  stateByPage[page] ??= { scope: 'user', auditOffset: 0, sets: Object.create(null) };
+  return stateByPage[page];
+}
+
+function announceResult(results, items, message) {
+  if (!Array.isArray(results)) throw new Error('本地接口未返回批量结果，请刷新后检查实际状态。');
+  const failures = results.filter(({ ok }) => !ok);
+  if (!failures.length) return [message || `已完成 ${results.length} 项。`, false];
+  const names = new Map(items.map(({ id, name }) => [id, name]));
+  const detail = failures.slice(0, 8).map(({ id, message }) => `${names.get(id) || id}：${message || '未完成'}`).join('；');
+  return [`完成 ${results.length - failures.length} 项，失败 ${failures.length} 项。${detail}`, true];
+}
+
+function actionFocus(fallback) {
+  if (document.activeElement !== document.body) return;
+  const name = fallback?.getAttribute('aria-label');
+  const replacement = name && [...document.querySelectorAll('main button[aria-label]')].find((item) => item.getAttribute('aria-label') === name && !item.disabled);
+  (replacement || title).focus();
+}
+
+function makeContext(session) {
+  const state = getState(session.page);
+  const active = () => current === session;
+  return {
+    state, call, prompt, notify, active,
+    async list(action, payload) {
+      const { items } = await call(action, payload);
+      if (!Array.isArray(items)) throw new Error('本地接口未返回有效列表。');
+      return items;
+    },
+    select: (name, items, key) => selection(state.sets, name, items, key),
+    reload: async () => {
+      if (!active()) return;
+      const invoker = document.activeElement;
+      await load(session.page);
+      if (current?.page === session.page) actionFocus(invoker);
+    },
+    async task(run, options = {}) {
+      const { reload = false, success, resultItems } = options;
+      if (globalBusy) throw new Error('正在处理另一项操作，请稍后重试。');
+      globalBusy = true;
+      const invoker = document.activeElement;
+      const isButton = invoker?.tagName === 'BUTTON' && !invoker.disabled;
+      if (isButton) invoker.disabled = true;
+      if (active()) notify();
+      try {
+        const result = await run();
+        const notice = resultItems ? announceResult(result?.results, resultItems, success) : [success, false];
+        if (reload && !result?.cancelled && active()) await load(session.page, { keepFeedback: true });
+        if (current?.page === session.page && !result?.cancelled && notice[0]) notify(...notice);
+        return result;
+      } finally {
+        globalBusy = false;
+        if (isButton && invoker.isConnected) invoker.disabled = false;
+        if (current?.page === session.page) actionFocus(invoker);
+      }
+    },
+    async run(job, options) {
+      try { return await this.task(job, options); }
+      catch (error) { if (current?.page === session.page) notify(error?.message || '操作未完成。', true); return null; }
+    },
+    remove({ title, description, action, payload, after }) {
+      prompt({ title, fields: h('p', {}, description), danger: true, label: '删除', onSubmit: async () => {
+        await this.task(async () => { await call(action, payload); after?.(); }, { reload: true, success: '已删除。' });
+      } });
+    },
+  };
+}
+
+async function load(page, { focus = false, keepFeedback = false } = {}) {
+  const session = { page };
+  current = session;
+  const definition = pages[page];
+  const ctx = makeContext(session);
+  title.textContent = definition.title;
+  byId('page-description').textContent = definition.description;
+  for (const item of byId('nav').querySelectorAll('button')) {
+    if (item.dataset.page === page) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  }
+  if (focus) { window.scrollTo(0, 0); title.focus(); }
+  if (!keepFeedback) notify();
+  if (page === 'settings') appearanceVisited = true;
+  pageActions.replaceChildren();
+  view.setAttribute('aria-busy', 'true');
+  view.replaceChildren(h('div', { className: 'panel skeleton', role: 'status' }, `正在读取${definition.title}…`));
+  try {
+    const result = await definition.render(ctx);
+    if (!ctx.active()) return;
+    pageActions.replaceChildren(...(result.actions || []));
+    view.replaceChildren(...result.sections);
+  } catch (error) {
+    if (!ctx.active()) return;
+    view.replaceChildren(h('div', { className: 'panel', role: 'alert' },
+      empty('暂时无法读取', error?.message || '本地应用未能完成请求。', button('重试', () => load(page)))));
+  } finally {
+    if (ctx.active()) view.setAttribute('aria-busy', 'false');
+  }
+}
+
+byId('nav').addEventListener('click', (event) => {
+  const page = event.target.closest('button')?.dataset.page;
+  if (pages[page] && current?.page !== page) void load(page, { focus: true });
+});
+
+void load('middleware');
+if (typeof window.envdockCall === 'function') {
+  // Settings are independent of the first view; a failure is shown on the Settings page.
+  void (async () => {
+    try {
+      const settings = await call('settings.get');
+      if (!appearanceVisited) applyAppearance(settings);
+    } catch { /* Keep the system appearance until settings are available. */ }
+  })();
+}

@@ -1,0 +1,7 @@
+/.local-tools-path
+/.codegraph/
+/dist/
+*.exe
+*.sqlite*
+*.envdock
+.env
