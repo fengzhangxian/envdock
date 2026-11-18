@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -144,6 +146,102 @@ func TestControlOwnsProcessTreeAndProbe(t *testing.T) {
 }
 
 const fixtureListenerDelay = 400 * time.Millisecond
+
+// A real local wrapper process starts a worker that owns the TCP socket.
+// Service identity is injected because the SCM is intentionally untouched.
+func TestExclusiveServiceWrapperAttribution(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	unrelated, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unrelated.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job processJob
+	if err := job.start(ctx, Instance{
+		Mode: ModeExecutable, Executable: exe, WorkDir: filepath.Dir(exe),
+		Args: []string{"-test.run=^TestMiddlewareFixture$", "--", "service-parent"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = job.stop(context.Background()) })
+	root := job.rootPID
+	own := uint32(os.Getpid())
+	queries := map[string]uint32{"fixture-svc": root, "fixture-self": own}
+	query := func(_ context.Context, name string) (windows.SERVICE_STATUS_PROCESS, error) {
+		pid, ok := queries[name]
+		if !ok {
+			return windows.SERVICE_STATUS_PROCESS{}, fmt.Errorf("unknown fixture service %q", name)
+		}
+		return windows.SERVICE_STATUS_PROCESS{
+			ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
+			CurrentState: windows.SERVICE_RUNNING,
+			ProcessId:    pid,
+		}, nil
+	}
+
+	var status Status
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		out := []BatchResult{{Status: Status{ID: "svc", State: "running", Running: true, PID: root, Health: "notProbed"}}}
+		_ = sampleListeners(ctx, out, []listenerIdentity{{pids: []uint32{root}, service: "fixture-svc"}}, query, true)
+		status = out[0].Status
+		if status.Health == "reachable" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wrapper child listener was not attributed: %+v", status)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	descendant := false
+	for _, l := range status.Listeners {
+		if l.Port == unrelated.Addr().(*net.TCPAddr).Port || l.PID == own {
+			t.Fatalf("attributed an unrelated listener: %+v", l)
+		}
+		if l.Protocol == "tcp" && l.PID != root {
+			descendant = true
+		}
+	}
+	if !descendant || !status.Running || status.PID != root {
+		t.Fatalf("expected the wrapper child listener: %+v", status)
+	}
+
+	e := registration{instance: Instance{ID: "svc", Mode: ModeService, Service: "fixture-svc"}}
+	ready, err := e.waitReady(ctx, query)
+	if err != nil || !ready.Running || ready.PID != root || ready.Health != "reachable" {
+		t.Fatalf("startup readiness through the wrapper: %+v, %v", ready, err)
+	}
+
+	calls := 0
+	sample := serviceListenerSample{make(map[uint32]processIdentity), make(map[int][]processEdge), query}
+	out := []BatchResult{{Status: Status{ID: "a"}}, {Status: Status{ID: "b"}}}
+	sample.collect(ctx, out, []listenerIdentity{
+		{pids: []uint32{root}, service: "fixture-svc"},
+		{pids: []uint32{own}, service: "fixture-self"},
+	}, func(ctx context.Context) (processSnapshot, error) {
+		calls++
+		return snapshotProcesses(ctx)
+	})
+	sample.close()
+	if calls != 1 {
+		t.Fatalf("read %d process snapshots for one batch", calls)
+	}
+
+	if err := job.stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := []BatchResult{{Status: Status{ID: "svc", State: "running", Running: true, PID: root, Health: "notProbed"}}}
+	_ = sampleListeners(ctx, stale, []listenerIdentity{{pids: []uint32{root}, service: "fixture-svc"}}, query, false)
+	if len(stale[0].Status.Listeners) != 0 || stale[0].Status.ListenerError == "" || stale[0].Status.Health == "reachable" {
+		t.Fatalf("stale wrapper PID was attributed: %+v", stale[0].Status)
+	}
+}
 
 func verifyOwnedListener(t *testing.T, s Status, unrelatedPort int) {
 	t.Helper()
@@ -327,6 +425,17 @@ func TestMiddlewareFixture(t *testing.T) {
 	}
 	switch args[len(args)-1] {
 	case "parent":
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Command(exe, "-test.run=^TestMiddlewareFixture$", "--", "worker").Run(); err != nil {
+			t.Fatal(err)
+		}
+	case "service-parent":
+		// A wrapper service process starts a worker that owns the socket.
+		// Leave a measurable gap so creation times corroborate the PPID edge.
+		time.Sleep(100 * time.Millisecond)
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)

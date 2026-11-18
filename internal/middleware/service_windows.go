@@ -79,11 +79,21 @@ func serviceState(state uint32) string {
 	}
 }
 
-func serviceStatusIdentity(ctx context.Context, i Instance) (Status, []uint32, error) {
+type serviceReader func(context.Context, string) (windows.SERVICE_STATUS_PROCESS, error)
+
+func exclusiveServicePID(ss windows.SERVICE_STATUS_PROCESS) uint32 {
+	if ss.CurrentState != windows.SERVICE_RUNNING ||
+		ss.ServiceType&windows.SERVICE_WIN32 != windows.SERVICE_WIN32_OWN_PROCESS {
+		return 0
+	}
+	return ss.ProcessId
+}
+
+func serviceStatusIdentity(ctx context.Context, i Instance, query serviceReader) (Status, listenerIdentity, error) {
 	s := initialStatus(i.ID)
-	ss, err := readService(ctx, i.Service)
+	ss, err := query(ctx, i.Service)
 	if err != nil {
-		return s, nil, err
+		return s, listenerIdentity{}, err
 	}
 	s.State = serviceState(ss.CurrentState)
 	s.Running = ss.CurrentState == windows.SERVICE_RUNNING
@@ -92,11 +102,11 @@ func serviceStatusIdentity(ctx context.Context, i Instance) (Status, []uint32, e
 	case windows.SERVICE_RUNNING, windows.SERVICE_PAUSED, windows.SERVICE_CONTINUE_PENDING, windows.SERVICE_PAUSE_PENDING:
 		s.PID = ss.ProcessId
 	}
-	if !s.Running || s.PID == 0 || ss.ServiceType&windows.SERVICE_WIN32_SHARE_PROCESS != 0 {
+	if exclusiveServicePID(ss) == 0 {
 		s.Health = "unavailable"
-		return s, nil, nil
+		return s, listenerIdentity{}, nil
 	}
-	return s, []uint32{s.PID}, nil
+	return s, listenerIdentity{pids: []uint32{s.PID}, service: i.Service}, nil
 }
 
 func controlService(ctx context.Context, name, action string) error {

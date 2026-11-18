@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -54,6 +55,9 @@ func (s *Store) Audit(ctx context.Context, entry Entry) error {
 	})
 }
 
+const auditSelectSQL = `SELECT id, at, action, kind, target_id, result, details
+	FROM audit_log WHERE at >= (` + auditCutoffSQL + `) ORDER BY at DESC, id DESC`
+
 // Logs returns newest entries first, using ID to break timestamp ties.
 // A zero limit requests the default page size.
 func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
@@ -63,23 +67,15 @@ func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
 	if limit == 0 {
 		limit = defaultLogPage
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, at, action, kind, target_id, result, details
-		FROM audit_log WHERE at >= (`+auditCutoffSQL+`) ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`,
-		time.Now().UnixMilli(), auditDayMillis, limit, offset)
+	rows, err := s.db.QueryContext(ctx, auditSelectSQL+` LIMIT ? OFFSET ?`, time.Now().UnixMilli(), auditDayMillis, limit, offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	entries := make([]Entry, 0)
 	for rows.Next() {
-		var entry Entry
-		var at int64
-		var details []byte
-		if err := rows.Scan(&entry.ID, &at, &entry.Action, &entry.Kind, &entry.TargetID, &entry.Result, &details); err != nil {
-			return nil, err
-		}
-		entry.Time = time.UnixMilli(at).UTC()
-		if err := json.Unmarshal(details, &entry.Details); err != nil {
+		entry, err := scanAuditEntry(rows)
+		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, entry)
@@ -88,6 +84,47 @@ func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
 		return nil, err
 	}
 	return entries, nil
+}
+
+// ExportAudit writes the retained entries as JSONL in Logs order, from a single
+// read snapshot. If it returns an error, w may already contain partial output.
+func (s *Store) ExportAudit(ctx context.Context, w io.Writer) error {
+	rows, err := s.auditRead.QueryContext(ctx, auditSelectSQL, time.Now().UnixMilli(), auditDayMillis)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	encoder := json.NewEncoder(w)
+	for rows.Next() {
+		entry, err := scanAuditEntry(rows)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := encoder.Encode(entry); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func scanAuditEntry(rows *sql.Rows) (Entry, error) {
+	var entry Entry
+	var at int64
+	var details []byte
+	if err := rows.Scan(&entry.ID, &at, &entry.Action, &entry.Kind, &entry.TargetID, &entry.Result, &details); err != nil {
+		return Entry{}, err
+	}
+	entry.Time = time.UnixMilli(at).UTC()
+	if err := json.Unmarshal(details, &entry.Details); err != nil {
+		return Entry{}, err
+	}
+	return entry, nil
 }
 
 func (s *Store) ClearLogs(ctx context.Context) error {

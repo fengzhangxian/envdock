@@ -60,11 +60,15 @@ function getState(page) {
 
 function announceResult(results, items, message) {
   if (!Array.isArray(results)) throw new Error('本地接口未返回批量结果，请刷新后检查实际状态。');
-  const failures = results.filter(({ ok }) => !ok);
-  if (!failures.length) return [message || `已完成 ${results.length} 项。`, false];
+  const failures = results.filter(({ ok, notReady, running }) => !ok && !(notReady && running));
+  const pending = results.filter(({ ok, notReady, running }) => !ok && notReady && running);
+  if (!failures.length && !pending.length) return [message || `已完成 ${results.length} 项。`, false];
   const names = new Map(items.map(({ id, name }) => [id, name]));
-  const detail = failures.slice(0, 8).map(({ id, message }) => `${names.get(id) || id}：${message || '未完成'}`).join('；');
-  return [`完成 ${results.length - failures.length} 项，失败 ${failures.length} 项。${detail}`, true];
+  const detail = [...pending, ...failures].slice(0, 8).map(({ id, message }) => `${names.get(id) || id}：${message || '未完成'}`).join('；');
+  const counts = [`已完成 ${results.length - failures.length - pending.length} 项`];
+  if (pending.length) counts.push(`已启动但未确认就绪 ${pending.length} 项`);
+  if (failures.length) counts.push(`未完成 ${failures.length} 项`);
+  return [`${counts.join('，')}。${detail}`, true];
 }
 
 function actionFocus(fallback) {

@@ -1,12 +1,15 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +154,86 @@ func TestAuditOrderRetentionAndClear(t *testing.T) {
 	if len(logs) != 0 {
 		t.Fatalf("audit log was not cleared: %+v", logs)
 	}
+}
+
+type auditWriterFunc func([]byte) (int, error)
+
+func (write auditWriterFunc) Write(p []byte) (int, error) { return write(p) }
+
+func TestExportAuditKeepsSnapshotWhileWritesCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := openTestStore(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for i := 0; i < defaultLogPage+2; i++ {
+		must(t, s.Audit(ctx, Entry{Action: "original", Time: now, TargetID: "test-id", Details: map[string]string{"label": "line\nbreak"}}))
+	}
+	// An entry that aged out since the last write must be filtered at read time.
+	_, err := s.db.ExecContext(ctx, `INSERT INTO audit_log(at, action, kind, target_id, result, details)
+		VALUES (?, 'expired', '', '', '', 'null')`, now.AddDate(0, 0, -31).UnixMilli())
+	must(t, err)
+	before, err := s.Logs(ctx, defaultLogPage+3, 0)
+	must(t, err)
+	if len(before) != defaultLogPage+2 {
+		t.Fatalf("expected all unexpired entries, got %d", len(before))
+	}
+
+	var output bytes.Buffer
+	writes := 0
+	must(t, s.ExportAudit(ctx, auditWriterFunc(func(line []byte) (int, error) {
+		if writes == 0 {
+			must(t, s.Put(ctx, Record{Kind: "local", ID: "new", Data: json.RawMessage(`{}`)}))
+			must(t, s.Prune(ctx, 1, 1))
+			must(t, s.ClearLogs(ctx))
+			must(t, s.Audit(ctx, Entry{Action: "new"}))
+		}
+		writes++
+		return output.Write(line)
+	})))
+	lines := strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n")
+	if len(lines) != len(before) || writes != len(before) || !strings.HasSuffix(output.String(), "\n") {
+		t.Fatalf("expected %d JSONL records, got %d lines and %d writes", len(before), len(lines), writes)
+	}
+	for idx, line := range lines {
+		var entry Entry
+		must(t, json.Unmarshal([]byte(line), &entry))
+		if !reflect.DeepEqual(entry, before[idx]) {
+			t.Fatalf("snapshot row %d: got %+v, expected %+v", idx, entry, before[idx])
+		}
+	}
+	logs, err := s.Logs(ctx, 0, 0)
+	must(t, err)
+	if len(logs) != 1 || logs[0].Action != "new" {
+		t.Fatalf("writes during export did not persist: %+v", logs)
+	}
+}
+
+func TestExportAuditWriterErrorAndCancellationReleaseReader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := openTestStore(t)
+	var empty bytes.Buffer
+	must(t, s.ExportAudit(ctx, &empty))
+	if empty.Len() != 0 {
+		t.Fatalf("empty export wrote %q", empty.Bytes())
+	}
+	must(t, s.Audit(ctx, Entry{Action: "first"}))
+	must(t, s.Audit(ctx, Entry{Action: "second"}))
+	writeErr := errors.New("destination write failed")
+	if err := s.ExportAudit(ctx, auditWriterFunc(func([]byte) (int, error) { return 0, writeErr })); !errors.Is(err, writeErr) {
+		t.Fatalf("expected writer error, got %v", err)
+	}
+	cancelCtx, cancelExport := context.WithCancel(ctx)
+	defer cancelExport()
+	writes := 0
+	if err := s.ExportAudit(cancelCtx, auditWriterFunc(func(line []byte) (int, error) {
+		writes++
+		cancelExport()
+		return len(line), nil
+	})); !errors.Is(err, context.Canceled) || writes != 1 {
+		t.Fatalf("expected cancellation after one write, got %v after %d writes", err, writes)
+	}
+	must(t, s.ExportAudit(ctx, io.Discard))
 }
 
 func TestAuditEnforcesDefaultCountOnWrite(t *testing.T) {
@@ -306,6 +389,48 @@ func TestUnsupportedStoreSchemaIsNotRecreated(t *testing.T) {
 	if count != 1 {
 		t.Fatal("existing record was removed by a failed open")
 	}
+}
+
+func TestBackupSnapshotIsIndependentOfLaterWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := openTestStore(t)
+	must(t, s.Put(ctx, Record{Kind: "local", ID: "b", Data: json.RawMessage(`{"label":"second"}`)}))
+	must(t, s.Put(ctx, Record{Kind: "local", ID: "a", Data: json.RawMessage(` { "label" : "first" } `)}))
+	snapshot, err := s.backupSnapshot(ctx)
+	must(t, err)
+	must(t, s.Put(ctx, Record{Kind: "local", ID: "a", Data: json.RawMessage(`{"label":"changed"}`)}))
+	must(t, s.Delete(ctx, "local", []string{"b"}))
+	plaintext, err := encodeBackupData(ctx, snapshot)
+	must(t, err)
+	defer clear(plaintext)
+	const expected = `[{"kind":"local","id":"a","data":{"label":"first"}},{"kind":"local","id":"b","data":{"label":"second"}}]`
+	if string(plaintext) != expected {
+		t.Fatalf("expected the original backup rows in key order, got %s", plaintext)
+	}
+}
+
+func TestBackupSnapshotRejectsOversizedInput(t *testing.T) {
+	ctx := context.Background()
+	t.Run("row count", func(t *testing.T) {
+		s := openTestStore(t)
+		_, err := s.db.ExecContext(ctx, `WITH RECURSIVE seed(n) AS (
+			SELECT 1 UNION ALL SELECT n+1 FROM seed WHERE n < ?
+		) INSERT INTO records(kind, id, data) SELECT 'local', CAST(n AS TEXT), '{}' FROM seed`, maxBackupRows+1)
+		must(t, err)
+		if _, err := s.backupSnapshot(ctx); !errors.Is(err, errBackupSize) {
+			t.Fatalf("expected row limit error, got %v", err)
+		}
+	})
+	t.Run("aggregate bytes", func(t *testing.T) {
+		s := openTestStore(t)
+		_, err := s.db.ExecContext(ctx, `INSERT INTO records(kind, id, data, secret) VALUES
+			('local', 'a', '{}', zeroblob(?)), ('local', 'b', zeroblob(?), NULL)`, maxBackupData/2, maxBackupData/2)
+		must(t, err)
+		if _, err := s.backupSnapshot(ctx); !errors.Is(err, errBackupSize) {
+			t.Fatalf("expected byte limit error, got %v", err)
+		}
+	})
 }
 
 func TestBackupRejectedBeforeFileWrite(t *testing.T) {

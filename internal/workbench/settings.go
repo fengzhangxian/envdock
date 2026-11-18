@@ -1,13 +1,16 @@
 package workbench
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"envdock/internal/winsys"
+	"golang.org/x/sys/windows"
 )
 
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -130,31 +133,31 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if e != nil || path == "" {
 			return map[string]bool{"cancelled": true}, e
 		}
-		f, e := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		f, e := os.CreateTemp(filepath.Dir(path), ".envdock-audit-*.tmp")
 		if e != nil {
 			return nil, e
 		}
-		enc := json.NewEncoder(f)
-		for offset := 0; ; offset += 100 {
-			records, err := s.store.Logs(ctx, 100, offset)
-			if err != nil {
-				e = err
-				break
-			}
-			for _, r := range records {
-				if e = enc.Encode(r); e != nil {
-					break
-				}
-			}
-			if e != nil || len(records) < 100 {
-				break
-			}
+		defer os.Remove(f.Name())
+		writer := bufio.NewWriterSize(f, 32<<10)
+		e = s.store.ExportAudit(ctx, writer)
+		if e == nil {
+			e = writer.Flush()
 		}
-		e = errors.Join(e, f.Close())
+		if e == nil {
+			e = f.Sync()
+		}
+		if e = errors.Join(e, f.Close()); e != nil {
+			return nil, e
+		}
+		src, e := windows.UTF16PtrFromString(f.Name())
 		if e != nil {
-			_ = os.Remove(path)
+			return nil, e
 		}
-		return done, e
+		dst, e := windows.UTF16PtrFromString(path)
+		if e != nil {
+			return nil, e
+		}
+		return done, windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH)
 	case "backup.export", "backup.import":
 		p, e := decode[struct {
 			Password string `json:"password"`

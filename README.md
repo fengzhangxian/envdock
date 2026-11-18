@@ -14,7 +14,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 日常使用
 
-- **中间件**：扫描本机安装项，确认后登记。支持 Windows 服务和本机 `.exe`、`.bat`、`.cmd`，可以多版本、多实例并存；只登记可信的程序和脚本。可勾选批量启停，或按场景管理一组实例。启动探活使用本机 TCP 连接；Windows 服务启停需要当前用户已有对应权限。监听进程不由 SCM 直接标识（例如服务包装器的子进程）时，界面显示服务状态，可能无法识别端口或确认就绪。原生进程通过 Windows Job Object 管理，停止或退出工作台时结束受管进程树；退出工作台不停止 Windows 服务。
+- **中间件**：扫描本机安装项，确认后登记。支持 Windows 服务和本机 `.exe`、`.bat`、`.cmd`，可以多版本、多实例并存；只登记可信的程序和脚本。可勾选批量启停，或按场景管理一组实例。启动探活使用本机 TCP 连接；Windows 服务启停需要当前用户已有对应权限。独占进程服务的端口可归属到服务进程或能验证进程身份的后代；共享进程服务不会推断端口归属。启动后若无法确认 TCP 就绪，工作台同时报告已启动状态和探活结果。原生进程通过 Windows Job Object 管理，停止或退出工作台时结束受管进程树；退出工作台不停止 Windows 服务。
 - **环境配置**：连接地址与认证信息分开录入。凭据由 Windows DPAPI 加密保存；列表不展开凭据，按条目禁用 AI 访问。复制到 skill 的引用只包含查询说明及条目标识。
 - **环境变量**：默认管理当前用户变量，系统级写入由桌面端触发 Windows 权限确认。已运行进程不会重读其继承的环境，必要时重新打开终端或应用。
 - **网页收藏**：分组、标签和描述用于整理检索，按需预览，不与桌面配置库共用登录信息。正式访问使用系统默认浏览器。
@@ -34,4 +34,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 go test ./...
 go vet ./...
 pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist
+```
+
+　　要验证 Windows 服务包装器的启停和子进程端口归属，在管理员 PowerShell 7 中执行以下命令。测试只创建并删除一次性、手动启动的本地服务，不操作已有服务。
+
+```powershell
+.\integration\accept-windows-service.ps1 -Run
 ```

@@ -158,6 +158,9 @@ func isGeneratedID(id string) bool {
 }
 
 func (s *Service) mcpSettings(ctx context.Context, action string, raw json.RawMessage) (any, error) {
+	if s.mcpFailed.Load() {
+		return nil, errors.New("MCP 后台服务未能启动，请退出工作台后重新打开")
+	}
 	if action == "mcp.list" {
 		return wrapItems([]map[string]string{{"id": "stdio", "name": "本地 stdio", "description": "工作台在托盘运行时可用；仅配置给受信任的本地 AI 客户端。"}}), nil
 	}

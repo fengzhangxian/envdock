@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -36,7 +37,16 @@ func Autostart() (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read EnvDock autostart: %w", err)
 	}
-	return strings.TrimSpace(command) != "", nil
+	exe, err := os.Executable()
+	if err != nil {
+		return false, fmt.Errorf("find EnvDock executable: %w", err)
+	}
+	return autostartMatches(command, exe), nil
+}
+
+func autostartMatches(command, exe string) bool {
+	args, err := windows.DecomposeCommandLine(strings.TrimSpace(command))
+	return err == nil && len(args) == 1 && filepath.IsAbs(args[0]) && strings.EqualFold(filepath.Clean(args[0]), filepath.Clean(exe))
 }
 
 // SetAutostart registers or removes the current user's EnvDock Run entry.

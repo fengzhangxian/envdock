@@ -21,10 +21,13 @@ type middlewareRow struct {
 }
 
 type outcome struct {
-	ID      string `json:"id"`
-	OK      bool   `json:"ok"`
-	Message string `json:"message,omitempty"`
-	State   string `json:"state,omitempty"`
+	ID       string `json:"id"`
+	OK       bool   `json:"ok"`
+	Message  string `json:"message,omitempty"`
+	State    string `json:"state,omitempty"`
+	Health   string `json:"health,omitempty"`
+	Running  bool   `json:"running"`
+	NotReady bool   `json:"notReady,omitempty"`
 }
 
 func (s *Service) middleware(ctx context.Context, action string, raw json.RawMessage) (any, error) {
@@ -235,7 +238,10 @@ func (s *Service) middleware(ctx context.Context, action string, raw json.RawMes
 		defer cancel()
 		results := make([]outcome, 0, len(p.IDs))
 		for _, r := range s.manager.ControlBatch(controlCtx, inputs, p.Operation) {
-			results = append(results, outcome{r.ID, r.Error == "", r.Error, r.Status.State})
+			results = append(results, outcome{
+				ID: r.ID, OK: r.Error == "", Message: r.Error, State: r.Status.State,
+				Health: r.Status.Health, Running: r.Status.Running, NotReady: r.NotReady,
+			})
 		}
 		return map[string]any{"results": results}, nil
 	}

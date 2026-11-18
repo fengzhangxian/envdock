@@ -53,9 +53,15 @@ type Status struct {
 }
 
 type BatchResult struct {
-	ID     string `json:"id"`
-	Status Status `json:"status"`
-	Error  string `json:"error,omitempty"`
+	ID       string `json:"id"`
+	Status   Status `json:"status"`
+	Error    string `json:"error,omitempty"`
+	NotReady bool   `json:"notReady,omitempty"`
+}
+
+type listenerIdentity struct {
+	pids    []uint32
+	service string // nonempty only for a confirmed exclusive SCM status candidate
 }
 
 type registration struct {
@@ -303,40 +309,36 @@ func initialStatus(id string) Status {
 }
 
 func (m *Manager) Status(ctx context.Context, i Instance) (Status, error) {
-	s, pids, err := m.statusIdentity(ctx, i)
-	if err != nil {
-		return s, err
-	}
-	return withListeners(ctx, s, pids)
+	return observeOne(ctx, i, m.statusIdentity, readService, false)
 }
 
-func (m *Manager) statusIdentity(ctx context.Context, i Instance) (Status, []uint32, error) {
+func (m *Manager) statusIdentity(ctx context.Context, i Instance) (Status, listenerIdentity, error) {
 	s := initialStatus(i.ID)
 	if err := ctx.Err(); err != nil {
-		return s, nil, err
+		return s, listenerIdentity{}, err
 	}
 	i, err := normalize(i)
 	if err != nil {
-		return s, nil, err
+		return s, listenerIdentity{}, err
 	}
 	if e := m.lookup(i.ID); e != nil {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if e.removed {
-			return s, nil, ErrNotRegistered
+			return s, listenerIdentity{}, ErrNotRegistered
 		}
 		if !sameTarget(i, e.instance) {
-			return s, nil, ErrConflict
+			return s, listenerIdentity{}, ErrConflict
 		}
-		return e.statusIdentity(ctx)
+		return e.statusIdentity(ctx, readService)
 	}
 	if i.Mode == ModeService {
-		return serviceStatusIdentity(ctx, i)
+		return serviceStatusIdentity(ctx, i, readService)
 	}
 	// Never infer ownership from an image path, PID, or listening port.
 	s.State = "unmanaged"
 	s.Health = "unavailable"
-	return s, nil, nil
+	return s, listenerIdentity{}, nil
 }
 
 // Control considers start and restart successful only when an attributable TCP
@@ -381,59 +383,59 @@ func (m *Manager) Control(ctx context.Context, i Instance, action string) (Statu
 		err = e.job.stop(ctx)
 	}
 	if err != nil {
-		if observed, _, statusErr := e.finalStatusIdentity(ctx); statusErr == nil {
+		if observed, _, statusErr := e.finalStatusIdentity(ctx, readService); statusErr == nil {
 			s = observed
 		}
 		return s, err
 	}
 	if action != "stop" {
-		return e.waitReady(ctx)
+		return e.waitReady(ctx, readService)
 	}
-	s, _, err = e.finalStatusIdentity(ctx)
+	s, _, err = e.finalStatusIdentity(ctx, readService)
 	if err == nil && s.State != "stopped" {
 		err = fmt.Errorf("middleware did not stop (state %s, PID %d)", s.State, s.PID)
 	}
 	return s, err
 }
 
-func (e *registration) statusIdentity(ctx context.Context) (Status, []uint32, error) {
+func (e *registration) statusIdentity(ctx context.Context, query serviceReader) (Status, listenerIdentity, error) {
 	if e.instance.Mode == ModeService {
-		return serviceStatusIdentity(ctx, e.instance)
+		return serviceStatusIdentity(ctx, e.instance, query)
 	}
 	s := initialStatus(e.instance.ID)
 	if err := ctx.Err(); err != nil {
-		return s, nil, err
+		return s, listenerIdentity{}, err
 	}
 	pids, err := e.job.pids()
 	if err != nil {
-		return s, nil, err
+		return s, listenerIdentity{}, err
 	}
 	if len(pids) == 0 {
 		s.State, s.Health = "stopped", "unavailable"
-		return s, nil, nil
+		return s, listenerIdentity{}, nil
 	}
 	s.State, s.Running, s.Owned = "running", true, true
 	s.PID = pids[0]
 	if slices.Contains(pids, e.job.rootPID) {
 		s.PID = e.job.rootPID
 	}
-	return s, pids, nil
+	return s, listenerIdentity{pids: pids}, nil
 }
 
 // A canceled action may have already changed Windows state. Do a bounded,
 // read-only final check rather than lose that state to the original deadline.
-func (e *registration) finalStatusIdentity(ctx context.Context) (Status, []uint32, error) {
+func (e *registration) finalStatusIdentity(ctx context.Context, query serviceReader) (Status, listenerIdentity, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	return e.statusIdentity(ctx)
+	return e.statusIdentity(ctx, query)
 }
 
-func (e *registration) waitReady(ctx context.Context) (Status, error) {
+func (e *registration) waitReady(ctx context.Context, query serviceReader) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, readinessTimeout)
 	defer cancel()
 	last := initialStatus(e.instance.ID)
 	for ctx.Err() == nil {
-		s, pids, err := e.statusIdentity(ctx)
+		s, id, err := e.statusIdentity(ctx, query)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -443,19 +445,19 @@ func (e *registration) waitReady(ctx context.Context) (Status, error) {
 		if !s.Running {
 			return s, fmt.Errorf("%w: runtime state became %s", ErrNotReady, s.State)
 		}
-		if len(pids) == 0 {
+		if len(id.pids) == 0 {
 			return s, fmt.Errorf("%w: no attributable listener owner (shared-process service or missing PID)", ErrNotReady)
 		}
-		s, err = withListeners(ctx, s, pids)
-		if err != nil {
-			break
-		}
-		s, _ = probeStatus(ctx, s)
-		last = s
-		if s.Health == "reachable" {
-			observed, currentPIDs, err := e.statusIdentity(ctx)
-			if err == nil && observed.Running && slices.Equal(pids, currentPIDs) {
-				return s, nil
+		out := []BatchResult{{Status: s}}
+		sampleListeners(ctx, out, []listenerIdentity{id}, query, true)
+		last = out[0].Status
+		if last.Health == "reachable" {
+			if id.service != "" {
+				return last, nil // SCM identity and the live parent chain were rechecked after the probe.
+			}
+			observed, current, err := e.statusIdentity(ctx, query)
+			if err == nil && observed.Running && slices.Equal(id.pids, current.pids) {
+				return last, nil
 			}
 			last.Health = "unknown"
 		}
@@ -463,45 +465,29 @@ func (e *registration) waitReady(ctx context.Context) (Status, error) {
 			break
 		}
 	}
-	if observed, _, err := e.finalStatusIdentity(ctx); err == nil {
-		if observed.Running && observed.PID == last.PID {
+	reason := "no attributable TCP listener"
+	if last.ListenerError != "" {
+		reason = "listener discovery failed: " + last.ListenerError
+	} else if last.Health == "unreachable" {
+		reason = "TCP connection was not established"
+	}
+	if observed, _, err := e.finalStatusIdentity(ctx, query); err == nil {
+		if observed.Running && observed.PID == last.PID && e.instance.Mode == ModeExecutable {
 			observed.Listeners, observed.ListenerError, observed.Health = last.Listeners, last.ListenerError, last.Health
-		} else if observed.Running {
+		} else if observed.Running && observed.Health == "notProbed" {
+			// A detached observation of the SCM PID alone does not establish
+			// that the last readiness result belongs to the same process.
 			observed.Health = "unknown"
 		}
 		last = observed
 	}
-	reason := "no attributable TCP listener"
-	if last.ListenerError != "" {
-		reason = "listener discovery failed: " + last.ListenerError
-	} else if last.Health == "unreachable" || last.Health == "unknown" {
-		reason = "TCP connection was not established"
-	}
 	return last, fmt.Errorf("%w: %s (state %s, PID %d): %w", ErrNotReady, reason, last.State, last.PID, ctx.Err())
-}
-
-func withListeners(ctx context.Context, s Status, pids []uint32) (Status, error) {
-	listeners, err := listenersForPIDs(ctx, pids)
-	if ctx.Err() != nil {
-		return s, ctx.Err()
-	}
-	if err != nil {
-		s.ListenerError = err.Error()
-	}
-	if len(listeners) != 0 {
-		s.Listeners = listeners
-	}
-	return s, nil
 }
 
 // Probe checks a TCP handshake, not application-level readiness.
 // UDP-only instances have no TCP probe.
 func (m *Manager) Probe(ctx context.Context, i Instance) (Status, error) {
-	s, err := m.Status(ctx, i)
-	if err != nil {
-		return s, err
-	}
-	return probeStatus(ctx, s)
+	return observeOne(ctx, i, m.statusIdentity, readService, true)
 }
 
 func probeStatus(ctx context.Context, s Status) (Status, error) {
@@ -555,6 +541,7 @@ func runBatch(ctx context.Context, instances []Instance, fn func(context.Context
 		r := BatchResult{ID: i.ID, Status: s}
 		if err != nil {
 			r.Error = err.Error()
+			r.NotReady = errors.Is(err, ErrNotReady)
 		}
 		out = append(out, r)
 	}
@@ -562,21 +549,102 @@ func runBatch(ctx context.Context, instances []Instance, fn func(context.Context
 }
 
 func (m *Manager) StatusBatch(ctx context.Context, instances []Instance) []BatchResult {
+	return observeBatch(ctx, instances, m.statusIdentity, readService, false)
+}
+
+type runtimeReader func(context.Context, Instance) (Status, listenerIdentity, error)
+
+func observeOne(ctx context.Context, i Instance, read runtimeReader, query serviceReader, probe bool) (Status, error) {
+	s, id, err := read(ctx, i)
+	if err != nil {
+		return s, err
+	}
+	out := []BatchResult{{ID: i.ID, Status: s}}
+	errs := sampleListeners(ctx, out, []listenerIdentity{id}, query, probe)
+	return out[0].Status, errs[0]
+}
+
+func observeBatch(ctx context.Context, instances []Instance, read runtimeReader, query serviceReader, probe bool) []BatchResult {
 	out := make([]BatchResult, len(instances))
-	owners := make(map[uint32][]int)
+	ids := make([]listenerIdentity, len(instances))
 	for n, i := range instances {
-		s, pids, err := m.statusIdentity(ctx, i)
+		s, id, err := read(ctx, i)
 		out[n] = BatchResult{ID: i.ID, Status: s}
 		if err != nil {
 			out[n].Error = err.Error()
+		} else {
+			ids[n] = id
+		}
+	}
+	sampleListeners(ctx, out, ids, query, probe)
+	return out
+}
+
+func sampleListeners(ctx context.Context, out []BatchResult, ids []listenerIdentity, query serviceReader, probe bool) []error {
+	sample := serviceListenerSample{make(map[uint32]processIdentity), make(map[int][]processEdge), query}
+	defer sample.close()
+	sample.collect(ctx, out, ids, snapshotProcesses)
+	owners := make(map[uint32][]int)
+	for n, id := range ids {
+		if out[n].Error != "" || len(id.pids) == 0 {
 			continue
 		}
-		for _, pid := range pids {
+		tree, service := sample.trees[n], id.pids
+		if id.service != "" {
+			if len(tree) != 0 {
+				service = servicePIDs(tree)
+			} else {
+				service = nil // an unverified root must not claim, or later lose, listeners
+			}
+		}
+		for _, pid := range service {
 			owners[pid] = append(owners[pid], n)
 		}
 	}
 	mergeBatchListeners(ctx, out, owners, listenersForPIDs)
-	return out
+	errs := make([]error, len(out))
+	var probeErrs []error
+	if probe {
+		probeErrs = probeBatchStatuses(ctx, out, func(ctx context.Context, s Status) (Status, error) {
+			if s.Health != "notProbed" {
+				return s, nil
+			}
+			return probeStatus(ctx, s)
+		})
+	}
+	for n, id := range ids {
+		var err error
+		if probe {
+			err = probeErrs[n]
+		}
+		// Reconfirm the SCM root and every listener owner after the table read
+		// so a non-probe status cannot expose a stale or reassigned port.
+		if tree := sample.trees[n]; len(tree) != 0 {
+			if !sample.retain(ctx, &out[n].Status, id.service, tree) {
+				if probe {
+					err = fmt.Errorf("%w: %s", ErrNotReady, out[n].Status.ListenerError)
+				} else {
+					err = errors.New(out[n].Status.ListenerError)
+				}
+			}
+		}
+		if err == nil && out[n].Error != "" {
+			err = errors.New(out[n].Error)
+		} else if err != nil {
+			out[n].Error = err.Error()
+		}
+		errs[n] = err
+		out[n].NotReady = probe && errors.Is(err, ErrNotReady)
+	}
+	return errs
+}
+
+func servicePIDs(tree []processEdge) []uint32 {
+	pids := make([]uint32, len(tree))
+	for n, edge := range tree {
+		pids[n] = edge.pid
+	}
+	return pids
 }
 
 // An IP Helper call retrieves a system-wide table, so query each of the four
@@ -610,12 +678,11 @@ func mergeBatchListeners(ctx context.Context, out []BatchResult, owners map[uint
 }
 
 func (m *Manager) ProbeBatch(ctx context.Context, instances []Instance) []BatchResult {
-	out := m.StatusBatch(ctx, instances)
-	probeBatchStatuses(ctx, out, probeStatus)
-	return out
+	return observeBatch(ctx, instances, m.statusIdentity, readService, true)
 }
 
-func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(context.Context, Status) (Status, error)) {
+func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(context.Context, Status) (Status, error)) []error {
+	errs := make([]error, len(out))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	for range min(probeBatchWorkers, len(out)) {
@@ -623,6 +690,7 @@ func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(conte
 			for n := range jobs {
 				status, err := probe(ctx, out[n].Status)
 				out[n].Status = status
+				errs[n] = err
 				if err != nil {
 					out[n].Error = err.Error()
 				}
@@ -636,6 +704,7 @@ func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(conte
 	}
 	close(jobs)
 	workers.Wait()
+	return errs
 }
 
 func (m *Manager) ControlBatch(ctx context.Context, instances []Instance, action string) []BatchResult {

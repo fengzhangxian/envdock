@@ -189,6 +189,24 @@ func TestRepairMissingMiddlewareKeepsSceneReferences(t *testing.T) {
 	}
 }
 
+func TestAuditExportUsesNewFile(t *testing.T) {
+	s, p := setup(t)
+	must(t, s, true, "config_list", map[string]any{})
+	p.path = filepath.Join(t.TempDir(), "audit.jsonl")
+	must(t, s, false, "audit.export", map[string]any{})
+	b, err := os.ReadFile(p.path)
+	if err != nil || !strings.Contains(string(b), `"action":"config_list"`) {
+		t.Fatalf("审计导出不正确: %v", err)
+	}
+	if _, err = invoke(t, s, false, "audit.export", map[string]any{}); err == nil {
+		t.Fatal("覆盖了已有文件")
+	}
+	after, err := os.ReadFile(p.path)
+	if err != nil || string(b) != string(after) {
+		t.Fatal("原文件发生变化")
+	}
+}
+
 func TestMiddlewareLockIsCancelable(t *testing.T) {
 	s, _ := setup(t)
 	if err := s.lockMiddleware(context.Background()); err != nil {

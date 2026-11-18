@@ -34,7 +34,8 @@ type Record struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	auditRead *sql.DB
 }
 
 const schema = `
@@ -97,10 +98,30 @@ func Open(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	store := &Store{db: db}
-	if err := store.initialize(context.Background()); err != nil {
+	ctx := context.Background()
+	if err := store.initialize(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize store: %w", err)
 	}
+	// WAL allows the audit export to keep a read snapshot open without blocking
+	// commits. Keep writes on the existing single, immediate-transaction pool.
+	var journal string
+	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&journal); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable store WAL: %w", err)
+	}
+	if journal != "wal" {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable store WAL: SQLite returned journal mode %q", journal)
+	}
+	dsn.RawQuery = "mode=ro&_pragma=busy_timeout(5000)"
+	reader, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	reader.SetMaxOpenConns(1)
+	store.auditRead = reader
 	return store, nil
 }
 
@@ -132,7 +153,9 @@ func (s *Store) initialize(ctx context.Context) error {
 	})
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	return errors.Join(s.auditRead.Close(), s.db.Close())
+}
 
 func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)

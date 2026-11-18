@@ -100,7 +100,14 @@ func run(args []string) error {
 	lifetime, end := context.WithCancel(ctx)
 	served := make(chan error, 1)
 	retained := make(chan struct{})
-	go func() { served <- mcpbridge.Serve(lifetime, endpoint, svc.Tools(), svc.MCPCall) }()
+	go func() {
+		err := mcpbridge.Serve(lifetime, endpoint, svc.Tools(), svc.MCPCall)
+		if err != nil {
+			svc.MarkMCPFailed()
+			fmt.Fprintln(os.Stderr, "EnvDock MCP:", err)
+		}
+		served <- err
+	}()
 	go func() { defer close(retained); svc.RunRetention(lifetime) }()
 	e = desktop.Run(ui, desktop.Options{InitialHotkey: settings.Hotkey, Services: platform, MinimizeToTray: settings.MinimizeToTray, CloseToTray: settings.CloseToTray}, svc.Call)
 	end()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"envdock/internal/middleware"
@@ -30,7 +31,10 @@ type Service struct {
 	settingsMu   sync.Mutex
 	snapshotsMu  sync.Mutex
 	snapshots    map[string]snapshot
+	mcpFailed    atomic.Bool
 }
+
+func (s *Service) MarkMCPFailed() { s.mcpFailed.Store(true) }
 
 type snapshot struct{ url, data string }
 

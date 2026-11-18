@@ -70,13 +70,57 @@ func (s *Store) Export(ctx context.Context, path, password string) error {
 	return writeBackup(ctx, path, header, ciphertext)
 }
 
-func (s *Store) backupData(ctx context.Context) (plaintext []byte, err error) {
-	// A single SQLite statement provides a consistent snapshot.
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, id, data, secret FROM records ORDER BY kind, id`)
+// backupSnapshotRow holds the record and its still-DPAPI-protected credential.
+// Do not populate backupRecord.Secret until the SQLite rows have been closed.
+type backupSnapshotRow struct {
+	kind, id  string
+	data      json.RawMessage
+	protected []byte
+}
+
+func (s *Store) backupData(ctx context.Context) ([]byte, error) {
+	snapshot, err := s.backupSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return encodeBackupData(ctx, snapshot)
+}
+
+func (s *Store) backupSnapshot(ctx context.Context) ([]backupSnapshotRow, error) {
+	// One statement fixes the snapshot. Guard oversized rows in SQL so the
+	// driver never has to materialize a value we already know cannot fit.
+	rows, err := s.db.QueryContext(ctx, `WITH sized AS (
+		SELECT kind, id, data, secret,
+			octet_length(kind) + octet_length(id) + octet_length(data) + COALESCE(octet_length(secret), 0) AS size
+		FROM records
+	) SELECT size, CASE WHEN size <= ?1 THEN kind END, CASE WHEN size <= ?1 THEN id END,
+		CASE WHEN size <= ?1 THEN data END, CASE WHEN size <= ?1 THEN secret END
+		FROM sized ORDER BY sized.kind, sized.id LIMIT ?2`, maxBackupData, maxBackupRows+1)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	var snapshot []backupSnapshotRow
+	remaining := int64(maxBackupData)
+	for rows.Next() {
+		var size int64
+		var kind, id, data, protected sql.RawBytes
+		if err := rows.Scan(&size, &kind, &id, &data, &protected); err != nil {
+			return nil, err
+		}
+		if len(snapshot) == maxBackupRows || size > remaining {
+			return nil, errBackupSize
+		}
+		remaining -= size
+		snapshot = append(snapshot, backupSnapshotRow{string(kind), string(id), bytes.Clone(data), bytes.Clone(protected)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+func encodeBackupData(ctx context.Context, snapshot []backupSnapshotRow) (plaintext []byte, err error) {
 	plaintext = append(plaintext, '[')
 	defer func() {
 		if err != nil {
@@ -84,14 +128,14 @@ func (s *Store) backupData(ctx context.Context) (plaintext []byte, err error) {
 			plaintext = nil
 		}
 	}()
-	for count := 0; rows.Next(); count++ {
-		if count == maxBackupRows {
-			return plaintext, errBackupSize
+	for index, row := range snapshot {
+		if err := ctx.Err(); err != nil {
+			return plaintext, err
 		}
-		if count > 0 {
+		if index > 0 {
 			plaintext = append(plaintext, ',')
 		}
-		encoded, err := encodeBackupRow(rows)
+		encoded, err := encodeBackupRow(row)
 		if err != nil {
 			return plaintext, err
 		}
@@ -102,31 +146,19 @@ func (s *Store) backupData(ctx context.Context) (plaintext []byte, err error) {
 		plaintext = append(plaintext, encoded...)
 		clear(encoded)
 	}
-	if err := rows.Err(); err != nil {
-		return plaintext, err
-	}
 	return append(plaintext, ']'), nil
 }
 
-func encodeBackupRow(rows *sql.Rows) ([]byte, error) {
-	var record backupRecord
-	var ciphertext []byte
-	if err := rows.Scan(&record.Kind, &record.ID, &record.Data, &ciphertext); err != nil {
-		return nil, err
-	}
-	if !validRecord(record.Kind, record.ID, record.Data) {
+func encodeBackupRow(row backupSnapshotRow) ([]byte, error) {
+	if !validRecord(row.kind, row.id, row.data) {
 		return nil, ErrInvalidRecord
 	}
-	if len(record.Data) > maxBackupData || len(ciphertext) > maxBackupData {
-		return nil, errBackupSize
-	}
-	var err error
-	record.Secret, err = unprotectSecret(ciphertext)
+	secret, err := unprotectSecret(row.protected)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(record.Secret)
-	return json.Marshal(record)
+	defer clear(secret)
+	return json.Marshal(backupRecord{Kind: row.kind, ID: row.id, Data: row.data, Secret: secret})
 }
 
 func writeBackup(ctx context.Context, path string, header, ciphertext []byte) error {

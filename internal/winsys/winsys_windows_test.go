@@ -167,6 +167,9 @@ func TestAutostartCommand(t *testing.T) {
 	if got, err := autostartCommand(path); err != nil || got != want {
 		t.Errorf("autostartCommand = %q, %v; want %q", got, err, want)
 	}
+	if !autostartMatches(want, strings.ToLower(path)) || autostartMatches(want, `C:\Other\EnvDock.exe`) || autostartMatches(want+" mcp", path) || autostartMatches("", path) {
+		t.Fatal("autostart must match this exact executable without extra arguments")
+	}
 	if _, err := autostartCommand(`C:\` + strings.Repeat("界", 265)); err == nil {
 		t.Error("autostartCommand accepted an oversized command")
 	}
