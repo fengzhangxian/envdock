@@ -31,23 +31,25 @@ type Tool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// Timeout overrides the 30-second call deadline when positive.
+	Timeout time.Duration `json:"-"`
 }
 
 type server struct {
-	listed json.RawMessage
-	names  map[string]bool
-	call   func(context.Context, string, json.RawMessage) (any, error)
-	slots  chan struct{}
+	listed   json.RawMessage
+	timeouts map[string]time.Duration
+	call     func(context.Context, string, json.RawMessage) (any, error)
+	slots    chan struct{}
 }
 
 func newServer(tools []Tool, call func(context.Context, string, json.RawMessage) (any, error)) (*server, error) {
 	if len(tools) != 0 && call == nil {
 		return nil, errors.New("MCP tool dispatcher is required")
 	}
-	s := &server{names: make(map[string]bool, len(tools)), call: call, slots: make(chan struct{}, maxCalls)}
+	s := &server{timeouts: make(map[string]time.Duration, len(tools)), call: call, slots: make(chan struct{}, maxCalls)}
 	list := make([]Tool, len(tools))
 	for i, t := range tools {
-		if strings.TrimSpace(t.Name) == "" || s.names[t.Name] {
+		if _, exists := s.timeouts[t.Name]; strings.TrimSpace(t.Name) == "" || exists {
 			return nil, fmt.Errorf("invalid or duplicate MCP tool name %q", t.Name)
 		}
 		if t.InputSchema == nil {
@@ -55,7 +57,10 @@ func newServer(tools []Tool, call func(context.Context, string, json.RawMessage)
 		} else if kind, _ := t.InputSchema["type"].(string); kind != "object" {
 			return nil, fmt.Errorf("MCP tool %q needs an object input schema", t.Name)
 		}
-		list[i], s.names[t.Name] = t, true
+		if t.Timeout <= 0 {
+			t.Timeout = callTimeout
+		}
+		list[i], s.timeouts[t.Name] = t, t.Timeout
 	}
 	// Snapshot the schemas before serving; neither callers nor concurrent sessions
 	// mutate the advertised catalog after registration.
@@ -235,6 +240,10 @@ func (s *session) handle(ctx context.Context, line []byte) {
 		s.fail(nil, -32600, "invalid request ID")
 		return
 	}
+	// Tolerate explicit null for clients sending a parameterless ping.
+	if req.Method == "ping" && bytes.Equal(req.Params, []byte("null")) {
+		req.Params = nil
+	}
 	if len(req.Params) != 0 && !isObject(req.Params) {
 		s.fail(req.ID, -32602, "params must be an object")
 		return
@@ -322,7 +331,8 @@ func (s *session) invoke(parent context.Context, key string, req request) {
 		s.fail(req.ID, -32602, "tool name is required")
 		return
 	}
-	if !s.server.names[params.Name] {
+	timeout, ok := s.server.timeouts[params.Name]
+	if !ok {
 		s.fail(req.ID, -32602, "unknown tool")
 		return
 	}
@@ -347,7 +357,7 @@ func (s *session) invoke(parent context.Context, key string, req request) {
 		s.fail(req.ID, -32000, "tool dispatcher busy")
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, callTimeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	s.calls[key] = cancel
 	s.mu.Unlock()
 

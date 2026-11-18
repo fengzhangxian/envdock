@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,6 +167,26 @@ func TestMCPSystemEnvironmentDefaultsToRedacted(t *testing.T) {
 		}
 	}
 	t.Fatal("无法精确读取指定系统变量")
+}
+
+func TestRepairMissingMiddlewareKeepsSceneReferences(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	v := middleware.Instance{ID: newID(), Name: "fixture", Kind: "redis", Mode: middleware.ModeExecutable, Executable: filepath.Join(dir, "missing.exe")}
+	if err := put(ctx, s.store, "middleware", v.ID, v); err != nil {
+		t.Fatal(err)
+	}
+	scene := must(t, s, false, "scene.save", Scene{Name: "test", IDs: []string{v.ID}}).(Scene)
+	v.Executable = filepath.Join(dir, "fixture.exe")
+	if err := os.WriteFile(v.Executable, []byte("not launched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	updated := must(t, s, false, "middleware.save", v).(middleware.Instance)
+	members, err := get[Scene](ctx, s.store, "scene", scene.ID)
+	if err != nil || updated.ID != v.ID || len(members.IDs) != 1 || members.IDs[0] != v.ID {
+		t.Fatalf("场景引用发生变化: %v", err)
+	}
 }
 
 func TestMiddlewareLockIsCancelable(t *testing.T) {

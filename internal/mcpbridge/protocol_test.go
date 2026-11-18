@@ -9,11 +9,28 @@ import (
 )
 
 func TestToolTimeoutRetainsDispatcherSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override time.Duration
+		want     time.Duration
+	}{
+		{name: "default", want: 30 * time.Second},
+		{name: "negative", override: -time.Second, want: 30 * time.Second},
+		{name: "override", override: 2 * time.Minute, want: 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testToolTimeoutRetainsDispatcherSlot(t, tc.override, tc.want)
+		})
+	}
+}
+
+func testToolTimeoutRetainsDispatcherSlot(t *testing.T, override, want time.Duration) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		finished := make(chan struct{})
 		defer close(finished)
 		deadline := make(chan time.Time, 1)
-		server, err := newServer([]Tool{{Name: "wait"}}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+		server, err := newServer([]Tool{{Name: "wait", Timeout: override}}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
 			d, _ := ctx.Deadline()
 			deadline <- d
 			<-finished // intentionally ignores ctx to test the admission bound
@@ -33,12 +50,12 @@ func TestToolTimeoutRetainsDispatcherSlot(t *testing.T) {
 		}
 		start := time.Now()
 		s.invoke(ctx, "n:1", request{ID: json.RawMessage("1"), Params: json.RawMessage(`{"name":"wait"}`)})
-		if got := (<-deadline).Sub(start); got != callTimeout {
-			t.Fatalf("callback deadline = %s, want %s", got, callTimeout)
+		if got := (<-deadline).Sub(start); got != want {
+			t.Fatalf("callback deadline = %s, want %s", got, want)
 		}
 		line := <-replies
-		if got := time.Since(start); got != callTimeout {
-			t.Fatalf("timeout response after %s, want %s", got, callTimeout)
+		if got := time.Since(start); got != want {
+			t.Fatalf("timeout response after %s, want %s", got, want)
 		}
 		var res struct {
 			Result toolResult `json:"result"`

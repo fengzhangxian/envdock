@@ -55,7 +55,11 @@ func (s *Service) Tools() []mcpbridge.Tool {
 		if len(o.required) > 0 {
 			schema["required"] = o.required
 		}
-		out = append(out, mcpbridge.Tool{Name: toolName(o.action), Description: o.description, InputSchema: schema})
+		tool := mcpbridge.Tool{Name: toolName(o.action), Description: o.description, InputSchema: schema}
+		if o.action == "middleware.control" || o.action == "scene.run" {
+			tool.Timeout = 2 * time.Minute
+		}
+		out = append(out, tool)
 	}
 	return out
 }

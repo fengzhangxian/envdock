@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -245,6 +246,77 @@ func TestMergeBatchListenersUsesOneSystemSnapshot(t *testing.T) {
 		len(out[1].Status.Listeners) != 1 || out[1].Status.Listeners[0] != b ||
 		len(out[2].Status.Listeners) != 1 || out[2].Status.Listeners[0] != a {
 		t.Fatalf("snapshot calls=%d results=%+v", calls, out)
+	}
+}
+
+func TestProbeBatchStatusesBoundsConcurrencyAndPreservesOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := make([]BatchResult, probeBatchWorkers+3)
+		for n := range out {
+			id := string(rune('a' + n))
+			out[n] = BatchResult{ID: id, Status: Status{ID: id, Running: true, Health: "notProbed"}}
+		}
+		out[1].Error = "status failed"
+		out[2].Status.Running = false
+		first, rest := make(chan struct{}), make(chan struct{})
+		started := make(chan string, len(out))
+		go probeBatchStatuses(context.Background(), out, func(_ context.Context, s Status) (Status, error) {
+			started <- s.ID
+			if s.ID == "a" {
+				<-first
+				s.Health = "unknown"
+				return s, context.DeadlineExceeded
+			}
+			<-rest
+			s.Health = "unreachable"
+			return s, nil
+		})
+		synctest.Wait()
+		if got := len(started); got != probeBatchWorkers {
+			t.Errorf("started %d probes while blocked, want %d", got, probeBatchWorkers)
+		}
+		close(rest)
+		synctest.Wait()
+		if got := len(started); got != len(out)-2 {
+			t.Errorf("started %d eligible probes, want %d", got, len(out)-2)
+		}
+		close(first)
+		synctest.Wait()
+		for n, result := range out {
+			id := string(rune('a' + n))
+			wantHealth, wantError := "unreachable", ""
+			switch n {
+			case 0:
+				wantHealth, wantError = "unknown", context.DeadlineExceeded.Error()
+			case 1:
+				wantHealth, wantError = "notProbed", "status failed"
+			case 2:
+				wantHealth = "notProbed"
+			}
+			if result.ID != id || result.Status.ID != id || result.Status.Health != wantHealth || result.Error != wantError {
+				t.Errorf("result %d = %+v, want id=%q health=%q error=%q", n, result, id, wantHealth, wantError)
+			}
+		}
+	})
+}
+
+func TestValidateSpec(t *testing.T) {
+	valid := Instance{Mode: " EXECUTABLE ", Executable: t.TempDir() + `\missing.cmd`}
+	if err := ValidateSpec(valid); err != nil {
+		t.Fatalf("validate configuration with a missing executable: %v", err)
+	}
+	if err := ValidateSpec(Instance{Mode: ModeService, Service: "envdock-test-missing-cc7c404a-1acc-44a1-8dcf-88a4556c4eb4"}); err != nil {
+		t.Fatalf("validate configuration with a missing service: %v", err)
+	}
+	for _, invalid := range []Instance{
+		{Mode: ModeExecutable, Executable: "relative.exe"},
+		{Mode: ModeExecutable, Executable: valid.Executable, WorkDir: "relative"},
+		{Mode: ModeExecutable, Executable: valid.Executable, Args: []string{"a&b"}},
+		{Mode: ModeService, Service: `remote\name`},
+	} {
+		if err := ValidateSpec(invalid); err == nil {
+			t.Errorf("accepted invalid configuration: %+v", invalid)
+		}
 	}
 }
 

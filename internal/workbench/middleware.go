@@ -108,13 +108,23 @@ func (s *Service) middleware(ctx context.Context, action string, raw json.RawMes
 		if e != nil {
 			return nil, e
 		}
-		_, _ = s.manager.Register(ctx, old)
-		v, e = s.manager.Update(ctx, v)
+		updated, e := s.manager.Update(ctx, v)
+		newRegistration := errors.Is(e, middleware.ErrNotRegistered)
+		if newRegistration {
+			// A saved launcher can disappear between sessions. Validate the
+			// replacement, not the old target, and retain the scene references.
+			updated, e = s.manager.Register(ctx, v)
+		}
 		if e != nil {
 			return nil, e
 		}
+		v = updated
 		if e = put(ctx, s.store, "middleware", v.ID, v); e != nil {
-			_, undo := s.manager.Update(context.WithoutCancel(ctx), old)
+			rollbackCtx := context.WithoutCancel(ctx)
+			if newRegistration {
+				return nil, errors.Join(e, s.manager.Unregister(rollbackCtx, v.ID))
+			}
+			_, undo := s.manager.Update(rollbackCtx, old)
 			return nil, errors.Join(e, undo)
 		}
 		return v, nil

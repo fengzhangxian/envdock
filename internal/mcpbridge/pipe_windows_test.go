@@ -74,7 +74,7 @@ const setup = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"pro
 func TestMCPStdioThroughNamedPipe(t *testing.T) {
 	t.Parallel()
 	calls := make(chan string, 2)
-	endpoint, _, _ := testServe(t, []Tool{{Name: "allowed"}}, func(ctx context.Context, name string, args json.RawMessage) (any, error) {
+	endpoint, _, _ := testServe(t, []Tool{{Name: "allowed", Timeout: 2 * time.Minute}}, func(ctx context.Context, name string, args json.RawMessage) (any, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			return nil, errors.New("missing deadline")
 		}
@@ -94,7 +94,8 @@ func TestMCPStdioThroughNamedPipe(t *testing.T) {
 {"jsonrpc":"2.0","id":9223372036854775809,"method":"other"}
 {bad json}
 {"jsonrpc":"2.0","method":"tools/call","params":{"name":"allowed"}}
-{"jsonrpc":"2.0","id":8,"method":"ping"}`
+{"jsonrpc":"2.0","id":9,"method":"ping","params":[]}
+{"jsonrpc":"2.0","id":8,"method":"ping","params":null}`
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	var out bytes.Buffer
@@ -112,7 +113,7 @@ func TestMCPStdioThroughNamedPipe(t *testing.T) {
 		}
 		seen[string(res.ID)] = res
 	}
-	for id, code := range map[string]int{"0": -32002, "4": -32602, "5": -32602, "9223372036854775809": -32601, "null": -32700} {
+	for id, code := range map[string]int{"0": -32002, "4": -32602, "5": -32602, "9": -32602, "9223372036854775809": -32601, "null": -32700} {
 		if res := seen[id]; res.Error == nil || res.Error.Code != code {
 			t.Fatalf("id %s want %d, got %+v", id, code, res)
 		}
@@ -130,7 +131,7 @@ func TestMCPStdioThroughNamedPipe(t *testing.T) {
 			t.Fatalf("id %s want %s, got %s", id, want, got)
 		}
 	}
-	if len(seen) != 11 || len(calls) != 2 {
+	if len(seen) != 12 || len(calls) != 2 {
 		t.Fatalf("got %d responses and %d calls", len(seen), len(calls))
 	}
 }
@@ -140,7 +141,7 @@ func TestShutdownAndCancellation(t *testing.T) {
 	for _, mode := range []string{"notification", "proxy exit", "workbench exit"} {
 		t.Run(mode, func(t *testing.T) {
 			started, cancelled := make(chan struct{}), make(chan error, 1)
-			endpoint, stopServer, serverDone := testServe(t, []Tool{{Name: "wait"}}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+			endpoint, stopServer, serverDone := testServe(t, []Tool{{Name: "wait", Timeout: 2 * time.Minute}}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
 				close(started)
 				<-ctx.Done()
 				cancelled <- ctx.Err()

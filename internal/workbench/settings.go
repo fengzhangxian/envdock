@@ -24,7 +24,8 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 			break
 		}
 	}
-	return cfg, nil
+	cfg.Autostart, e = winsys.Autostart()
+	return cfg, e
 }
 func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, error) {
 	s.settingsMu.Lock()
@@ -53,7 +54,7 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	if cfg.Autostart != old.Autostart {
 		if e = winsys.SetAutostart(cfg.Autostart); e != nil {
-			_ = s.platform.SetHotkey(ctx, old.Hotkey)
+			_ = s.platform.SetHotkey(context.WithoutCancel(ctx), old.Hotkey)
 			return nil, e
 		}
 	}
@@ -62,7 +63,7 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 			e = errors.Join(e, winsys.SetAutostart(old.Autostart))
 		}
 		if cfg.Hotkey != old.Hotkey {
-			e = errors.Join(e, s.platform.SetHotkey(ctx, old.Hotkey))
+			e = errors.Join(e, s.platform.SetHotkey(context.WithoutCancel(ctx), old.Hotkey))
 		}
 		return nil, e
 	}
@@ -183,8 +184,24 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		defer s.configMu.Unlock()
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
+		previous, e := s.Settings(ctx)
+		if e != nil {
+			return nil, e
+		}
 		if e = s.store.RestoreValidated(ctx, path, p.Password, validateBackupRecord); e != nil {
 			return nil, e
+		}
+		restored, e := s.Settings(ctx)
+		if e != nil {
+			return nil, e
+		}
+		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
+		err := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries)
+		if restored.Hotkey != previous.Hotkey {
+			err = errors.Join(err, s.platform.SetHotkey(ctx, restored.Hotkey))
+		}
+		if err != nil {
+			return nil, errors.New("备份已导入；部分运行设置未能应用，请重新打开设置检查")
 		}
 		return done, nil
 	}

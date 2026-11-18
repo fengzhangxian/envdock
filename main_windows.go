@@ -68,7 +68,7 @@ func run(args []string) error {
 	if proxy {
 		return mcpbridge.Proxy(ctx, endpoint, os.Stdin, os.Stdout)
 	}
-	name, e := windows.UTF16PtrFromString(`Local\EnvDock-` + filepath.Base(strings.ReplaceAll(endpoint, `\`, string(filepath.Separator))))
+	name, e := windows.UTF16PtrFromString(`Global\EnvDock-` + filepath.Base(strings.ReplaceAll(endpoint, `\`, string(filepath.Separator))))
 	if e != nil {
 		return e
 	}

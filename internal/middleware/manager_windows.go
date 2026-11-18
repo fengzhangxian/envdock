@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	ModeService      = "service"
-	ModeExecutable   = "executable"
-	readinessTimeout = 30 * time.Second
+	ModeService       = "service"
+	ModeExecutable    = "executable"
+	readinessTimeout  = 30 * time.Second
+	probeBatchWorkers = 8
 )
 
 var (
@@ -214,6 +215,12 @@ func (m *Manager) Unregister(ctx context.Context, id string) error {
 	e.removed = true
 	delete(m.entries, id)
 	return nil
+}
+
+// ValidateSpec checks the instance configuration without accessing the filesystem or SCM.
+func ValidateSpec(i Instance) error {
+	_, err := normalize(i)
+	return err
 }
 
 func normalize(i Instance) (Instance, error) {
@@ -604,17 +611,31 @@ func mergeBatchListeners(ctx context.Context, out []BatchResult, owners map[uint
 
 func (m *Manager) ProbeBatch(ctx context.Context, instances []Instance) []BatchResult {
 	out := m.StatusBatch(ctx, instances)
+	probeBatchStatuses(ctx, out, probeStatus)
+	return out
+}
+
+func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(context.Context, Status) (Status, error)) {
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(probeBatchWorkers, len(out)) {
+		workers.Go(func() {
+			for n := range jobs {
+				status, err := probe(ctx, out[n].Status)
+				out[n].Status = status
+				if err != nil {
+					out[n].Error = err.Error()
+				}
+			}
+		})
+	}
 	for n := range out {
-		if out[n].Error != "" {
-			continue
-		}
-		var err error
-		out[n].Status, err = probeStatus(ctx, out[n].Status)
-		if err != nil {
-			out[n].Error = err.Error()
+		if out[n].Error == "" && out[n].Status.Running {
+			jobs <- n
 		}
 	}
-	return out
+	close(jobs)
+	workers.Wait()
 }
 
 func (m *Manager) ControlBatch(ctx context.Context, instances []Instance, action string) []BatchResult {

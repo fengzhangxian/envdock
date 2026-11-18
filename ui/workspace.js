@@ -202,7 +202,7 @@ async function settingsView(ctx) {
 export const workspacePages = {
   favorite: { title: '收藏', description: '按分组和标签整理常用网页，按需截取预览。', render: favoriteView },
   mcp: { title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
-  audit: { title: '审计日志', description: '查看、筛选和导出本地操作记录；保留期限在设置中调整。', render: auditView },
+  audit: { title: '审计日志', description: '查看、筛选和导出 MCP 调用记录；保留期限在设置中调整。', render: auditView },
   backup: { title: '备份', description: '导出受密码保护的备份，或从备份文件恢复。', render: backupView },
   settings: { title: '设置', description: '调整外观、Windows 托盘行为和审计保留规则。', render: settingsView },
 };

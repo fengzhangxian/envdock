@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"path/filepath"
-	"strings"
 
 	"envdock/internal/middleware"
 	"envdock/internal/store"
@@ -61,17 +59,7 @@ func validateBackupRecord(r store.Record) error {
 		if e != nil || v.ID != r.ID || !validateText(v.Name, 200, true) || !validateText(v.Kind, 100, true) || !validateText(v.Version, 100, false) {
 			return bad
 		}
-		switch v.Mode {
-		case "service":
-			if !validateText(v.Service, 256, true) {
-				return bad
-			}
-		case "process", "executable":
-			ext := strings.ToLower(filepath.Ext(v.Executable))
-			if (ext != ".exe" && ext != ".cmd" && ext != ".bat") || !validateText(v.Executable, 32767, true) {
-				return bad
-			}
-		default:
+		if middleware.ValidateSpec(v) != nil {
 			return bad
 		}
 	case "settings":
