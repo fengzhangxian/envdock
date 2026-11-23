@@ -2,8 +2,10 @@ package winsys
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -161,17 +163,116 @@ func TestElevatedRequestProtocol(t *testing.T) {
 	}
 }
 
-func TestAutostartCommand(t *testing.T) {
-	path := `C:\Program Files\EnvDock\EnvDock.exe`
-	want := `"C:\Program Files\EnvDock\EnvDock.exe"`
-	if got, err := autostartCommand(path); err != nil || got != want {
-		t.Errorf("autostartCommand = %q, %v; want %q", got, err, want)
+func TestAutostartTaskDefinition(t *testing.T) {
+	exe := `C:\Program Files\EnvDock & Co\EnvDock.exe`
+	text, err := autostartTaskXML(exe, "S-1-5-21-1-2-3-1001")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !autostartMatches(want, strings.ToLower(path)) || autostartMatches(want, `C:\Other\EnvDock.exe`) || autostartMatches(want+" mcp", path) || autostartMatches("", path) {
+	if !strings.Contains(text, "&amp;") {
+		t.Error("task XML must escape the executable path")
+	}
+	var definition autostartDefinition
+	if err := parseAutostartTask(text, &definition); err != nil {
+		t.Fatalf("parse task: %v", err)
+	}
+	if !definition.runsExecutable(exe) {
+		t.Fatal("task must start this executable")
+	}
+	if definition.runsExecutable(`C:\Other\EnvDock.exe`) {
+		t.Error("task matched another executable")
+	}
+	if !strings.Contains(text, "<RunLevel>HighestAvailable</RunLevel>") || !strings.Contains(text, "<LogonType>InteractiveToken</LogonType>") {
+		t.Error("task must run elevated at sign-in without a stored password")
+	}
+	if _, err := autostartTaskXML(`EnvDock.exe`, "S-1-5-21-1"); err == nil {
+		t.Error("task XML accepted a relative executable path")
+	}
+}
+
+func TestAutostartTaskCarriesCustomDataRoot(t *testing.T) {
+	exe := `C:\Program Files\EnvDock\EnvDock.exe`
+	SetAutostartArguments([]string{"--data-dir", `D:\Custom Data`})
+	t.Cleanup(func() { SetAutostartArguments(nil) })
+	text, err := autostartTaskXML(exe, "S-1-5-21-1-2-3-1001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var definition autostartDefinition
+	if err := parseAutostartTask(text, &definition); err != nil {
+		t.Fatal(err)
+	}
+	if !definition.runsExecutable(exe) {
+		t.Fatal("custom-root task did not match its arguments")
+	}
+	if len(definition.Actions) != 1 || strings.TrimSpace(definition.Actions[0].Arguments) != `--data-dir "D:\Custom Data"` {
+		t.Fatalf("task XML lost the custom root: %s", text)
+	}
+	SetAutostartArguments(nil)
+	if definition.runsExecutable(exe) {
+		t.Fatal("task with arguments matched the default root")
+	}
+}
+
+func TestAutostartLegacyCommand(t *testing.T) {
+	path := `C:\Program Files\EnvDock\EnvDock.exe`
+	command := `"C:\Program Files\EnvDock\EnvDock.exe"`
+	if !autostartMatches(command, strings.ToLower(path)) || autostartMatches(command, `C:\Other\EnvDock.exe`) || autostartMatches(command+" mcp", path) || autostartMatches("", path) {
 		t.Fatal("autostart must match this exact executable without extra arguments")
 	}
-	if _, err := autostartCommand(`C:\` + strings.Repeat("界", 265)); err == nil {
-		t.Error("autostartCommand accepted an oversized command")
+}
+
+func TestAutostartTaskAcceptance(t *testing.T) {
+	if os.Getenv("ENVDOCK_AUTOSTART_ACCEPT") != "1" {
+		t.Skip("set ENVDOCK_AUTOSTART_ACCEPT=1 in an elevated session")
+	}
+	if !IsElevated() {
+		t.Skip("requires an elevated session")
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	name := "EnvDockAccept-" + hex.EncodeToString(suffix[:])
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createScheduledTask(name, exe); err != nil {
+		t.Fatal(err)
+	}
+	defer deleteScheduledTask(name)
+	definition, found, err := queryScheduledTask(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found || !definition.runsExecutable(exe) {
+		t.Fatalf("created task not found or wrong target: found=%v definition=%+v", found, definition)
+	}
+	if err := deleteScheduledTask(name); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := queryScheduledTask(name); err != nil || found {
+		t.Fatalf("task still present after delete: found=%v err=%v", found, err)
+	}
+}
+
+func TestDecodeTaskOutputUTF16(t *testing.T) {
+	text := `<?xml version="1.0" encoding="UTF-16"?><Task><Principals><Principal><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Actions><Exec><Command>C:\Program Files\EnvDock\EnvDock.exe</Command></Exec></Actions></Task>`
+	units, err := windows.UTF16FromString(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := []byte{0xFF, 0xFE}
+	for _, unit := range units[:len(units)-1] {
+		buf = binary.LittleEndian.AppendUint16(buf, unit)
+	}
+	var definition autostartDefinition
+	if err := parseAutostartTask(decodeTaskOutput(buf), &definition); err != nil {
+		t.Fatal(err)
+	}
+	if !definition.runsExecutable(`C:\Program Files\EnvDock\EnvDock.exe`) {
+		t.Fatal("decoded task definition lost its command or run level")
 	}
 }
 
@@ -195,5 +296,17 @@ func TestBrowserURL(t *testing.T) {
 		if err := OpenURL(input); err == nil {
 			t.Errorf("OpenURL accepted invalid URL %q", input)
 		}
+	}
+}
+
+func TestQuoteWindowsArgumentDoublesTrailingBackslash(t *testing.T) {
+	if got := quoteWindowsArgument(`D:\EnvDock`); got != `D:\EnvDock` {
+		t.Fatalf("plain path = %q", got)
+	}
+	if got := quoteWindowsArgument(`D:\`); got != `"D:\\"` {
+		t.Fatalf("drive root = %q, want quoted with doubled backslash", got)
+	}
+	if got := quoteWindowsArgument(`C:\Program Files\EnvDock`); got != `"C:\Program Files\EnvDock"` {
+		t.Fatalf("space path = %q", got)
 	}
 }

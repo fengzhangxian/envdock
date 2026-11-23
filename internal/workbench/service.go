@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,24 +23,42 @@ type Platform interface {
 	SetTrayBehavior(bool, bool)
 }
 
+type middlewareManager interface {
+	Detect(context.Context) ([]middleware.Instance, error)
+	Register(context.Context, middleware.Instance) (middleware.Instance, error)
+	Update(context.Context, middleware.Instance) (middleware.Instance, error)
+	Unregister(context.Context, string) error
+	ProbeBatch(context.Context, []middleware.Instance) []middleware.BatchResult
+	Control(context.Context, middleware.Instance, string) (middleware.Status, error)
+}
+
+const middlewareControlConcurrency = 8
+
 type Service struct {
-	store        *store.Store
-	manager      *middleware.Manager
-	platform     Platform
-	configMu     sync.RWMutex
-	middlewareMu chan struct{}
-	settingsMu   sync.Mutex
-	snapshotsMu  sync.Mutex
-	snapshots    map[string]snapshot
-	mcpFailed    atomic.Bool
+	store                  *store.Store
+	manager                middlewareManager
+	platform               Platform
+	configMu               sync.RWMutex
+	middlewareMu           chan struct{}
+	middlewareEntriesMu    sync.Mutex
+	busyMiddlewareEntries  map[string]chan struct{}
+	middlewareControlSlots chan struct{}
+	settingsMu             sync.Mutex
+	snapshotsMu            sync.Mutex
+	snapshots              map[string]snapshot
+	mcpFailed              atomic.Bool
 }
 
 func (s *Service) MarkMCPFailed() { s.mcpFailed.Store(true) }
 
 type snapshot struct{ url, data string }
 
-func New(s *store.Store, m *middleware.Manager, p Platform) *Service {
-	return &Service{store: s, manager: m, platform: p, snapshots: make(map[string]snapshot), middlewareMu: make(chan struct{}, 1)}
+func New(s *store.Store, m middlewareManager, p Platform) *Service {
+	return &Service{
+		store: s, manager: m, platform: p, snapshots: make(map[string]snapshot),
+		middlewareMu: make(chan struct{}, 1), busyMiddlewareEntries: make(map[string]chan struct{}),
+		middlewareControlSlots: make(chan struct{}, middlewareControlConcurrency),
+	}
 }
 
 func (s *Service) lockMiddleware(ctx context.Context) error {
@@ -63,7 +82,13 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 	return s.call(ctx, action, raw, false)
 }
 
-func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, ai bool) (any, error) {
+func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, ai bool) (value any, err error) {
+	// 单个操作出现未预期异常时返回错误，不让整个工作台退出。
+	defer func() {
+		if recover() != nil {
+			value, err = nil, errors.New("操作未完成：内部异常，请重试或重启工作台")
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -71,7 +96,7 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return nil, errors.New("请求必须为 JSON 对象")
 	}
 	switch action {
-	case "config.list", "config.get", "config.save", "config.delete", "config.copy", "config.open", "config.batch":
+	case "config.list", "config.get", "config.save", "config.delete", "config.copy", "config.open", "config.batch", "config.duplicate":
 		return s.config(ctx, action, raw, ai)
 	case "middleware.list", "middleware.detect", "middleware.save", "middleware.delete", "middleware.control", "scene.list", "scene.save", "scene.delete", "scene.run":
 		return s.middleware(ctx, action, raw)
@@ -96,9 +121,15 @@ func (s *Service) RunRetention(ctx context.Context) {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
-		cfg, err := s.Settings(ctx)
+		// 与设置保存共用锁，避免用旧保留策略覆盖刚保存的上限。
+		s.settingsMu.Lock()
+		cfg, err := s.readSettings(ctx)
 		if err == nil {
-			_ = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries)
+			err = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries)
+		}
+		s.settingsMu.Unlock()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "EnvDock audit retention:", err)
 		}
 		select {
 		case <-ctx.Done():

@@ -63,14 +63,14 @@ func isSafeBatchText(s string) bool {
 // registration cannot silently change a local script into a network launch.
 func localLaunchPath(path string) (string, error) {
 	if !isFixedDrivePath(path) {
-		return "", errors.New("launch path must be absolute and on a local fixed drive")
+		return "", errors.New("启动路径必须是本机固定磁盘上的绝对路径")
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", err
 	}
 	if !isFixedDrivePath(resolved) {
-		return "", errors.New("launch path must resolve to a local fixed drive")
+		return "", errors.New("启动路径必须位于本机固定磁盘")
 	}
 	return resolved, nil
 }
@@ -79,14 +79,14 @@ func batchArguments(args []string) (string, error) {
 	var out strings.Builder
 	for n, arg := range args {
 		if !isSafeBatchText(arg) || strings.ContainsAny(arg, "()") {
-			return "", fmt.Errorf("batch argument %d contains a shell metacharacter or control character", n+1)
+			return "", fmt.Errorf("第 %d 个批处理参数包含不支持的字符", n+1)
 		}
 		out.WriteByte(' ')
 		if arg == "" || strings.ContainsAny(arg, " ,;=") {
 			// Avoid ambiguity if the script forwards a quoted argument to a
 			// native program, whose argv parser interprets backslash-quote.
 			if strings.HasSuffix(arg, `\`) {
-				return "", fmt.Errorf("batch argument %d requires quotes and cannot end in a backslash", n+1)
+				return "", fmt.Errorf("第 %d 个批处理参数需要加引号，且不能以反斜杠结尾", n+1)
 			}
 			out.WriteByte('"')
 			out.WriteString(arg)
@@ -102,7 +102,7 @@ func batchArguments(args []string) (string, error) {
 // individually double-quoted. Never use CRT quoting for the /C payload.
 func batchCommandLine(cmd, script string, args []string) (string, error) {
 	if !isSafeBatchText(script) || !isBatchScript(script) {
-		return "", errors.New("the launch target must be a safe .bat or .cmd file")
+		return "", errors.New("启动目标必须是安全的 .bat 或 .cmd 文件")
 	}
 	suffix, err := batchArguments(args)
 	if err != nil {
@@ -110,7 +110,7 @@ func batchCommandLine(cmd, script string, args []string) (string, error) {
 	}
 	line := `"` + cmd + `" /D /S /V:OFF /C ""` + script + `"` + suffix + `"`
 	if len(utf16.Encode([]rune(line))) > 8191 {
-		return "", errors.New("batch command line exceeds the cmd.exe 8191-character limit")
+		return "", errors.New("批处理命令行超过 cmd.exe 的 8191 字符限制")
 	}
 	return line, nil
 }
@@ -118,18 +118,18 @@ func batchCommandLine(cmd, script string, args []string) (string, error) {
 func nativeLaunchPaths(i Instance) (target, workDir string, err error) {
 	target, err = localLaunchPath(i.Executable)
 	if err != nil {
-		return "", "", fmt.Errorf("launch target: %w", err)
+		return "", "", fmt.Errorf("启动目标：%w", err)
 	}
 	workDir, err = localLaunchPath(i.WorkDir)
 	if err != nil {
-		return "", "", fmt.Errorf("working directory: %w", err)
+		return "", "", fmt.Errorf("工作目录：%w", err)
 	}
 	if isBatchScript(i.Executable) {
 		if !isBatchScript(target) || !isSafeBatchText(target) || !isSafeBatchText(workDir) {
-			return "", "", errors.New("batch target must resolve to a safe .bat or .cmd file and working directory")
+			return "", "", errors.New("批处理目标或工作目录无法解析为安全路径")
 		}
 	} else if !strings.EqualFold(filepath.Ext(target), ".exe") {
-		return "", "", errors.New("executable target must resolve to an .exe file")
+		return "", "", errors.New("启动目标无法解析为 .exe 文件")
 	}
 	return target, workDir, nil
 }

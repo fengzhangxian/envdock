@@ -25,16 +25,31 @@ func stringsField() map[string]any {
 	return map[string]any{"type": "array", "minItems": 1, "maxItems": 200, "items": stringField()}
 }
 func choice(values ...string) map[string]any { return map[string]any{"type": "string", "enum": values} }
+func configFieldsField() map[string]any {
+	return map[string]any{
+		"type": "array", "maxItems": maxConfigFields,
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":   stringField(),
+				"value":  stringField(),
+				"secret": map[string]any{"type": "boolean"},
+			},
+			"required": []string{"name"},
+		},
+	}
+}
 
 var operations = []operation{
 	{"middleware.list", "查询本机已登记实例、运行状态、监听端口及探活结果", nil, nil},
 	{"middleware.detect", "扫描本机已安装的原生中间件，不自动登记", nil, nil},
 	{"middleware.control", "启停已在桌面登记的中间件；按实例返回结果", []string{"ids", "operation"}, map[string]any{"ids": stringsField(), "operation": choice("start", "stop")}},
+	{"middleware.delete", "从桌面登记中移除中间件条目，不卸载程序、不停止服务；移除后可重新检测登记", []string{"ids"}, map[string]any{"ids": stringsField()}},
 	{"scene.list", "列出已登记的中间件场景", nil, nil},
 	{"scene.run", "启停现有场景中登记的实例", []string{"id", "operation"}, map[string]any{"id": stringField(), "operation": choice("start", "stop")}},
-	{"config.list", "模糊查找 AI 可访问的环境配置，列表不包含密码", nil, map[string]any{"query": stringField()}},
-	{"config.get", "按 ID 获取 AI 可访问配置的详情及原始凭据；不得将凭据写入日志或答复", []string{"id"}, map[string]any{"id": stringField()}},
-	{"config.save", "新增或更新 AI 可访问配置；更新时省略 password 则保留，空字符串清除", []string{"name", "type", "environment", "address"}, map[string]any{"id": stringField(), "name": stringField(), "type": stringField(), "environment": stringField(), "address": stringField(), "username": stringField(), "password": stringField(), "note": stringField()}},
+	{"config.list", "模糊查找 AI 可访问的环境配置，列表不包含密码；一次最多返回 200 条，truncated 为 true 时请缩小查询范围", nil, map[string]any{"query": stringField()}},
+	{"config.get", "按 ID 获取 AI 可访问配置的详情、原始凭据和自定义字段；不得将凭据写入日志或答复", []string{"id"}, map[string]any{"id": stringField()}},
+	{"config.save", "新增或更新 AI 可访问配置；fields 为自定义字段，secret 为真的值加密保存；更新时省略 password 则保留，空字符串清除", []string{"name", "type", "environment", "address"}, map[string]any{"id": stringField(), "name": stringField(), "type": stringField(), "environment": stringField(), "address": stringField(), "username": stringField(), "password": stringField(), "note": stringField(), "fields": configFieldsField()}},
 	{"config.delete", "批量删除 AI 可访问配置", []string{"ids"}, map[string]any{"ids": stringsField()}},
 	{"config.batch", "批量修改 AI 可访问配置的环境名", []string{"ids", "environment"}, map[string]any{"ids": stringsField(), "environment": stringField()}},
 	{"env.list", "按名称模糊查找 Windows 环境变量；系统级值默认脱敏，读取原值需指定完整名称和 includeValues", nil, map[string]any{"scope": choice("user", "system"), "query": stringField(), "includeValues": map[string]any{"type": "boolean"}}},
@@ -92,9 +107,9 @@ func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage)
 			target = id
 		}
 	}
-	for _, field := range []string{"ids", "names"} {
+	for _, field := range []string{"ids", "names", "fields"} {
 		if v := args[field]; len(v) > 0 {
-			var a []string
+			var a []json.RawMessage
 			if json.Unmarshal(v, &a) == nil {
 				details[field+"Count"] = strconv.Itoa(len(a))
 			}
@@ -137,10 +152,13 @@ func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage)
 			}
 		}
 	}
-	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := s.store.Audit(auditCtx, store.Entry{Time: start.UTC(), Action: name, Kind: "mcp", TargetID: target, Result: status, Details: details}); err != nil {
-		return nil, errors.New("无法记录 MCP 调用")
+		if e == nil {
+			return nil, errors.New("操作已执行，但审计记录写入失败；请检查数据库状态后再决定是否重试")
+		}
+		return nil, errors.New("操作失败，且审计记录写入失败")
 	}
 	return val, e
 }

@@ -97,13 +97,19 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 	mygo.App.WhenReady(func() {
 		win, err := createWindow(mygo.WindowOptions{
 			Title: "EnvDock", Width: 1200, Height: 800, MinWidth: 800, MinHeight: 560,
-			Hidden: true, Page: mygo.PageOptions{PreloadScript: bridgeScript, DevTools: mygo.DevToolsDisabled},
+			// Windows 11 系统材质：WebView 背景透明，页面半透明处透出 DWM 磨砂，
+			// 与 Net Router 一致。不支持材质的老系统自动退化为普通窗口。
+			Vibrancy: mygo.VibrancyAcrylic,
+			Hidden:   true, Page: mygo.PageOptions{PreloadScript: bridgeScript, DevTools: mygo.DevToolsDisabled},
 		})
 		if err != nil {
 			startupErr = err
 			mygo.App.Quit()
 			return
 		}
+		// 失去焦点时 Windows 会把 Acrylic 画成实色；保持激活外观，
+		// 让窗口在后台仍然是磨砂透明。
+		win.SetActiveAppearance(true)
 		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			if !isFrontendURL(e.URL) {
 				e.PreventDefault()
@@ -180,6 +186,9 @@ func createWindow(opts mygo.WindowOptions) (win *mygo.Window, err error) {
 	}()
 	return mygo.NewWindow(opts), nil
 }
+
+// MyGo also loads icon resource 1 from the executable for its HWND classes.
+//go:generate go run github.com/tc-hib/go-winres@v0.3.3 make --in envdock.winres.json --arch amd64,arm64 --out ../../envdock
 
 // appIcon 是 ui/envdock.svg 的 64 像素版，用于系统窗口和托盘。
 func appIcon() []byte {

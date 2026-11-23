@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func (s *Service) Settings(ctx context.Context) (Settings, error) {
+var errCorruptSettings = errors.New("设置记录损坏")
+
+// readSettings reports a corrupt settings record instead of silently using
+// defaults, so background pruning is never run with a policy the user did not
+// choose.
+func (s *Service) readSettings(ctx context.Context) (Settings, error) {
 	cfg := Defaults()
 	rs, e := s.store.List(ctx, "settings")
 	if e != nil {
@@ -21,14 +27,46 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	for _, r := range rs {
 		if r.ID == "desktop" {
-			if e = json.Unmarshal(r.Data, &cfg); e != nil {
-				return Defaults(), e
+			decoded, decodeErr := decodeSettings(r.Data)
+			if decodeErr != nil {
+				return Defaults(), fmt.Errorf("%w：%v", errCorruptSettings, decodeErr)
 			}
+			cfg = decoded
 			break
 		}
 	}
-	cfg.Autostart, e = winsys.Autostart()
+	// 自动启动状态只是展示信息；查询失败不应阻止应用启动。
+	if autostart, autostartErr := winsys.Autostart(); autostartErr == nil {
+		cfg.Autostart = autostart
+	}
+	return cfg, nil
+}
+
+func (s *Service) Settings(ctx context.Context) (Settings, error) {
+	cfg, e := s.readSettings(ctx)
+	if errors.Is(e, errCorruptSettings) {
+		// 设置记录损坏时界面仍可用默认值启动，下次保存会覆盖损坏记录；
+		// 后台保留任务改用 readSettings，不会据此裁剪审计日志。
+		return Defaults(), nil
+	}
 	return cfg, e
+}
+
+// decodeSettings 兼容旧记录：未写入 glassTransparency 时沿用 glass 的值，
+// 已显式保存的 0 保持不变。
+func decodeSettings(data []byte) (Settings, error) {
+	cfg := Defaults()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Defaults(), err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return Defaults(), err
+	}
+	if _, ok := fields["glassTransparency"]; !ok {
+		cfg.GlassTransparency = cfg.Glass
+	}
+	return cfg, nil
 }
 func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, error) {
 	s.settingsMu.Lock()
@@ -68,22 +106,26 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 		if cfg.Hotkey != old.Hotkey {
 			e = errors.Join(e, s.platform.SetHotkey(context.WithoutCancel(ctx), old.Hotkey))
 		}
-		return nil, e
+		return nil, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
 	}
 	s.platform.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
 	if cfg.AuditRetentionDays != old.AuditRetentionDays || cfg.AuditMaxEntries != old.AuditMaxEntries {
 		if e = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries); e != nil {
-			return nil, e
+			// 新策略已经保存成功；清理失败不应把这次保存报成失败，
+			// 后台保留任务每小时会按已保存的策略重试。
+			fmt.Fprintln(os.Stderr, "EnvDock audit prune:", e)
 		}
 	}
 	return cfg, nil
 }
 
 func validateSettings(cfg Settings) error {
-	if cfg.Theme != "system" && cfg.Theme != "light" && cfg.Theme != "dark" {
+	switch cfg.Theme {
+	case "system", "light", "dark", "midnight", "forest", "violet", "sand":
+	default:
 		return errors.New("主题无效")
 	}
-	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) {
+	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) {
 		return errors.New("设置值超出允许范围")
 	}
 	return nil
@@ -157,7 +199,7 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if e != nil {
 			return nil, e
 		}
-		return done, windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH)
+		return done, windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH|windows.MOVEFILE_REPLACE_EXISTING)
 	case "backup.export", "backup.import":
 		p, e := decode[struct {
 			Password string `json:"password"`
@@ -199,12 +241,18 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 			return nil, e
 		}
 		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
-		err := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries)
 		if restored.Hotkey != previous.Hotkey {
-			err = errors.Join(err, s.platform.SetHotkey(ctx, restored.Hotkey))
+			if e := s.platform.SetHotkey(ctx, restored.Hotkey); e != nil {
+				// 注册失败时把设置退回原热键，避免界面显示的热键实际未生效。
+				restored.Hotkey = previous.Hotkey
+				if rollbackErr := put(ctx, s.store, "settings", "desktop", restored); rollbackErr != nil {
+					return nil, fmt.Errorf("备份已导入，但新热键无法注册且设置记录未能回滚；请重启工作台后在设置中重新保存热键：%w", errors.Join(e, rollbackErr))
+				}
+				return nil, fmt.Errorf("备份已导入；新热键无法注册，已保留原热键：%w", e)
+			}
 		}
-		if err != nil {
-			return nil, errors.New("备份已导入；部分运行设置未能应用，请重新打开设置检查")
+		if e := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries); e != nil {
+			return nil, errors.New("备份已导入；审计日志清理未能完成，可稍后在设置中重新保存保留策略")
 		}
 		return done, nil
 	}

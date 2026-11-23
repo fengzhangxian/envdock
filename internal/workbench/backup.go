@@ -28,11 +28,31 @@ func validateBackupRecord(r store.Record) error {
 	switch r.Kind {
 	case "config":
 		v, e := backupDecode[Config](r)
-		if e != nil || v.ID != r.ID || v.Password != nil || v.HasSecret != (r.Secret != "") || !validateText(v.Name, 200, true) || !validateText(v.Type, 50, true) || !validateText(v.Environment, 100, true) || !validateText(v.Address, 2048, true) || !validateText(v.Username, 512, false) || !validateText(v.Note, 8192, false) || !validateText(r.Secret, 16384, false) {
+		if e != nil || v.ID != r.ID || v.Password != nil || v.HasSecret != (r.Secret != "") || !validateText(v.Name, 200, true) || !validateText(v.Type, 50, true) || !validateText(v.Environment, 100, true) || !validateText(v.Address, 2048, true) || !validateText(v.Username, 512, false) || !validateText(v.Note, 8192, false) || !validateText(r.Secret, maxConfigSecretSize, false) || validateConfigFields(v.Fields) != nil {
 			return bad
 		}
 		if v.Type == "web" && validURL(v.Address) != nil {
 			return bad
+		}
+		secretNames := make(map[string]bool, len(v.Fields))
+		for _, field := range v.Fields {
+			if field.Secret {
+				if field.Value != "" {
+					return bad
+				}
+				secretNames[field.Name] = true
+			}
+		}
+		if r.Secret != "" {
+			payload := decodeConfigSecret(r.Secret)
+			if !validateText(payload.Password, maxConfigFieldValue, false) {
+				return bad
+			}
+			for name, value := range payload.Fields {
+				if !secretNames[name] || !validateText(name, maxConfigFieldName, true) || !validateText(value, maxConfigFieldValue, false) {
+					return bad
+				}
+			}
 		}
 	case "favorite":
 		v, e := backupDecode[Favorite](r)

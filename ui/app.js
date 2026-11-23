@@ -34,10 +34,14 @@ async function call(action, payload = {}) {
   return result;
 }
 
-function notify(message = '', error = false) {
+function notify(message = '', severity = false) {
+  const state = severity === 'warning' ? 'warning' : severity ? 'error' : 'success';
+  // 并发操作中，后到的成功提示不应盖掉仍在等待用户注意的失败详情；
+  // 用户发起下一次操作时的空通知会清除它。
+  if (message && state === 'success' && feedback.dataset.state === 'error' && !feedback.hidden) return;
   feedback.hidden = !message;
-  feedback.dataset.state = error ? 'error' : 'success';
-  feedback.setAttribute('role', error ? 'alert' : 'status');
+  feedback.dataset.state = state;
+  feedback.setAttribute('role', state === 'error' ? 'alert' : 'status');
   feedback.textContent = message;
 }
 
@@ -50,6 +54,12 @@ function selection(sets, name, items, key = 'id') {
     has: (id) => values.has(id),
     set: (id, checked) => { if (checked) values.add(id); else values.delete(id); },
     clear: () => values.clear(),
+    // 过滤条件或状态变化后，把选中项限制在当前可见集合内，避免批量删除
+    // 作用于用户已经看不到、无法核对的行。
+    retain: (visible, visibleKey = 'id') => {
+      const allowed = new Set(visible.map((item) => String(item[visibleKey])));
+      for (const id of [...values]) if (!allowed.has(id)) values.delete(id);
+    },
   };
 }
 
@@ -96,21 +106,24 @@ function makeContext(session) {
       if (current?.page === session.page) actionFocus(invoker);
     },
     async task(run, options = {}) {
-      const { reload = false, success, resultItems } = options;
-      if (globalBusy) throw new Error('正在处理另一项操作，请稍后重试。');
-      globalBusy = true;
+      const { reload = false, success, resultItems, concurrent = false } = options;
+      if (!concurrent && globalBusy) throw new Error('正在处理另一项操作，请稍后重试。');
+      if (!concurrent) globalBusy = true;
       const invoker = document.activeElement;
-      const isButton = invoker?.tagName === 'BUTTON' && !invoker.disabled;
+      const isButton = !concurrent && invoker?.tagName === 'BUTTON' && !invoker.disabled;
       if (isButton) invoker.disabled = true;
       if (active()) notify();
       try {
         const result = await run();
         const notice = resultItems ? announceResult(result?.results, resultItems, success) : [success, false];
-        if (reload && !result?.cancelled && active()) await load(session.page, { keepFeedback: true });
+        if (reload && !result?.cancelled) {
+          if (active()) await load(session.page, { keepFeedback: true });
+          else if (current?.page === session.page) document.dispatchEvent(new Event('envdock:reload'));
+        }
         if (current?.page === session.page && !result?.cancelled && notice[0]) notify(...notice);
         return result;
       } finally {
-        globalBusy = false;
+        if (!concurrent) globalBusy = false;
         if (isButton && invoker.isConnected) invoker.disabled = false;
         if (current?.page === session.page) actionFocus(invoker);
       }
@@ -128,9 +141,11 @@ function makeContext(session) {
 }
 
 async function load(page, { focus = false, keepFeedback = false } = {}) {
+  current?.restoreAppearance?.();
   const session = { page };
   current = session;
   const definition = pages[page];
+  byId('main').dataset.layout = definition.list ? 'list' : 'default';
   const ctx = makeContext(session);
   title.textContent = definition.title;
   byId('page-description').textContent = definition.description;
@@ -147,6 +162,7 @@ async function load(page, { focus = false, keepFeedback = false } = {}) {
   try {
     const result = await definition.render(ctx);
     if (!ctx.active()) return;
+    session.restoreAppearance = result.restoreAppearance;
     pageActions.replaceChildren(...(result.actions || []));
     view.replaceChildren(...result.sections);
   } catch (error) {
@@ -157,6 +173,12 @@ async function load(page, { focus = false, keepFeedback = false } = {}) {
     if (ctx.active()) view.setAttribute('aria-busy', 'false');
   }
 }
+
+document.addEventListener('envdock:reload', () => {
+  // 完成通知可能来自已被切走又切回的页面：重载当前页，避免表单停在使用
+  // 旧值的新页面上，再次保存时把上一次修改回滚。
+  if (current?.page && pages[current.page]) void load(current.page, { keepFeedback: true });
+});
 
 byId('nav').addEventListener('click', (event) => {
   const page = event.target.closest('button')?.dataset.page;
@@ -170,6 +192,6 @@ if (typeof window.envdockCall === 'function') {
     try {
       const settings = await call('settings.get');
       if (!appearanceVisited) applyAppearance(settings);
-    } catch { /* Keep the system appearance until settings are available. */ }
+    } catch { /* Keep the initial appearance until settings are available. */ }
   })();
 }

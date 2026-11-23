@@ -51,8 +51,9 @@ func unprotectSecret(ciphertext []byte) ([]byte, error) {
 }
 
 func publishBackup(source, destination string) error {
-	// Moving a prepared file in the same directory publishes it without a partial
-	// destination. Do not set MOVEFILE_REPLACE_EXISTING or MOVEFILE_COPY_ALLOWED.
+	// Moving a prepared file in the same directory publishes it atomically. The
+	// save dialog has already confirmed replacing an existing file; copying
+	// across volumes is still not allowed.
 	from, err := windows.UTF16PtrFromString(source)
 	if err != nil {
 		return err
@@ -61,7 +62,7 @@ func publishBackup(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH|windows.MOVEFILE_REPLACE_EXISTING); err != nil {
 		return &os.LinkError{Op: "publish backup", Old: source, New: destination, Err: err}
 	}
 	return nil

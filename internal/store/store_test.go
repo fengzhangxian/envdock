@@ -317,7 +317,7 @@ func TestAuditPolicyMigrationCountsV1Logs(t *testing.T) {
 	}
 }
 
-func TestBackupNoOverwriteAndRejectsInvalidInputs(t *testing.T) {
+func TestBackupReplacesConfirmedDestinationAndRejectsInvalidInputs(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	path := filepath.Join(t.TempDir(), "backup.envdock")
@@ -328,13 +328,13 @@ func TestBackupNoOverwriteAndRejectsInvalidInputs(t *testing.T) {
 	if strings.Contains(string(original), "synthetic-private-metadata") {
 		t.Fatal("portable backup exposed plaintext")
 	}
-	if err := s.Export(ctx, path, "other password"); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("expected existing backup error, got %v", err)
+	if err := s.Export(ctx, path, "other password"); err != nil {
+		t.Fatalf("replace existing backup: %v", err)
 	}
 	after, err := os.ReadFile(path)
 	must(t, err)
-	if string(after) != string(original) {
-		t.Fatal("export overwrote the previous backup")
+	if string(after) == string(original) {
+		t.Fatal("export did not replace the existing backup")
 	}
 	files, err := os.ReadDir(filepath.Dir(path))
 	must(t, err)

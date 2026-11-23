@@ -15,16 +15,25 @@ import (
 
 // Config 将连接地址与认证信息分开；列表及审计记录不解密密码。
 type Config struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Type        string  `json:"type"`
-	Environment string  `json:"environment"`
-	Address     string  `json:"address"`
-	Username    string  `json:"username"`
-	Password    *string `json:"password,omitempty"`
-	HasSecret   bool    `json:"hasSecret"`
-	AIBlocked   bool    `json:"aiBlocked"`
-	Note        string  `json:"note"`
+	ID          string        `json:"id"`
+	Name        string        `json:"name"`
+	Type        string        `json:"type"`
+	Environment string        `json:"environment"`
+	Address     string        `json:"address"`
+	Username    string        `json:"username"`
+	Password    *string       `json:"password,omitempty"`
+	HasSecret   bool          `json:"hasSecret"`
+	AIBlocked   bool          `json:"aiBlocked"`
+	Note        string        `json:"note"`
+	Fields      []ConfigField `json:"fields,omitempty"`
+}
+
+// ConfigField 是连接地址和认证之外的额外配置。Secret 为真时，值只保存在
+// DPAPI 加密的秘密区，列表与普通记录只保留名称和标记。
+type ConfigField struct {
+	Name   string `json:"name"`
+	Value  string `json:"value,omitempty"`
+	Secret bool   `json:"secret,omitempty"`
 }
 
 type Favorite struct {
@@ -43,9 +52,11 @@ type Scene struct {
 }
 
 type Settings struct {
-	Theme              string  `json:"theme"`
-	Accent             string  `json:"accent"`
+	Theme  string `json:"theme"`
+	Accent string `json:"accent"`
+	// Glass 控制模糊强度；GlassTransparency 控制透明度。两者相互独立，取值范围均为 0–100。
 	Glass              int     `json:"glass"`
+	GlassTransparency  int     `json:"glassTransparency"`
 	Font               string  `json:"font"`
 	FontSize           int     `json:"fontSize"`
 	LineHeight         float64 `json:"lineHeight"`
@@ -58,7 +69,9 @@ type Settings struct {
 }
 
 func Defaults() Settings {
-	return Settings{Theme: "system", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000}
+	cfg := Settings{Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000}
+	cfg.GlassTransparency = cfg.Glass
+	return cfg
 }
 
 func decode[T any](raw json.RawMessage) (T, error) {

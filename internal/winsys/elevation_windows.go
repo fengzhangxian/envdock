@@ -15,6 +15,51 @@ const elevationFlag = "--envdock-elevated-env-v1"
 
 var shellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
 
+// IsElevated reports whether the current process token is elevated.
+func IsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// RelaunchElevated starts this executable through the Windows UAC prompt and
+// returns once the elevated process exists. The caller must exit afterwards.
+// The data root is passed explicitly because an elevated process does not
+// inherit this process's environment. A cancelled prompt returns
+// windows.ERROR_CANCELLED.
+func RelaunchElevated(dataRoot string) error {
+	const (
+		seeMaskNoCloseProcess = 0x00000040
+		seeMaskNoAsync        = 0x00000100
+	)
+	if strings.ContainsAny(dataRoot, "\"\x00\r\n") {
+		return errors.New("invalid EnvDock data directory")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("find EnvDock executable: %w", err)
+	}
+	file, err := windows.UTF16FromString(exe)
+	if err != nil {
+		return fmt.Errorf("encode EnvDock executable path: %w", err)
+	}
+	arguments := "--data-dir " + quoteWindowsArgument(dataRoot)
+	info := shellExecuteInfo{
+		mask:       seeMaskNoCloseProcess | seeMaskNoAsync,
+		verb:       windows.StringToUTF16Ptr("runas"),
+		file:       &file[0],
+		parameters: windows.StringToUTF16Ptr(arguments),
+		show:       windows.SW_SHOWNORMAL,
+	}
+	info.size = uint32(unsafe.Sizeof(info))
+	ok, _, callErr := shellExecuteEx.Call(uintptr(unsafe.Pointer(&info)))
+	if ok == 0 {
+		return fmt.Errorf("以管理员权限启动 EnvDock：%w", callErr)
+	}
+	if info.process != 0 {
+		windows.CloseHandle(info.process)
+	}
+	return nil
+}
+
 type shellExecuteInfo struct {
 	size       uint32
 	mask       uint32
@@ -126,6 +171,34 @@ func decodeElevatedChange(args []string) (envChange, bool) {
 	}
 	change.name, change.value = string(decodedName), string(decodedValue)
 	return change, change.validate() == nil
+}
+
+// quoteWindowsArgument quotes a value for CommandLineToArgvW. A trailing
+// backslash must be doubled so it does not escape the closing quote.
+func quoteWindowsArgument(value string) string {
+	if value != "" && !strings.ContainsAny(value, " \t\"") && !strings.HasSuffix(value, "\\") {
+		return value
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	backslashes := 0
+	for _, r := range value {
+		if r == '\\' {
+			backslashes++
+			continue
+		}
+		if r == '"' {
+			b.WriteString(strings.Repeat(`\`, backslashes*2+1))
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Repeat(`\`, backslashes))
+			b.WriteRune(r)
+		}
+		backslashes = 0
+	}
+	b.WriteString(strings.Repeat(`\`, backslashes*2))
+	b.WriteByte('"')
+	return b.String()
 }
 
 // HandleElevatedArgs handles the one-shot system environment helper mode. Pass

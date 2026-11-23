@@ -13,20 +13,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	ModeService       = "service"
 	ModeExecutable    = "executable"
-	readinessTimeout  = 30 * time.Second
+	readinessTimeout  = 90 * time.Second
 	probeBatchWorkers = 8
 )
 
 var (
-	ErrNotRegistered = errors.New("middleware instance is not registered")
-	ErrConflict      = errors.New("middleware registration conflicts with an existing instance")
-	ErrNotReady      = errors.New("middleware did not reach TCP readiness")
+	ErrNotRegistered = errors.New("中间件实例未登记或已失效")
+	ErrConflict      = errors.New("中间件登记与现有实例冲突")
+	ErrNotReady      = errors.New("中间件未确认 TCP 就绪")
 )
 
 type Instance struct {
@@ -39,6 +40,12 @@ type Instance struct {
 	Executable string   `json:"executable"`
 	WorkDir    string   `json:"workDir"`
 	Args       []string `json:"args"`
+	// Entry 是包装服务实际运行的程序入口，用于与服务项一起展示。
+	Entry string `json:"entry,omitempty"`
+	// UnregisteredService 标记位于 Program Files 但没有对应 Windows 服务的程序。
+	UnregisteredService bool `json:"unregisteredService,omitempty"`
+	// State 是检测时的运行状态：running、stopped 或 unknown。
+	State string `json:"state,omitempty"`
 }
 
 type Status struct {
@@ -69,6 +76,9 @@ type registration struct {
 	mu       sync.Mutex // serializes control, status, and removal of this target
 	job      processJob
 	removed  bool
+	// controlling 表示启停正在进行；此时状态探测直接返回未知，避免整批列表
+	// 被长时间等待就绪的控制锁阻塞。
+	controlling atomic.Bool
 }
 
 // Manager keeps only in-memory registrations and Job Object handles. Persistent
@@ -148,7 +158,7 @@ func (m *Manager) Update(ctx context.Context, i Instance) (Instance, error) {
 			return Instance{}, err
 		}
 		if len(pids) != 0 {
-			return Instance{}, errors.New("stop the owned executable before changing its launch target")
+			return Instance{}, errors.New("请先停止由工作台启动的程序，再修改启动目标")
 		}
 		if err := validateTarget(ctx, i); err != nil {
 			return Instance{}, err
@@ -179,17 +189,17 @@ func validateTarget(ctx context.Context, i Instance) error {
 	}
 	exe, err := os.Stat(target)
 	if err != nil {
-		return fmt.Errorf("executable: %w", err)
+		return fmt.Errorf("程序文件：%w", err)
 	}
 	if !exe.Mode().IsRegular() {
-		return errors.New("executable is not a regular file")
+		return errors.New("程序路径不是普通文件")
 	}
 	dir, err := os.Stat(workDir)
 	if err != nil {
-		return fmt.Errorf("working directory: %w", err)
+		return fmt.Errorf("工作目录：%w", err)
 	}
 	if !dir.IsDir() {
-		return errors.New("working directory is not a directory")
+		return errors.New("工作目录不存在或不是文件夹")
 	}
 	return ctx.Err()
 }
@@ -214,7 +224,7 @@ func (m *Manager) Unregister(ctx context.Context, id string) error {
 		return err
 	}
 	if len(pids) != 0 {
-		return errors.New("stop the owned executable before unregistering it")
+		return errors.New("请先停止由工作台启动的程序，再移除登记")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -237,7 +247,7 @@ func normalize(i Instance) (Instance, error) {
 	case ModeService:
 		i.Service = strings.TrimSpace(i.Service)
 		if i.Service == "" || strings.ContainsAny(i.Service, "/\\\x00") {
-			return Instance{}, errors.New("a local SCM service name is required")
+			return Instance{}, errors.New("请填写本机 Windows 服务名称")
 		}
 		if i.Name == "" {
 			i.Name = i.Service
@@ -247,26 +257,26 @@ func normalize(i Instance) (Instance, error) {
 		i.Executable = filepath.Clean(i.Executable)
 		script := isBatchScript(i.Executable)
 		if !isOrdinaryDrivePath(rawExecutable) || (!strings.EqualFold(filepath.Ext(i.Executable), ".exe") && !script) || strings.ContainsRune(i.Executable, 0) {
-			return Instance{}, errors.New("an absolute .exe, .bat, or .cmd path on a local drive is required")
+			return Instance{}, errors.New("请填写本机磁盘上的绝对 .exe、.bat 或 .cmd 路径")
 		}
 		if i.Service != "" {
-			return Instance{}, errors.New("executable registration cannot name a service")
+			return Instance{}, errors.New("程序模式不能同时填写服务名")
 		}
 		if i.WorkDir == "" {
 			i.WorkDir = filepath.Dir(i.Executable)
 		}
 		i.WorkDir = filepath.Clean(i.WorkDir)
 		if (rawWorkDir != "" && !isOrdinaryDrivePath(rawWorkDir)) || strings.ContainsRune(i.WorkDir, 0) {
-			return Instance{}, errors.New("working directory must be absolute and on a local drive")
+			return Instance{}, errors.New("工作目录必须是本机磁盘上的绝对路径")
 		}
 		for _, arg := range i.Args {
 			if strings.ContainsRune(arg, 0) {
-				return Instance{}, errors.New("process arguments cannot contain NUL")
+				return Instance{}, errors.New("启动参数不能包含空字符")
 			}
 		}
 		if script {
 			if !isSafeBatchText(rawExecutable) || !isSafeBatchText(rawWorkDir) {
-				return Instance{}, errors.New("batch path contains a shell metacharacter or control character")
+				return Instance{}, errors.New("批处理路径包含不支持的字符")
 			}
 			if _, err := batchArguments(i.Args); err != nil {
 				return Instance{}, err
@@ -322,7 +332,16 @@ func (m *Manager) statusIdentity(ctx context.Context, i Instance) (Status, liste
 		return s, listenerIdentity{}, err
 	}
 	if e := m.lookup(i.ID); e != nil {
-		e.mu.Lock()
+		if e.controlling.Load() {
+			s.State, s.Health = "unknown", "unknown"
+			return s, listenerIdentity{}, nil
+		}
+		// 控制或编辑正在进行时不要把状态探测排在后面：启动可能等待 90 秒
+		// 就绪，列表和 MCP 查询应立刻返回“未确认”，而不是被锁住。
+		if !e.mu.TryLock() {
+			s.State, s.Health = "unknown", "unknown"
+			return s, listenerIdentity{}, nil
+		}
 		defer e.mu.Unlock()
 		if e.removed {
 			return s, listenerIdentity{}, ErrNotRegistered
@@ -362,6 +381,8 @@ func (m *Manager) Control(ctx context.Context, i Instance, action string) (Statu
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.controlling.Store(true)
+	defer e.controlling.Store(false)
 	if e.removed {
 		return s, ErrNotRegistered
 	}
@@ -393,7 +414,7 @@ func (m *Manager) Control(ctx context.Context, i Instance, action string) (Statu
 	}
 	s, _, err = e.finalStatusIdentity(ctx, readService)
 	if err == nil && s.State != "stopped" {
-		err = fmt.Errorf("middleware did not stop (state %s, PID %d)", s.State, s.PID)
+		err = fmt.Errorf("中间件未停止（状态 %s，PID %d）", s.State, s.PID)
 	}
 	return s, err
 }
@@ -440,13 +461,13 @@ func (e *registration) waitReady(ctx context.Context, query serviceReader) (Stat
 			if ctx.Err() != nil {
 				break
 			}
-			return last, fmt.Errorf("%w: query runtime state: %w", ErrNotReady, err)
+			return last, fmt.Errorf("%w：已启动，但读取运行状态失败：%w", ErrNotReady, err)
 		}
 		if !s.Running {
-			return s, fmt.Errorf("%w: runtime state became %s", ErrNotReady, s.State)
+			return s, fmt.Errorf("%w：已启动，但运行状态变为 %s", ErrNotReady, s.State)
 		}
 		if len(id.pids) == 0 {
-			return s, fmt.Errorf("%w: no attributable listener owner (shared-process service or missing PID)", ErrNotReady)
+			return s, fmt.Errorf("%w：已启动，但无法归属监听进程（共享进程服务或缺少 PID）", ErrNotReady)
 		}
 		out := []BatchResult{{Status: s}}
 		sampleListeners(ctx, out, []listenerIdentity{id}, query, true)
@@ -465,11 +486,11 @@ func (e *registration) waitReady(ctx context.Context, query serviceReader) (Stat
 			break
 		}
 	}
-	reason := "no attributable TCP listener"
+	reason := "未发现可归属的 TCP 监听"
 	if last.ListenerError != "" {
-		reason = "listener discovery failed: " + last.ListenerError
+		reason = "端口监听查询失败：" + last.ListenerError
 	} else if last.Health == "unreachable" {
-		reason = "TCP connection was not established"
+		reason = "TCP 连接未建立"
 	}
 	if observed, _, err := e.finalStatusIdentity(ctx, query); err == nil {
 		if observed.Running && observed.PID == last.PID && e.instance.Mode == ModeExecutable {
@@ -481,7 +502,7 @@ func (e *registration) waitReady(ctx context.Context, query serviceReader) (Stat
 		}
 		last = observed
 	}
-	return last, fmt.Errorf("%w: %s (state %s, PID %d): %w", ErrNotReady, reason, last.State, last.PID, ctx.Err())
+	return last, fmt.Errorf("%w：已启动，但 %s 内未确认 TCP 就绪（%s；状态 %s，PID %d）", ErrNotReady, readinessTimeout, reason, last.State, last.PID)
 }
 
 // Probe checks a TCP handshake, not application-level readiness.
@@ -534,17 +555,35 @@ func probeTCP(ctx context.Context, listeners []Listener) (string, error) {
 	return health, nil
 }
 
-func runBatch(ctx context.Context, instances []Instance, fn func(context.Context, Instance) (Status, error)) []BatchResult {
-	out := make([]BatchResult, 0, len(instances))
-	for _, i := range instances {
-		s, err := fn(ctx, i)
-		r := BatchResult{ID: i.ID, Status: s}
-		if err != nil {
-			r.Error = err.Error()
-			r.NotReady = errors.Is(err, ErrNotReady)
-		}
-		out = append(out, r)
+// RunControlBatch runs different IDs concurrently and returns results in input
+// order. The caller must serialize with other batches and enforce authorization
+// in its control function. Repeated IDs within this batch run in input order.
+func RunControlBatch(ctx context.Context, instances []Instance, control func(context.Context, Instance) (Status, error)) []BatchResult {
+	out := make([]BatchResult, len(instances))
+	groups := make(map[string][]int, len(instances))
+	for n, i := range instances {
+		id := strings.TrimSpace(i.ID)
+		groups[id] = append(groups[id], n)
 	}
+	var workers sync.WaitGroup
+	for _, indices := range groups {
+		workers.Go(func() {
+			for _, n := range indices {
+				i := instances[n]
+				s, err := control(ctx, i)
+				if s.ID == "" {
+					s = initialStatus(i.ID)
+				}
+				r := BatchResult{ID: i.ID, Status: s}
+				if err != nil {
+					r.Error = err.Error()
+					r.NotReady = errors.Is(err, ErrNotReady)
+				}
+				out[n] = r
+			}
+		})
+	}
+	workers.Wait()
 	return out
 }
 
@@ -581,9 +620,14 @@ func observeBatch(ctx context.Context, instances []Instance, read runtimeReader,
 }
 
 func sampleListeners(ctx context.Context, out []BatchResult, ids []listenerIdentity, query serviceReader, probe bool) []error {
-	sample := serviceListenerSample{make(map[uint32]processIdentity), make(map[int][]processEdge), query}
+	return sampleListenersWith(ctx, out, ids, query, probe, openProcessIdentity)
+}
+
+func sampleListenersWith(ctx context.Context, out []BatchResult, ids []listenerIdentity, query serviceReader, probe bool,
+	open func(uint32) (processIdentity, error)) []error {
+	sample := newServiceListenerSample(query)
 	defer sample.close()
-	sample.collect(ctx, out, ids, snapshotProcesses)
+	sample.collect(ctx, out, ids, snapshotProcesses, open)
 	owners := make(map[uint32][]int)
 	for n, id := range ids {
 		if out[n].Error != "" || len(id.pids) == 0 {
@@ -591,9 +635,12 @@ func sampleListeners(ctx context.Context, out []BatchResult, ids []listenerIdent
 		}
 		tree, service := sample.trees[n], id.pids
 		if id.service != "" {
-			if len(tree) != 0 {
+			switch {
+			case len(tree) != 0:
 				service = servicePIDs(tree)
-			} else {
+			case len(id.pids) == 1 && sample.unopened[id.pids[0]] != 0:
+				service = id.pids // only the unopened root itself may own a listener
+			default:
 				service = nil // an unverified root must not claim, or later lose, listeners
 			}
 		}
@@ -612,6 +659,9 @@ func sampleListeners(ctx context.Context, out []BatchResult, ids []listenerIdent
 			return probeStatus(ctx, s)
 		})
 	}
+	// Recheck after probing so an unopened root that exited during the probe
+	// cannot hand its port to a newer process.
+	sample.recheckUnopened(ctx, snapshotProcesses)
 	for n, id := range ids {
 		var err error
 		if probe {
@@ -621,6 +671,15 @@ func sampleListeners(ctx context.Context, out []BatchResult, ids []listenerIdent
 		// so a non-probe status cannot expose a stale or reassigned port.
 		if tree := sample.trees[n]; len(tree) != 0 {
 			if !sample.retain(ctx, &out[n].Status, id.service, tree) {
+				if probe {
+					err = fmt.Errorf("%w: %s", ErrNotReady, out[n].Status.ListenerError)
+				} else {
+					err = errors.New(out[n].Status.ListenerError)
+				}
+			}
+		} else if pid, ok := sample.denied[n]; ok {
+			// A root dropped by the creation-time recheck fails closed here.
+			if !sample.retainRoot(ctx, &out[n].Status, id.service, pid) {
 				if probe {
 					err = fmt.Errorf("%w: %s", ErrNotReady, out[n].Status.ListenerError)
 				} else {
@@ -708,7 +767,7 @@ func probeBatchStatuses(ctx context.Context, out []BatchResult, probe func(conte
 }
 
 func (m *Manager) ControlBatch(ctx context.Context, instances []Instance, action string) []BatchResult {
-	return runBatch(ctx, instances, func(ctx context.Context, i Instance) (Status, error) {
+	return RunControlBatch(ctx, instances, func(ctx context.Context, i Instance) (Status, error) {
 		return m.Control(ctx, i, action)
 	})
 }

@@ -17,9 +17,11 @@ const (
 	captureTimeout = 12 * time.Second
 	captureWidth   = 800 // DIPs
 	captureHeight  = 600
-	maxPNGWidth    = 1600 // physical pixels, accounting for display scaling
-	maxPNGHeight   = 1200
-	maxPNGBytes    = 8 << 20
+	// 截图窗口为 800x600 DIP；300% 缩放时是 2400x1800 物理像素，
+	// 上限留到 400% 以免高 DPI 屏幕上截图必然失败。
+	maxPNGWidth  = 3200 // physical pixels, accounting for display scaling
+	maxPNGHeight = 2400
+	maxPNGBytes  = 8 << 20
 )
 
 // CapturePNG returns a viewport screenshot from an isolated, temporary WebView.

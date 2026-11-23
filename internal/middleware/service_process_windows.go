@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -65,11 +66,11 @@ func snapshotProcesses(ctx context.Context) (processSnapshot, error) {
 			return processSnapshot{}, err
 		}
 		if used > size {
-			return processSnapshot{}, fmt.Errorf("invalid process snapshot size %d", used)
+			return processSnapshot{}, fmt.Errorf("进程快照大小无效：%d", used)
 		}
 		return parseProcessSnapshot(ctx, data[:used])
 	}
-	return processSnapshot{}, fmt.Errorf("process snapshot exceeded size limit")
+	return processSnapshot{}, fmt.Errorf("进程快照超过大小上限")
 }
 
 func parseProcessSnapshot(ctx context.Context, data []byte) (processSnapshot, error) {
@@ -84,7 +85,7 @@ func parseProcessSnapshot(ctx context.Context, data []byte) (processSnapshot, er
 		pid, ppid := uint32(entry.UniqueProcessID), uint32(entry.InheritedFromUniqueProcessID)
 		if pid != 0 {
 			if _, duplicate := snapshot.created[pid]; duplicate {
-				return processSnapshot{}, fmt.Errorf("duplicate PID %d in process snapshot", pid)
+				return processSnapshot{}, fmt.Errorf("进程快照中出现重复 PID %d", pid)
 			}
 			snapshot.created[pid] = uint64(entry.CreateTime)
 			if ppid != 0 {
@@ -100,7 +101,7 @@ func parseProcessSnapshot(ctx context.Context, data []byte) (processSnapshot, er
 		}
 		data = data[next:]
 	}
-	return processSnapshot{}, fmt.Errorf("invalid process snapshot entry")
+	return processSnapshot{}, fmt.Errorf("进程快照条目无效")
 }
 
 type processEdge struct{ pid, parent uint32 }
@@ -111,10 +112,10 @@ func serviceProcessTree(ctx context.Context, root uint32, snapshot processSnapsh
 	pin func(uint32) (processIdentity, error), alive func(processIdentity) bool) ([]processEdge, error) {
 	rootProcess, err := pin(root)
 	if err != nil || !alive(rootProcess) {
-		return nil, fmt.Errorf("service root PID %d cannot be verified", root)
+		return nil, fmt.Errorf("无法确认服务主进程 PID %d", root)
 	}
 	if rootProcess.created != snapshot.created[root] {
-		return nil, fmt.Errorf("service root PID %d changed or is missing from the process snapshot", root)
+		return nil, fmt.Errorf("服务主进程 PID %d 已变化或不在进程快照中", root)
 	}
 	tree := []processEdge{{pid: root}}
 	accepted := map[uint32]bool{root: true}
@@ -133,7 +134,7 @@ func serviceProcessTree(ctx context.Context, root uint32, snapshot processSnapsh
 			child, err := pin(pid)
 			if err != nil {
 				if identityErr == nil {
-					identityErr = fmt.Errorf("verify service descendant PID %d: %w", pid, err)
+					identityErr = fmt.Errorf("确认服务子进程 PID %d 失败：%w", pid, err)
 				}
 				continue
 			}
@@ -164,6 +165,18 @@ type serviceListenerSample struct {
 	processes map[uint32]processIdentity
 	trees     map[int][]processEdge
 	query     serviceReader
+	unopened  map[uint32]uint64 // only SCM roots; never infer their descendants
+	denied    map[int]uint32    // batch index of roots whose handle Windows refused
+}
+
+func newServiceListenerSample(query serviceReader) serviceListenerSample {
+	return serviceListenerSample{
+		processes: make(map[uint32]processIdentity),
+		trees:     make(map[int][]processEdge),
+		query:     query,
+		unopened:  make(map[uint32]uint64),
+		denied:    make(map[int]uint32),
+	}
 }
 
 func (s *serviceListenerSample) close() {
@@ -172,20 +185,41 @@ func (s *serviceListenerSample) close() {
 	}
 }
 
-func (s *serviceListenerSample) alive(pid uint32) bool { return s.processes[pid].alive() }
+func (s *serviceListenerSample) alive(pid uint32) bool {
+	return s.unopened[pid] != 0 || s.processes[pid].alive()
+}
 
-// Pin the SCM roots before reading a single system process snapshot for the batch.
+// With no process handle, match the creation time again after sampling the
+// listener table and probing. A missing snapshot fails closed for these roots.
+func (s *serviceListenerSample) recheckUnopened(ctx context.Context, snapshotFn func(context.Context) (processSnapshot, error)) {
+	if len(s.unopened) == 0 {
+		return
+	}
+	snapshot, err := snapshotFn(ctx)
+	if err != nil {
+		clear(s.unopened)
+		return
+	}
+	for pid, created := range s.unopened {
+		if snapshot.created[pid] != created {
+			delete(s.unopened, pid)
+		}
+	}
+}
+
+// Pin SCM roots when Windows allows it, then read one process snapshot for the batch.
 func (s *serviceListenerSample) collect(ctx context.Context, out []BatchResult, ids []listenerIdentity,
-	snapshotFn func(context.Context) (processSnapshot, error)) {
+	snapshotFn func(context.Context) (processSnapshot, error), open func(uint32) (processIdentity, error)) {
 	roots := make(map[uint32]bool)
 	names := make(map[uint32]string)
 	conflicts := make(map[uint32]bool)
 	eligible := make(map[int]uint32)
+	denied := make(map[int]bool)
 	pin := func(pid uint32) (processIdentity, error) {
 		if p, ok := s.processes[pid]; ok {
 			return p, nil
 		}
-		p, err := openProcessIdentity(pid)
+		p, err := open(pid)
 		if err == nil {
 			s.processes[pid] = p
 		}
@@ -202,7 +236,9 @@ func (s *serviceListenerSample) collect(ctx context.Context, out []BatchResult, 
 		}
 		names[pid] = id.service
 		p, err := pin(pid)
-		if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			eligible[n], denied[n] = pid, true
+		} else if err != nil {
 			out[n].Status.ListenerError = fmt.Sprintf("open SCM process PID %d: %v", pid, err)
 		} else if !p.alive() {
 			out[n].Status.ListenerError = fmt.Sprintf("SCM process PID %d is not live", pid)
@@ -225,6 +261,15 @@ func (s *serviceListenerSample) collect(ctx context.Context, out []BatchResult, 
 			out[n].Status.ListenerError = fmt.Sprintf("read process snapshot: %v", snapshotErr)
 			continue
 		}
+		if denied[n] {
+			s.denied[n] = pid
+			if created := snapshot.created[pid]; created != 0 {
+				s.unopened[pid] = created
+			} else {
+				out[n].Status.ListenerError = fmt.Sprintf("SCM process PID %d is not in the process snapshot", pid)
+			}
+			continue
+		}
 		tree, err := serviceProcessTree(ctx, pid, snapshot, roots, pin, processIdentity.alive)
 		if err != nil {
 			out[n].Status.ListenerError = err.Error()
@@ -237,13 +282,16 @@ func (s *serviceListenerSample) collect(ctx context.Context, out []BatchResult, 
 
 func (s *serviceListenerSample) retain(ctx context.Context, out *Status, service string, tree []processEdge) bool {
 	ss, err := s.query(ctx, service)
-	if err != nil || exclusiveServicePID(ss) != tree[0].pid || !s.alive(tree[0].pid) {
+	if err != nil {
 		out.Listeners = []Listener{}
 		out.Health = "unknown"
-		out.ListenerError = "SCM process identity changed or could not be confirmed"
-		if err != nil {
-			out.ListenerError += ": " + err.Error()
-		}
+		out.ListenerError = "无法确认服务进程身份：" + err.Error()
+		return false
+	}
+	if exclusiveServicePID(ss) != tree[0].pid || !s.alive(tree[0].pid) {
+		out.Listeners = []Listener{}
+		out.Health = "unknown"
+		out.ListenerError = "服务进程已变化或退出，监听归属无法确认"
 		return false
 	}
 	live := liveServiceOwners(tree, s.alive)
@@ -252,6 +300,33 @@ func (s *serviceListenerSample) retain(ctx context.Context, out *Status, service
 	if previous != len(out.Listeners) {
 		out.Health = "unknown"
 		out.ListenerError = "a service listener owner or its parent exited"
+		return false
+	}
+	return true
+}
+
+// An unopened root can only prove its own listeners. Keep the SCM PID and the
+// snapshot creation time equal, and drop every row another process owns.
+func (s *serviceListenerSample) retainRoot(ctx context.Context, out *Status, service string, pid uint32) bool {
+	ss, err := s.query(ctx, service)
+	if err != nil {
+		out.Listeners = []Listener{}
+		out.Health = "unknown"
+		out.ListenerError = "无法确认服务进程身份：" + err.Error()
+		return false
+	}
+	if exclusiveServicePID(ss) != pid || s.unopened[pid] == 0 {
+		out.Listeners = []Listener{}
+		out.Health = "unknown"
+		out.ListenerError = "服务进程已变化或退出，监听归属无法确认"
+		return false
+	}
+	previous := len(out.Listeners)
+	out.Listeners = slices.DeleteFunc(out.Listeners, func(l Listener) bool { return l.PID != pid })
+	if previous != len(out.Listeners) {
+		out.Listeners = []Listener{}
+		out.Health = "unknown"
+		out.ListenerError = "监听归属在采样期间变化"
 		return false
 	}
 	return true

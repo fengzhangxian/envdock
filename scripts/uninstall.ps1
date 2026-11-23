@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()]
-    [string] $InstallDirectory = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\EnvDock'),
+    [string] $InstallDirectory = $PSScriptRoot,
 
     [ValidateNotNullOrEmpty()]
     [string] $StartMenuDirectory = [Environment]::GetFolderPath('Programs')

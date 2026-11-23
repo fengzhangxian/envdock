@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"envdock/internal/winsys"
@@ -22,7 +23,7 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		Scope         string   `json:"scope"`
 		Query         string   `json:"query"`
 		Name          string   `json:"name"`
-		Value         string   `json:"value"`
+		Value         *string  `json:"value"`
 		Names         []string `json:"names"`
 		IncludeValues bool     `json:"includeValues"`
 	}](raw)
@@ -44,6 +45,17 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 			if p.IncludeValues && strings.TrimSpace(p.Query) == "" {
 				return nil, errors.New("读取系统变量原值需要指定变量名称")
 			}
+			// 脱敏时只允许按名称匹配，避免用原值匹配结果反推受保护的值。
+			if !p.IncludeValues && strings.TrimSpace(p.Query) != "" {
+				query := strings.ToLower(strings.TrimSpace(p.Query))
+				matched := v[:0]
+				for _, item := range v {
+					if strings.Contains(strings.ToLower(item.Name), query) {
+						matched = append(matched, item)
+					}
+				}
+				v = matched
+			}
 			for i := range v {
 				if !p.IncludeValues || !strings.EqualFold(strings.TrimSpace(p.Query), v[i].Name) {
 					v[i].Value = "[已脱敏]"
@@ -56,13 +68,22 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		return nil, errors.New("系统级环境变量只能在桌面界面修改")
 	}
 	if action == "env.save" {
-		return done, winsys.SetEnv(p.Scope, p.Name, p.Value, !ai)
+		if p.Value == nil {
+			return nil, errors.New("缺少 value 参数；如需保存空值，请显式传入空字符串")
+		}
+		return done, winsys.SetEnv(p.Scope, p.Name, *p.Value, !ai)
 	}
 	if len(p.Names) == 0 && p.Name != "" {
 		p.Names = []string{p.Name}
 	}
 	if e = validIDs(p.Names); e != nil {
 		return nil, e
+	}
+	// 先校验全部名称，避免批次执行到一半才发现非法名称。
+	for _, name := range p.Names {
+		if e = winsys.ValidateEnvName(name); e != nil {
+			return nil, fmt.Errorf("%s：%w", name, e)
+		}
 	}
 	var failed []string
 	for _, name := range p.Names {
@@ -71,7 +92,7 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		}
 	}
 	if len(failed) > 0 {
-		return nil, errors.New(strings.Join(failed, "；"))
+		return nil, fmt.Errorf("部分变量删除失败（已删除 %d/%d）：%s", len(p.Names)-len(failed), len(p.Names), strings.Join(failed, "；"))
 	}
 	return done, nil
 }

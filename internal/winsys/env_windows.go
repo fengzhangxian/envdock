@@ -125,6 +125,11 @@ func (c envChange) validate() error {
 	return nil
 }
 
+// ValidateEnvName checks a variable name before a batch touches the registry.
+func ValidateEnvName(name string) error {
+	return envChange{op: "delete", name: name}.validate()
+}
+
 func changeEnvironment(scope string, change envChange, elevate bool) error {
 	if _, _, err := environmentKey(scope); err != nil {
 		return err
@@ -142,7 +147,10 @@ func changeEnvironment(scope string, change envChange, elevate bool) error {
 	} else if err := writeEnvironment(scope, change); err != nil {
 		return err
 	}
-	return broadcastEnvironmentChange()
+	if err := broadcastEnvironmentChange(); err != nil {
+		return fmt.Errorf("环境变量已写入，但通知系统刷新失败：%w", err)
+	}
+	return nil
 }
 
 func writeEnvironment(scope string, change envChange) error {

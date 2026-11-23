@@ -3,12 +3,15 @@ package middleware
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestDetectWindowsServiceClassification(t *testing.T) {
@@ -23,9 +26,11 @@ func TestDetectWindowsServiceClassification(t *testing.T) {
 		{"RedisTest", "", `C:\Redis\redis-server.exe --service-run redis.windows.conf`, "redis", `C:\Redis\redis-server.exe`},
 		{"RabbitMQ", "RabbitMQ", `"C:\Program Files\erl\bin\erlsrv.exe"`, "rabbitmq", `C:\Program Files\erl\bin\erlsrv.exe`},
 		{"OtherErlang", "Other Erlang", `C:\erl\bin\erlsrv.exe`, "", ""},
-		{"MySQL80", "MySQL Server", `C:\Windows\System32\cmd.exe /c C:\Tools\mysqld.exe`, "", ""},
-		{"mysql_relative", "MySQL", `bin\mysqld.exe`, "", ""},
-		{"mysql_ambiguous", "MySQL", `C:\Program Files\MySQL\bin\mysqld.exe`, "", ""},
+		// Wrapper services are identified by the service or display name; the
+		// command line is only evidence and never becomes a launch target.
+		{"MySQL80", "MySQL Server", `C:\Windows\System32\cmd.exe /c C:\Tools\mysqld.exe`, "mysql", `C:\Windows\System32\cmd.exe`},
+		{"mysql_relative", "MySQL", `bin\mysqld.exe`, "mysql", ""},
+		{"mysql_ambiguous", "MySQL", `C:\Program Files\MySQL\bin\mysqld.exe`, "mysql", `C:\Program`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,7 +78,7 @@ func TestDetectWindowsExecutableSources(t *testing.T) {
 	}
 	got, err := detectWindowsExecutables(context.Background(), []string{programFiles}, []string{
 		"", ".", "relative", `C:relative`, `\\example.invalid\share`, portable, portable, filepath.Dir(mysql),
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +135,100 @@ func TestDetectWindowsDedupAndStableIDs(t *testing.T) {
 	slices.Reverse(executables)
 	if reversed := mergeWindowsDetections(services, executables); !reflect.DeepEqual(got, reversed) {
 		t.Fatalf("detection changed with inventory order: %+v vs %+v", got, reversed)
+	}
+}
+
+func TestSkippableServiceConfig(t *testing.T) {
+	// Per-user and protected services deny SERVICE_QUERY_CONFIG to standard
+	// users. Detection must not report those as a partial failure, while a
+	// genuine inventory error must still surface.
+	for _, err := range []error{
+		windows.ERROR_ACCESS_DENIED,
+		fmt.Errorf("open service: %w", windows.ERROR_ACCESS_DENIED),
+		windows.ERROR_SERVICE_DOES_NOT_EXIST,
+		windows.ERROR_SERVICE_MARKED_FOR_DELETE,
+	} {
+		if !skippableServiceConfig(err) {
+			t.Errorf("skippableServiceConfig(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, errors.New("unexpected failure"), windows.ERROR_INVALID_HANDLE} {
+		if skippableServiceConfig(err) {
+			t.Errorf("skippableServiceConfig(%v) = true, want false", err)
+		}
+	}
+}
+
+func TestDetectWindowsWrapperServiceKeyword(t *testing.T) {
+	cases := []struct{ name, display, kind, version string }{
+		{"CodexEMQX532", "Codex EMQX 5.3.2 (1883)", "emqx", "5.3.2"},
+		{"CodexKafka431", "Codex Kafka 4.3.1 (9092)", "kafka", "4.3.1"},
+		{"CodexRedis810", "Codex Redis 8.10 (6379)", "redis", "8.10"},
+		{"CodexMySQL84", "Codex MySQL 8.4 (3307)", "mysql", "8.4"},
+	}
+	for _, tc := range cases {
+		got, ok := detectWindowsService(tc.name, tc.display, `"C:\local-service\service-wrappers\`+tc.name+`.exe"`)
+		if !ok || got.instance.Kind != tc.kind || got.instance.Version != tc.version || got.instance.Mode != ModeService || got.instance.Service != tc.name {
+			t.Errorf("%s: %+v, %v", tc.name, got.instance, ok)
+		}
+	}
+	if _, ok := detectWindowsService("McmSvc", "Microsoft Connected Cache", `C:\Windows\System32\svchost.exe -k netsvcs`); ok {
+		t.Error("unrelated wrapper must not be classified")
+	}
+}
+
+func TestDetectWindowsPortableScripts(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`local-service\kafka\bin\windows\kafka-server-start.bat`, "echo kafka")
+	write(`local-service\kafka\config\server.properties`, "process.roles=broker")
+	write(`local-service\emqx\5.3.2\bin\emqx.cmd`, "echo emqx")
+	write(`local-service\elasticsearch\elasticsearch-7.17.24\bin\elasticsearch.bat`, "echo es")
+	write(`local-service\redis\redis-server.exe`, "not executed")
+	write(`local-service\redis\redis.conf`, "port 6379")
+	got, err := detectWindowsExecutables(context.Background(), nil, nil, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKind := make(map[string]Instance)
+	for _, candidate := range got {
+		byKind[candidate.instance.Kind] = candidate.instance
+	}
+	kafka, ok := byKind["kafka"]
+	if !ok || len(kafka.Args) != 1 || !strings.EqualFold(filepath.Base(kafka.Args[0]), "server.properties") || kafka.Mode != ModeExecutable {
+		t.Fatalf("kafka script: %+v (all: %+v)", kafka, got)
+	}
+	if emqx := byKind["emqx"]; emqx.Version != "5.3.2" || len(emqx.Args) != 1 || emqx.Args[0] != "console" {
+		t.Errorf("emqx script: %+v", emqx)
+	}
+	if es := byKind["elasticsearch"]; es.Version != "7.17.24" {
+		t.Errorf("elasticsearch script: %+v", es)
+	}
+	if redis := byKind["redis"]; len(redis.Args) != 1 || redis.Args[0] != "redis.conf" {
+		t.Errorf("redis executable: %+v", redis)
+	}
+}
+
+func TestWindowsVersionToken(t *testing.T) {
+	for text, want := range map[string]string{
+		"Codex Kafka 4.3.1 (9092)": "4.3.1",
+		"127.0.0.1:3306":           "",
+		"elasticsearch-7.17.24":    "7.17.24",
+		"5.3.2":                    "5.3.2",
+		"MySQL80":                  "",
+	} {
+		if got := windowsVersionToken(text); got != want {
+			t.Errorf("windowsVersionToken(%q) = %q, want %q", text, got, want)
+		}
 	}
 }
 

@@ -64,6 +64,34 @@ func TestRegistrationAndBatchGuards(t *testing.T) {
 	}
 }
 
+// A status probe that arrives while a control or edit holds the registration
+// lock must report "unknown" at once instead of waiting for the whole launch.
+func TestStatusDoesNotWaitForRegistrationLock(t *testing.T) {
+	m := New()
+	i, err := m.Register(context.Background(), fixtureInstance(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := m.lookup(i.ID)
+	if e == nil {
+		t.Fatal("registration missing")
+	}
+	e.mu.Lock()
+	started := time.Now()
+	s, err := m.Status(context.Background(), i)
+	elapsed := time.Since(started)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.State != "unknown" || s.Health != "unknown" {
+		t.Fatalf("status during control = %+v, want unknown", s)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("status waited %v for the registration lock", elapsed)
+	}
+}
+
 func TestControlOwnsProcessTreeAndProbe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -219,7 +247,7 @@ func TestExclusiveServiceWrapperAttribution(t *testing.T) {
 	}
 
 	calls := 0
-	sample := serviceListenerSample{make(map[uint32]processIdentity), make(map[int][]processEdge), query}
+	sample := newServiceListenerSample(query)
 	out := []BatchResult{{Status: Status{ID: "a"}}, {Status: Status{ID: "b"}}}
 	sample.collect(ctx, out, []listenerIdentity{
 		{pids: []uint32{root}, service: "fixture-svc"},
@@ -227,7 +255,7 @@ func TestExclusiveServiceWrapperAttribution(t *testing.T) {
 	}, func(ctx context.Context) (processSnapshot, error) {
 		calls++
 		return snapshotProcesses(ctx)
-	})
+	}, openProcessIdentity)
 	sample.close()
 	if calls != 1 {
 		t.Fatalf("read %d process snapshots for one batch", calls)
@@ -274,8 +302,8 @@ func TestControlBatchReadinessTimeoutPreservesRunningState(t *testing.T) {
 	defer cancel()
 	results := m.ControlBatch(ctx, []Instance{i}, "start")
 	r := results[0]
-	if !strings.Contains(r.Error, ErrNotReady.Error()) || !strings.Contains(r.Error, "no attributable TCP listener") ||
-		!strings.Contains(r.Error, context.DeadlineExceeded.Error()) || !r.Status.Running || !r.Status.Owned ||
+	if !strings.Contains(r.Error, ErrNotReady.Error()) || !strings.Contains(r.Error, "未确认 TCP 就绪") ||
+		!strings.Contains(r.Error, "未发现可归属的 TCP 监听") || !r.Status.Running || !r.Status.Owned ||
 		r.Status.State != "running" || r.Status.PID == 0 || r.Status.Health == "reachable" {
 		t.Fatalf("readiness timeout should retain actual running state: %+v", r)
 	}

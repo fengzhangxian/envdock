@@ -111,7 +111,7 @@ func readListenerTable(ctx context.Context, layout listenerTableLayout) ([]byte,
 			return data, nil
 		case windows.ERROR_INSUFFICIENT_BUFFER:
 			if uint64(size) > uint64(^uint(0)>>1) || size <= uint32(len(data)) {
-				return nil, fmt.Errorf("invalid table buffer size %d", size)
+				return nil, fmt.Errorf("端口表缓冲区大小无效：%d", size)
 			}
 			data = make([]byte, size)
 		default:
@@ -123,12 +123,12 @@ func readListenerTable(ctx context.Context, layout listenerTableLayout) ([]byte,
 
 func appendListenerTable(dst []Listener, data []byte, layout listenerTableLayout, owners map[uint32]struct{}) ([]Listener, error) {
 	if len(data) < 4 {
-		return nil, fmt.Errorf("missing table header")
+		return nil, fmt.Errorf("端口表缺少表头")
 	}
 	count := binary.LittleEndian.Uint32(data[:4])
 	data = data[4:]
 	if uint64(count) > uint64(len(data)/layout.rowSize) {
-		return nil, fmt.Errorf("truncated table (%d rows in %d bytes)", count, len(data))
+		return nil, fmt.Errorf("端口表被截断（%d 行，共 %d 字节）", count, len(data))
 	}
 	for i := 0; i < int(count); i++ {
 		row := data[i*layout.rowSize : (i+1)*layout.rowSize]

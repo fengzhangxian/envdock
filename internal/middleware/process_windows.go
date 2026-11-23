@@ -33,6 +33,7 @@ var (
 func (j *processJob) start(ctx context.Context, i Instance) error {
 	pids, err := j.pids()
 	if err != nil || len(pids) != 0 {
+		// 已有进程时启动按幂等处理，随后的就绪检查会报告真实状态。
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -40,7 +41,7 @@ func (j *processJob) start(ctx context.Context, i Instance) error {
 	}
 	h, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return fmt.Errorf("create process job: %w", err)
+		return fmt.Errorf("创建进程作业失败：%w", err)
 	}
 	defer func() {
 		if j.handle != h {
@@ -52,16 +53,16 @@ func (j *processJob) start(ctx context.Context, i Instance) error {
 	// LazyProc.Call keeps pointer arguments live for this synchronous ABI call.
 	if ok, _, err := setJobInformation.Call(uintptr(h), windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits)); ok == 0 {
-		return fmt.Errorf("configure process job: %w", err)
+		return fmt.Errorf("配置进程作业失败：%w", err)
 	}
 	attrs, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
-		return fmt.Errorf("allocate process attributes: %w", err)
+		return fmt.Errorf("分配进程属性失败：%w", err)
 	}
 	defer attrs.Delete()
 	job := h
 	if err := attrs.Update(jobListAttribute, unsafe.Pointer(&job), unsafe.Sizeof(job)); err != nil {
-		return fmt.Errorf("configure atomic job assignment: %w", err)
+		return fmt.Errorf("配置进程作业归属失败：%w", err)
 	}
 	appPath, workPath, err := nativeLaunchPaths(i)
 	if err != nil {
@@ -72,7 +73,7 @@ func (j *processJob) start(ctx context.Context, i Instance) error {
 		script := appPath
 		systemDir, err := windows.GetSystemDirectory()
 		if err != nil {
-			return fmt.Errorf("locate Windows system command processor: %w", err)
+			return fmt.Errorf("定位 Windows 命令处理器失败：%w", err)
 		}
 		appPath = filepath.Join(systemDir, "cmd.exe")
 		commandLine, err = batchCommandLine(appPath, script, i.Args)
@@ -104,7 +105,7 @@ func (j *processJob) start(ctx context.Context, i Instance) error {
 		windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_NO_WINDOW, nil, workDir, &startup.StartupInfo, &info)
 	runtime.KeepAlive(attrs)
 	if err != nil {
-		return fmt.Errorf("start executable in process job: %w", err)
+		return fmt.Errorf("启动程序失败：%w", err)
 	}
 	j.handle, j.rootPID = h, info.ProcessId
 	_ = windows.CloseHandle(info.Thread)
@@ -126,7 +127,7 @@ func (j *processJob) pids() ([]uint32, error) {
 			if errors.Is(err, windows.ERROR_MORE_DATA) || errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
-			return nil, fmt.Errorf("query owned process tree: %w", err)
+			return nil, fmt.Errorf("查询由工作台启动的进程树失败：%w", err)
 		}
 		header := (*[2]uint32)(unsafe.Pointer(&buf[0]))
 		assigned, listed := header[0], header[1]
@@ -135,7 +136,7 @@ func (j *processJob) pids() ([]uint32, error) {
 		}
 		if listed == 0 {
 			if err := windows.CloseHandle(j.handle); err != nil {
-				return nil, fmt.Errorf("close empty process job: %w", err)
+				return nil, fmt.Errorf("关闭空的进程作业失败：%w", err)
 			}
 			j.handle, j.rootPID = 0, 0
 			return nil, nil
@@ -149,7 +150,7 @@ func (j *processJob) pids() ([]uint32, error) {
 		slices.Sort(pids)
 		return pids, nil
 	}
-	return nil, errors.New("owned process tree exceeded the PID snapshot limit")
+	return nil, errors.New("由工作台启动的进程数量超过快照上限")
 }
 
 func (j *processJob) stop(ctx context.Context) error {
@@ -160,7 +161,7 @@ func (j *processJob) stop(ctx context.Context) error {
 		return nil
 	}
 	if err := windows.TerminateJobObject(j.handle, 1); err != nil {
-		return fmt.Errorf("terminate owned process tree: %w", err)
+		return fmt.Errorf("结束由工作台启动的进程树失败：%w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -170,13 +171,13 @@ func (j *processJob) stop(ctx context.Context) error {
 			return err
 		}
 		if err := waitTransition(ctx); err != nil {
-			return fmt.Errorf("wait for owned process tree to exit: %w", err)
+			return fmt.Errorf("等待进程树退出失败：%w", err)
 		}
 	}
 }
 
 func waitTransition(ctx context.Context) error {
-	timer := time.NewTimer(100 * time.Millisecond)
+	timer := time.NewTimer(250 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

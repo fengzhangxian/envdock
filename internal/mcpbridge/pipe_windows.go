@@ -79,9 +79,11 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 		return err
 	}
 	// A protected DACL with only the process user (no administrator group,
-	// service account, or Everyone grants). The owner is checked by Proxy.
+	// service account, or Everyone grants). The owner is checked by Proxy. The
+	// medium mandatory label lets a same-user MCP client that runs without
+	// elevation write to the pipe served by the elevated workbench.
 	pipeAccess := windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
-	sddl := fmt.Sprintf("O:%sD:P(A;;0x%x;;;%s)", sid, pipeAccess, sid)
+	sddl := fmt.Sprintf("O:%sD:P(A;;0x%x;;;%s)S:(ML;;NW;;;ME)", sid, pipeAccess, sid)
 	descriptor, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("build MCP pipe security: %w", err)

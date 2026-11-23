@@ -146,7 +146,7 @@ func TestNativeExecutableRejectsNonLocalPaths(t *testing.T) {
 		} else {
 			i.Executable = tc.path
 		}
-		if _, err := m.Register(context.Background(), i); err == nil || !strings.Contains(err.Error(), "local drive") {
+		if _, err := m.Register(context.Background(), i); err == nil || !strings.Contains(err.Error(), "本机磁盘") {
 			t.Errorf("path %q was not rejected during syntactic validation: %v", tc.path, err)
 		}
 	}
@@ -163,7 +163,7 @@ func TestDetectPortableElasticsearchScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, input := range []struct{ programFiles, pathDirs []string }{{[]string{root}, nil}, {nil, []string{dir}}} {
-		items, err := detectWindowsExecutables(context.Background(), input.programFiles, input.pathDirs)
+		items, err := detectWindowsExecutables(context.Background(), input.programFiles, input.pathDirs, nil)
 		if err != nil || len(items) != 1 || items[0].instance.Kind != "elasticsearch" ||
 			items[0].instance.Mode != ModeExecutable || items[0].instance.Executable != path || items[0].versionPath != "" {
 			t.Fatalf("portable Elasticsearch probe: %+v, %v", items, err)

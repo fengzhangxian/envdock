@@ -41,9 +41,16 @@ if (-not $Uninstall) {
 
 function Assert-EnvDockClosed {
     foreach ($process in Get-Process -Name EnvDock -ErrorAction SilentlyContinue) {
-        if ($process.Path -eq $exePath) {
-            throw "EnvDock is running (PID $($process.Id)). Close EnvDock and retry."
+        # An elevated instance hides its image path; it still holds the workbench,
+        # so replacing files underneath it would keep the old build running.
+        if (-not $process.Path) {
+            throw "EnvDock is running with elevation (PID $($process.Id)). Exit it from the tray and retry."
         }
+        if ($process.Path -ne $exePath) { continue }
+        # MCP stdio proxies share the executable name but do not host the workbench.
+        $commandLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id)" -ErrorAction SilentlyContinue).CommandLine
+        if ($commandLine -match '(?:^|\s)mcp\s*$') { continue }
+        throw "EnvDock is running (PID $($process.Id)). Close EnvDock and retry."
     }
 }
 
@@ -92,6 +99,7 @@ try {
                 $shortcut.TargetPath = $exePath
                 $shortcut.WorkingDirectory = $InstallDirectory
                 $shortcut.Description = 'EnvDock'
+                $shortcut.IconLocation = "$exePath,0"
                 $shortcut.Save()
             }
         }
@@ -146,5 +154,9 @@ finally {
     }
 }
 
-if ($Uninstall) { Write-Output "EnvDock removed. User data was retained. Installation directory: $InstallDirectory" }
+if ($Uninstall) {
+    # The app may own a per-user logon task while autostart is enabled.
+    $null = & schtasks.exe /Delete /TN 'EnvDock' /F 2>&1
+    Write-Output "EnvDock removed. User data was retained. Installation directory: $InstallDirectory"
+}
 else { Write-Output "EnvDock installed to $InstallDirectory. Open EnvDock from the Start menu." }
