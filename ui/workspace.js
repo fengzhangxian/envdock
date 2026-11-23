@@ -182,23 +182,56 @@ async function auditView(ctx) {
       content, h('footer', { className: 'panel-footer' }, h('small', {}, `第 ${offset / AUDIT_LIMIT + 1} 页，每页最多 ${AUDIT_LIMIT} 条`), actions(previous, next))))] };
 }
 
+function formatImportSummary(result) {
+  const added = Number(result?.added || 0);
+  const updated = Number(result?.updated || 0);
+  const skipped = Number(result?.skipped || 0);
+  const parts = [];
+  if (added > 0) parts.push(`新增 ${added} 条`);
+  if (updated > 0) parts.push(`覆盖 ${updated} 条`);
+  if (skipped > 0) parts.push(`跳过 ${skipped} 条`);
+  if (!parts.length) return '备份已导入（备份中无记录）。';
+  return `备份已导入：${parts.join('，')}。`;
+}
+
 function backupView(ctx) {
   const open = (operation) => {
     const exporting = operation === 'export';
     const label = exporting ? '导出备份' : '导入备份';
-    ctx.prompt({ title: label, label, fields: formGrid(field('password', exporting ? '备份密码' : '解锁密码', {
-      type: 'password', required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
-      help: exporting ? '至少 8 个字符，用于保护备份。' : '使用导出备份时设置的密码。',
-    }), !exporting && h('p', { className: 'muted full' }, h('strong', {}, '只导入来源可信的备份。'),
-      '导入仅添加新记录，不覆盖已有记录。若任一记录的 ID 已存在，整批导入将中止，不写入任何记录。')),
+    ctx.prompt({ title: label, label, fields: formGrid(
+      field('password', exporting ? '备份密码' : '解锁密码', {
+        type: 'password', required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
+        help: exporting ? '至少 8 个字符，用于加密保护备份。' : '使用导出备份时设置的密码。',
+      }),
+      exporting && field('confirmPassword', '确认密码', {
+        type: 'password', required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
+        help: '请再次输入相同密码，避免输错导致后续无法解锁。',
+      }),
+      !exporting && field('mode', '遇到重复记录时', {
+        type: 'select', value: 'skip', full: true,
+        options: [
+          ['skip', '跳过已存在（推荐：保留本机已有项，仅导入新记录）'],
+          ['overwrite', '覆盖已存在（用备份替换本机同 ID 记录）'],
+          ['strict', '遇冲突中止（任一 ID 重复则整批不写入）'],
+        ],
+        help: '按记录 ID 判定重复（界面设置固定为同一 ID）。',
+      }),
+      !exporting && h('p', { className: 'muted full' }, h('strong', {}, '只导入来源可信的备份。'),
+        '导入前会校验完整备份文件；如发生校验或写入错误，整批事务会回滚。'),
+    ),
     onSubmit: (form) => ctx.task(async () => {
-      const result = await ctx.call(`backup.${operation}`, { password: valueOf(form, 'password') });
+      const password = valueOf(form, 'password');
+      if (exporting && password !== valueOf(form, 'confirmPassword')) {
+        throw new Error('两次输入的备份密码不一致。');
+      }
+      const payload = exporting ? { password } : { password, mode: valueOf(form, 'mode') || 'skip' };
+      const result = await ctx.call(`backup.${operation}`, payload);
       if (!exporting && !result.cancelled) {
         const settings = await ctx.call('settings.get').catch(() => null);
         if (settings) applyAppearance(settings);
       }
       return result;
-    }, { success: exporting ? '备份已导出。' : '备份已导入。' }) });
+    }, { success: exporting ? '备份已导出。' : formatImportSummary }) });
   };
   return { sections: [panel('迁移与恢复', h('div', { className: 'section-body' },
     h('p', { className: 'muted' }, '使用密码保护本地备份。文件由系统对话框选择并写入，不会上传。'),

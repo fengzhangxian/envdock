@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"envdock/internal/store"
 	"envdock/internal/winsys"
 	"golang.org/x/sys/windows"
 )
@@ -203,6 +204,7 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 	case "backup.export", "backup.import":
 		p, e := decode[struct {
 			Password string `json:"password"`
+			Mode     string `json:"mode"`
 		}](raw)
 		if e != nil {
 			return nil, e
@@ -215,7 +217,16 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 			if e != nil || path == "" {
 				return map[string]bool{"cancelled": true}, e
 			}
-			return done, s.store.Export(ctx, path, p.Password)
+			return done, formatBackupError(s.store.Export(ctx, path, p.Password))
+		}
+		mode := store.RestoreMode(strings.TrimSpace(p.Mode))
+		if mode == "" {
+			mode = store.RestoreStrict
+		}
+		switch mode {
+		case store.RestoreStrict, store.RestoreSkip, store.RestoreOverwrite:
+		default:
+			return nil, errors.New("不支持的导入冲突处理方式")
 		}
 		path, e := s.platform.OpenFile(ctx)
 		if e != nil || path == "" {
@@ -233,8 +244,9 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if e != nil {
 			return nil, e
 		}
-		if e = s.store.RestoreValidated(ctx, path, p.Password, validateBackupRecord); e != nil {
-			return nil, e
+		report, e := s.store.RestoreWithMode(ctx, path, p.Password, mode, validateBackupRecord)
+		if e != nil {
+			return nil, formatBackupError(e)
 		}
 		restored, e := s.Settings(ctx)
 		if e != nil {
@@ -254,7 +266,30 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if e := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries); e != nil {
 			return nil, errors.New("备份已导入；审计日志清理未能完成，可稍后在设置中重新保存保留策略")
 		}
-		return done, nil
+		return map[string]any{
+			"ok":      true,
+			"added":   report.Added,
+			"updated": report.Updated,
+			"skipped": report.Skipped,
+		}, nil
 	}
 	return nil, errors.New("未知数据操作")
+}
+
+func formatBackupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		return errors.New("导入中止：备份中存在与本机重复的记录（例如界面设置或已有条目）。如需保留本机已有项请选择「跳过已存在」，如需用备份替换请选择「覆盖已存在」。")
+	case errors.Is(err, store.ErrBackupAuth):
+		return errors.New("解锁密码不正确，或备份文件已被篡改。")
+	case errors.Is(err, store.ErrInvalidBackup):
+		return errors.New("无效的 EnvDock 备份文件，或文件已损坏。")
+	case errors.Is(err, store.ErrBackupSize):
+		return errors.New("备份数据超出允许的大小或条数限制。")
+	default:
+		return err
+	}
 }

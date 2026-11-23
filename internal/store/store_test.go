@@ -469,3 +469,54 @@ func TestDecodeBackupRejectsMalformedPayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreWithModeHandlesConflicts(t *testing.T) {
+	ctx := context.Background()
+	src := openTestStore(t)
+	must(t, src.Put(ctx, Record{Kind: "config", ID: "a", Data: json.RawMessage(`{"v":"from-backup"}`), Secret: "secret-new"}))
+	must(t, src.Put(ctx, Record{Kind: "config", ID: "b", Data: json.RawMessage(`{"v":"only-in-backup"}`), Secret: "secret-b"}))
+	path := filepath.Join(t.TempDir(), "modes.envdock")
+	must(t, src.Export(ctx, path, "test password"))
+
+	dst := openTestStore(t)
+	must(t, dst.Put(ctx, Record{Kind: "config", ID: "a", Data: json.RawMessage(`{"v":"local"}`), Secret: "secret-local"}))
+
+	if _, err := dst.RestoreWithMode(ctx, path, "test password", RestoreStrict, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("strict mode expected ErrConflict, got %v", err)
+	}
+	if _, err := dst.Get(ctx, "config", "b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("strict mode should roll back all records, got %v", err)
+	}
+
+	skipReport, err := dst.RestoreWithMode(ctx, path, "test password", RestoreSkip, nil)
+	must(t, err)
+	if skipReport != (RestoreReport{Added: 1, Updated: 0, Skipped: 1}) {
+		t.Fatalf("unexpected skip report: %+v", skipReport)
+	}
+	recA, err := dst.Get(ctx, "config", "a")
+	must(t, err)
+	if string(recA.Data) != `{"v":"local"}` {
+		t.Fatalf("skip mode overwrote existing record: %s", recA.Data)
+	}
+	secA, err := dst.Reveal(ctx, "config", "a")
+	must(t, err)
+	if secA != "secret-local" {
+		t.Fatalf("skip mode overwrote existing secret: %q", secA)
+	}
+
+	overwriteReport, err := dst.RestoreWithMode(ctx, path, "test password", RestoreOverwrite, nil)
+	must(t, err)
+	if overwriteReport != (RestoreReport{Added: 0, Updated: 2, Skipped: 0}) {
+		t.Fatalf("unexpected overwrite report: %+v", overwriteReport)
+	}
+	recA, err = dst.Get(ctx, "config", "a")
+	must(t, err)
+	if string(recA.Data) != `{"v":"from-backup"}` {
+		t.Fatalf("overwrite mode did not update record: %s", recA.Data)
+	}
+	secA, err = dst.Reveal(ctx, "config", "a")
+	must(t, err)
+	if secA != "secret-new" {
+		t.Fatalf("overwrite mode did not update secret: %q", secA)
+	}
+}

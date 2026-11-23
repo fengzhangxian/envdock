@@ -115,7 +115,8 @@ function makeContext(session) {
       if (active()) notify();
       try {
         const result = await run();
-        const notice = resultItems ? announceResult(result?.results, resultItems, success) : [success, false];
+        const successText = typeof success === 'function' ? success(result) : success;
+        const notice = resultItems ? announceResult(result?.results, resultItems, successText) : [successText, false];
         if (reload && !result?.cancelled) {
           if (active()) await load(session.page, { keepFeedback: true });
           else if (current?.page === session.page) document.dispatchEvent(new Event('envdock:reload'));

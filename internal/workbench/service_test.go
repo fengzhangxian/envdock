@@ -349,9 +349,23 @@ func TestSettingsFavoritesAndBackup(t *testing.T) {
 	must(t, s, false, "backup.export", password)
 	s2, p2 := setup(t)
 	p2.path = p.path
-	must(t, s2, false, "backup.import", password)
-	if _, e := invoke(t, s2, false, "backup.import", password); e == nil {
-		t.Fatal("备份重复导入未拒绝")
+	res := must(t, s2, false, "backup.import", password).(map[string]any)
+	if res["added"].(int) < 2 {
+		t.Fatalf("expected imported records count, got %+v", res)
+	}
+	if _, e := invoke(t, s2, false, "backup.import", password); e == nil || !strings.Contains(e.Error(), "跳过已存在") {
+		t.Fatalf("备份重复导入应返回中文冲突说明，实际：%v", e)
+	}
+	if _, e := invoke(t, s2, false, "backup.import", map[string]string{"password": "wrong-password-123"}); e == nil || !strings.Contains(e.Error(), "解锁密码不正确") {
+		t.Fatalf("密码错误应返回中文提示，实际：%v", e)
+	}
+	skipRes := must(t, s2, false, "backup.import", map[string]string{"password": "testing-only-backup", "mode": "skip"}).(map[string]any)
+	if skipRes["added"].(int) != 0 || skipRes["skipped"].(int) < 2 {
+		t.Fatalf("skip mode unexpected result: %+v", skipRes)
+	}
+	overRes := must(t, s2, false, "backup.import", map[string]string{"password": "testing-only-backup", "mode": "overwrite"}).(map[string]any)
+	if overRes["updated"].(int) < 2 {
+		t.Fatalf("overwrite mode unexpected result: %+v", overRes)
 	}
 	restored, e := get[Favorite](context.Background(), s2.store, "favorite", v.ID)
 	if e != nil || restored.URL != v.URL {

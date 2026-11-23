@@ -33,8 +33,26 @@ const (
 var (
 	ErrInvalidBackup = errors.New("invalid EnvDock backup")
 	ErrBackupAuth    = errors.New("incorrect backup password or modified backup")
-	errBackupSize    = errors.New("EnvDock backup exceeds size limits")
+	ErrBackupSize    = errors.New("EnvDock backup exceeds size limits")
+	errBackupSize    = ErrBackupSize
 )
+
+// RestoreMode controls how RestoreWithMode handles records whose (kind, id)
+// already exist in the destination store.
+type RestoreMode string
+
+const (
+	RestoreStrict    RestoreMode = "strict"
+	RestoreSkip      RestoreMode = "skip"
+	RestoreOverwrite RestoreMode = "overwrite"
+)
+
+// RestoreReport summarizes how many records were added, updated, or skipped.
+type RestoreReport struct {
+	Added   int `json:"added"`
+	Updated int `json:"updated"`
+	Skipped int `json:"skipped"`
+}
 
 // backupRecord is encrypted as a whole. Encoding the secret as bytes preserves
 // its original bytes even when it is not UTF-8.
@@ -196,35 +214,56 @@ func (s *Store) Restore(ctx context.Context, path, password string) error {
 // record before starting the import. Validators may inspect Secret but must not
 // retain or log it. A rejection is reported without exposing validator errors.
 func (s *Store) RestoreValidated(ctx context.Context, path, password string, validate func(Record) error) error {
+	_, err := s.RestoreWithMode(ctx, path, password, RestoreStrict, validate)
+	return err
+}
+
+// RestoreWithMode validates, authenticates, and applies a backup atomically
+// using the requested conflict policy (strict, skip, or overwrite).
+func (s *Store) RestoreWithMode(ctx context.Context, path, password string, mode RestoreMode, validate func(Record) error) (RestoreReport, error) {
 	if path == "" || password == "" {
-		return errors.New("backup path and password are required")
+		return RestoreReport{}, errors.New("backup path and password are required")
+	}
+	if mode == "" {
+		mode = RestoreStrict
+	}
+	switch mode {
+	case RestoreStrict, RestoreSkip, RestoreOverwrite:
+	default:
+		return RestoreReport{}, fmt.Errorf("unsupported restore mode %q", mode)
 	}
 	records, err := readBackup(ctx, path, password)
 	if err != nil {
-		return err
+		return RestoreReport{}, err
 	}
 	defer clearBackupSecrets(records)
 	if validate != nil {
 		for index, record := range records {
 			if err := ctx.Err(); err != nil {
-				return err
+				return RestoreReport{}, err
 			}
 			if err := validate(Record{Kind: record.Kind, ID: record.ID, Data: bytes.Clone(record.Data), Secret: string(record.Secret)}); err != nil {
-				return fmt.Errorf("%w: validator rejected record %d", ErrInvalidBackup, index+1)
+				return RestoreReport{}, fmt.Errorf("%w: validator rejected record %d", ErrInvalidBackup, index+1)
 			}
 		}
 	}
-	return s.transact(ctx, func(tx *sql.Tx) error {
+	var report RestoreReport
+	err = s.transact(ctx, func(tx *sql.Tx) error {
+		report = RestoreReport{}
 		for _, record := range records {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := insertBackupRecord(ctx, tx, record); err != nil {
+			if err := applyBackupRecord(ctx, tx, record, mode, &report); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return RestoreReport{}, err
+	}
+	return report, nil
 }
 
 func readBackup(ctx context.Context, path, password string) ([]backupRecord, error) {
@@ -361,10 +400,29 @@ func clearBackupSecrets(records []backupRecord) {
 	}
 }
 
-func insertBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord) error {
+func applyBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord, mode RestoreMode, report *RestoreReport) error {
 	ciphertext, err := protectSecret(record.Secret)
 	if err != nil {
 		return err
+	}
+	if mode == RestoreOverwrite {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM records WHERE kind = ? AND id = ?`, record.Kind, record.ID).Scan(&exists)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		existed := err == nil
+		if _, err := tx.ExecContext(ctx, `INSERT INTO records (kind, id, data, secret) VALUES (?, ?, ?, ?)
+			ON CONFLICT(kind, id) DO UPDATE SET data = excluded.data, secret = excluded.secret`,
+			record.Kind, record.ID, []byte(record.Data), ciphertext); err != nil {
+			return err
+		}
+		if existed {
+			report.Updated++
+		} else {
+			report.Added++
+		}
+		return nil
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO records (kind, id, data, secret) VALUES (?, ?, ?, ?)
 		ON CONFLICT(kind, id) DO NOTHING`, record.Kind, record.ID, []byte(record.Data), ciphertext)
@@ -376,7 +434,12 @@ func insertBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord) er
 		return err
 	}
 	if count == 0 {
-		return ErrConflict
+		if mode == RestoreSkip {
+			report.Skipped++
+			return nil
+		}
+		return fmt.Errorf("%w (%s)", ErrConflict, record.Kind)
 	}
+	report.Added++
 	return nil
 }
