@@ -4,13 +4,13 @@
 
 ## 安装
 
-　　需要 Windows 10/11、Microsoft Edge WebView2 Runtime 和 PowerShell 7。解压 Windows 安装包，在解压目录运行：
+　　需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接下载 Release 中的 `.exe` 安装包（如 `EnvDock-windows-amd64-setup.exe` 或 `EnvDock-windows-arm64-setup.exe`）双击完成安装；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-　　安装完成后，从开始菜单打开 EnvDock。EnvDock 只以管理员权限运行：普通方式启动时会由 Windows 弹出 UAC 确认，取消则不会启动。默认安装目录为当前用户的 `%LOCALAPPDATA%\Programs\EnvDock`，数据目录为 `%LOCALAPPDATA%\EnvDock\Data`。更新前先从托盘退出 EnvDock。卸载程序位于安装目录，默认保留数据。
+　　安装完成后，从开始菜单或桌面快捷方式打开 EnvDock。EnvDock 只以管理员权限运行：普通方式启动时会由 Windows 弹出 UAC 确认，取消则不会启动。默认安装目录为当前用户的 `%LOCALAPPDATA%\Programs\EnvDock`，数据目录为 `%LOCALAPPDATA%\EnvDock\Data`。更新前先从托盘退出 EnvDock。通过 Windows「设置 → 应用」或安装目录卸载程序卸载时，默认保留用户数据并清理登录启动任务。
 
 　　「登录时启动」使用当前用户的计划任务，以最高权限在登录时启动，不会在登录时弹出 UAC；关闭该选项会同时删除任务。
 
@@ -35,7 +35,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```powershell
 go test ./...
 go vet ./...
-pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist
+pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.1.0 -Installer
 ```
 
 　　要验证 Windows 服务包装器的启停和子进程端口归属，在管理员 PowerShell 7 中执行以下命令。测试只创建并删除一次性、手动启动的本地服务，不操作已有服务。

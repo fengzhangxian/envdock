@@ -12,7 +12,14 @@ param(
     [string]$ProjectRoot = (Split-Path -Parent $PSScriptRoot),
 
     [ValidateSet('amd64', 'arm64')]
-    [string]$Architecture = 'amd64'
+    [string]$Architecture = 'amd64',
+
+    [ValidateNotNullOrEmpty()]
+    [string]$Version = '0.1.0',
+
+    [switch]$Installer,
+
+    [string]$InnoSetupExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +79,40 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($packageDirectory, $temporaryArchive)
     [IO.File]::Move($temporaryArchive, $archivePath, $true)
     Write-Output $archivePath
+
+    if ($Installer) {
+        $issPath = Join-Path $PSScriptRoot 'envdock.iss'
+        if (-not (Test-Path -LiteralPath $issPath -PathType Leaf)) {
+            throw "Inno Setup script is missing: '$issPath'."
+        }
+
+        $isccPath = $InnoSetupExe
+        if (-not $isccPath) {
+            $isccCmd = Get-Command -Name 'ISCC.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($isccCmd) {
+                $isccPath = $isccCmd.Source
+            } else {
+                $candidates = @(
+                    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+                    'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+                    'C:\Program Files\Inno Setup 6\ISCC.exe'
+                )
+                $isccPath = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            }
+        }
+        if (-not $isccPath -or -not (Test-Path -LiteralPath $isccPath -PathType Leaf)) {
+            throw "Inno Setup compiler (ISCC.exe) was not found. Install Inno Setup 6 or pass -InnoSetupExe."
+        }
+
+        $setupBaseName = "EnvDock-windows-$targetArch-setup"
+        $setupPath = Join-Path $outputPath "$setupBaseName.exe"
+        $normalizedVersion = $Version.TrimStart('v', 'V')
+        & $isccPath /Q "/DAppVersion=$normalizedVersion" "/DAppArch=$targetArch" "/DSourceDir=$packageDirectory" "/DOutputDir=$outputPath" "/DOutputBaseFilename=$setupBaseName" $issPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
+        }
+        Write-Output $setupPath
+    }
 } finally {
     try {
         if ($buildDirectory -and [IO.Directory]::Exists($buildDirectory)) {
