@@ -45,8 +45,431 @@ function favoriteRow(ctx, item, capturePreview, edit) {
     iconButton('image', `截取 ${item.name}`, capture), iconButton('edit', `编辑 ${item.name}`, () => edit(item))] };
 }
 
+function formatFavoriteImportSummary(result) {
+  const added = Number(result?.added || 0);
+  const updated = Number(result?.updated || 0);
+  const skipped = Number(result?.skipped || 0);
+  const parts = [];
+  if (added > 0) parts.push(`新增 ${added} 条`);
+  if (updated > 0) parts.push(`更新 ${updated} 条`);
+  if (skipped > 0) parts.push(`跳过 ${skipped} 条`);
+  if (!parts.length) return '导入完成（未写入新条目）。';
+  return `收藏导入完成：${parts.join('，')}。`;
+}
+
+function importFavoritesDialog(ctx) {
+  let preview = null;
+  const selected = new Set();
+  const expandedGroups = new Set();
+  let filterText = '';
+  let tagValue = '';
+  let conflictMode = 'skip';
+
+  const statusLine = h('p', { className: 'muted' }, '正在扫描本机浏览器书签…');
+  const sourceList = h('div', { className: 'import-source-list' });
+  const infinityStatusLine = h('p', { className: 'muted' }, '正在自动识别本机 Infinity 插件数据与 .infinity 备份文件…');
+  const infinitySourceList = h('div', { className: 'import-source-list' });
+  const previewArea = h('div', { className: 'import-preview-area' });
+
+  const blockEnter = (event) => {
+    if (event.key === 'Enter') event.preventDefault();
+  };
+
+  let summaryTitleEl = null;
+  let summaryCountEl = null;
+  let treeEl = null;
+
+  const currentFilteredEntries = () => {
+    const items = preview?.items || [];
+    return items
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !filterText.trim() || textMatches(filterText, [item.name, item.url, item.group]));
+  };
+
+  const updateSummaryCount = () => {
+    if (!preview || !summaryCountEl) return;
+    const items = preview.items || [];
+    const totalNew = items.filter((item) => !item.duplicate).length;
+    summaryCountEl.textContent = `共 ${items.length} 条（新增 ${totalNew}，已存在 ${preview.duplicateCount || 0}${preview.skippedInvalid ? `，已跳过非网页 ${preview.skippedInvalid}` : ''}），当前已选 ${selected.size} 条`;
+  };
+
+  const renderTreeOnly = () => {
+    if (!preview || !treeEl) return;
+    const prevScroll = treeEl.scrollTop;
+    const filtered = currentFilteredEntries();
+    const grouped = new Map();
+    for (const entry of filtered) {
+      const groupName = entry.item.group || '未分组';
+      if (!grouped.has(groupName)) grouped.set(groupName, []);
+      grouped.get(groupName).push(entry);
+    }
+
+    const groupNodes = [...grouped.entries()].map(([groupName, entries]) => {
+      const checkedCount = entries.filter(({ idx }) => selected.has(idx)).length;
+      const groupCountEl = h('small', { className: 'muted' }, `${checkedCount} / ${entries.length}`);
+      const rowBoxes = [];
+      const syncGroupHeader = () => {
+        const count = entries.filter(({ idx }) => selected.has(idx)).length;
+        groupCheck.checked = entries.length > 0 && count === entries.length;
+        groupCheck.indeterminate = count > 0 && count < entries.length;
+        groupCountEl.textContent = `${count} / ${entries.length}`;
+        updateSummaryCount();
+      };
+      const groupCheck = h('input', {
+        type: 'checkbox',
+        checked: entries.length > 0 && checkedCount === entries.length,
+        onChange: (e) => {
+          entries.forEach(({ idx }, i) => {
+            if (e.target.checked) selected.add(idx);
+            else selected.delete(idx);
+            if (rowBoxes[i]) rowBoxes[i].checked = e.target.checked;
+          });
+          syncGroupHeader();
+        },
+      });
+      groupCheck.indeterminate = checkedCount > 0 && checkedCount < entries.length;
+
+      const rows = entries.map(({ item, idx }) => {
+        const box = h('input', {
+          type: 'checkbox',
+          checked: selected.has(idx),
+          onChange: (e) => {
+            if (e.target.checked) selected.add(idx);
+            else selected.delete(idx);
+            syncGroupHeader();
+          },
+        });
+        rowBoxes.push(box);
+        return h('label', { className: 'import-item-row' },
+          box,
+          h('span', { className: 'import-item-main' },
+            h('span', { className: 'import-item-name' }, item.name,
+              item.duplicate && h('small', { className: 'tag' }, '已存在')),
+            h('small', { className: 'muted mono import-item-url' }, item.url),
+          ),
+        );
+      });
+
+      const details = h('details', { className: 'import-group', open: expandedGroups.has(groupName) },
+        h('summary', { className: 'import-group-head' },
+          h('span', { className: 'import-group-check', onClick: (e) => e.stopPropagation() }, groupCheck),
+          h('strong', {}, groupName),
+          groupCountEl,
+        ),
+        h('div', { className: 'import-group-items' }, rows),
+      );
+      details.addEventListener('toggle', () => {
+        if (details.open) expandedGroups.add(groupName);
+        else expandedGroups.delete(groupName);
+      });
+      return details;
+    });
+
+    treeEl.replaceChildren(...(groupNodes.length ? groupNodes : [h('p', { className: 'muted' }, '当前筛选条件下没有条目。')]));
+    treeEl.scrollTop = prevScroll;
+    updateSummaryCount();
+  };
+
+  const mountPreviewShell = () => {
+    if (!preview) {
+      summaryTitleEl = summaryCountEl = treeEl = null;
+      previewArea.replaceChildren(h('p', { className: 'muted import-empty-tip' },
+        '请选择上方的本机浏览器书签，或选择导出的书签文件 / Infinity 备份文件以预览可导入列表。'));
+      return;
+    }
+
+    summaryTitleEl = h('strong', {}, preview.sourceLabel);
+    summaryCountEl = h('span', { className: 'muted' });
+    const summary = h('div', { className: 'import-summary' }, summaryTitleEl, summaryCountEl);
+
+    const tagInput = h('input', {
+      type: 'text',
+      value: tagValue,
+      placeholder: '留空则不额外加标签，多个用逗号分隔',
+      'aria-label': '来源标签',
+      onKeydown: blockEnter,
+      onInput: (e) => { tagValue = e.target.value; },
+    });
+    const modeSelect = h('select', {
+      'aria-label': '重复网址处理方式',
+      onChange: (e) => { conflictMode = e.target.value; },
+    },
+    h('option', { value: 'skip', selected: conflictMode === 'skip' }, '跳过已存在相同网址（推荐）'),
+    h('option', { value: 'overwrite', selected: conflictMode === 'overwrite' }, '覆盖更新已存在网址'));
+    modeSelect.value = conflictMode;
+
+    const searchInput = h('input', {
+      type: 'search',
+      value: filterText,
+      placeholder: '筛选待导入条目（支持拼音）',
+      'aria-label': '筛选待导入条目',
+      onKeydown: blockEnter,
+      onInput: (e) => { filterText = e.target.value; renderTreeOnly(); },
+    });
+
+    const selectAllNew = button('仅选新增', () => {
+      selected.clear();
+      (preview.items || []).forEach((item, idx) => { if (!item.duplicate) selected.add(idx); });
+      renderTreeOnly();
+    });
+    const selectAll = button('全选当前', () => {
+      currentFilteredEntries().forEach(({ idx }) => selected.add(idx));
+      renderTreeOnly();
+    });
+    const clearAll = button('清空勾选', () => {
+      currentFilteredEntries().forEach(({ idx }) => selected.delete(idx));
+      renderTreeOnly();
+    });
+
+    treeEl = h('div', { className: 'import-tree' });
+    previewArea.replaceChildren(
+      summary,
+      h('div', { className: 'import-options-grid' },
+        h('div', { className: 'field' }, h('label', {}, '来源标签（便于后续筛选或清理）', tagInput)),
+        h('div', { className: 'field' }, h('label', {}, '遇到重复网址时', modeSelect)),
+      ),
+      h('div', { className: 'import-filter-bar' }, searchInput, actions(selectAllNew, selectAll, clearAll)),
+      treeEl,
+    );
+    renderTreeOnly();
+  };
+
+  const loadSource = async (payload) => {
+    try {
+      const result = await ctx.call('favorite.importParse', payload);
+      if (result?.cancelled) return;
+      preview = result;
+      tagValue = result.defaultTag || '';
+      filterText = '';
+      selected.clear();
+      expandedGroups.clear();
+      const groupSet = new Set();
+      (result.items || []).forEach((item, idx) => {
+        if (!item.duplicate) selected.add(idx);
+        groupSet.add(item.group || '未分组');
+      });
+      if (groupSet.size <= 6) {
+        for (const g of groupSet) expandedGroups.add(g);
+      }
+      mountPreviewShell();
+    } catch (error) {
+      preview = null;
+      selected.clear();
+      expandedGroups.clear();
+      summaryTitleEl = summaryCountEl = treeEl = null;
+      previewArea.replaceChildren(h('p', { className: 'feedback', 'data-state': 'error', role: 'alert' }, error?.message || '解析导入来源失败。'));
+    }
+  };
+
+  const fileActions = h('div', { className: 'import-source-panels' },
+    h('fieldset', { className: 'import-source-box' },
+      h('legend', {}, '本机浏览器书签'),
+      statusLine,
+      sourceList,
+      h('div', { className: 'actions' },
+        button('选择书签文件（.html / Bookmarks）', () => { void loadSource({ source: 'file' }); }),
+      ),
+    ),
+    h('fieldset', { className: 'import-source-box' },
+      h('legend', {}, 'Infinity 新标签页'),
+      infinityStatusLine,
+      infinitySourceList,
+      h('div', { className: 'actions' },
+        button('手动选择备份文件（.infinity / .json）', () => { void loadSource({ source: 'infinity' }); }),
+      ),
+    ),
+  );
+
+  mountPreviewShell();
+
+  void ctx.call('favorite.importSources').then(({ items = [], infinitySources = [] }) => {
+    if (!items.length) {
+      statusLine.textContent = '未检测到 Chrome / Edge / Brave 本地书签，可直接点击下方选择导出的书签文件。';
+      sourceList.replaceChildren();
+    } else {
+      statusLine.textContent = `检测到 ${items.length} 个本机浏览器书签配置，点击即可读取预览：`;
+      sourceList.replaceChildren(...items.map((src) => button(
+        `${src.browser} · ${src.profile}（${src.count} 条）`,
+        () => { void loadSource({ source: 'browser', path: src.path }); },
+      )));
+    }
+
+    if (!infinitySources.length) {
+      infinityStatusLine.textContent = '未在浏览器或下载/桌面目录检测到 Infinity 数据，可点击下方手动选择导出的 .infinity 文件。';
+      infinitySourceList.replaceChildren();
+    } else {
+      infinityStatusLine.textContent = `自动识别到 ${infinitySources.length} 个 Infinity 数据源，点击即可读取预览（无需手动找文件）：`;
+      infinitySourceList.replaceChildren(...infinitySources.map((src) => button(
+        `${src.kind === 'extension' ? '插件 · ' : '文件 · '}${src.label}（${src.count} 条）`,
+        () => {
+          const payload = src.kind === 'extension'
+            ? { source: 'infinity_ext', path: src.path, key: src.key }
+            : { source: 'infinity_file', path: src.path };
+          void loadSource(payload);
+        },
+        src.kind === 'extension' ? 'primary' : '',
+      )));
+    }
+  }).catch(() => {
+    statusLine.textContent = '扫描本机浏览器书签失败，可直接选择导出的书签文件。';
+    infinityStatusLine.textContent = '自动识别 Infinity 失败，可直接手动选择导出的 .infinity 备份文件。';
+  });
+
+  ctx.prompt({
+    title: '导入网页收藏',
+    label: '导入所选',
+    size: 'wide',
+    fields: h('div', { className: 'import-dialog-root' }, fileActions, previewArea),
+    onSubmit: async () => {
+      if (!preview || !preview.items?.length) throw new Error('请先选择并加载要导入的书签或 Infinity 备份。');
+      const chosen = preview.items.filter((_, idx) => selected.has(idx));
+      if (!chosen.length) throw new Error('请至少勾选一条要导入的收藏。');
+      await ctx.task(
+        () => ctx.call('favorite.importCommit', { items: chosen, mode: conflictMode, defaultTag: tagValue }),
+        { reload: true, success: formatFavoriteImportSummary },
+      );
+    },
+  });
+}
+
+function formatSyncTime(value) {
+  if (!value) return '尚未同步';
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? String(value) : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(date);
+}
+
+function formatFavoriteSyncToast(status) {
+  const parts = [];
+  if (status.lastAdded > 0) parts.push(`新增 ${status.lastAdded} 条`);
+  if (status.lastSkipped > 0) parts.push(`去重跳过 ${status.lastSkipped} 条`);
+  if (!parts.length) return '同步完成：暂无新增网址。';
+  return `单向同步完成：${parts.join('，')}。`;
+}
+
+async function favoriteSyncDialog(ctx) {
+  let status;
+  try {
+    status = await ctx.call('favorite.syncStatus');
+  } catch (error) {
+    ctx.notify(error?.message || '读取同步状态失败。', true);
+    return;
+  }
+
+  const enabledBox = check('favoriteSyncEnabled', '启用定时单向同步（增量新增、自动去重，不修改或删除已有收藏）', status.enabled);
+  const chromeBmBox = check('favoriteSyncChromeBookmarks', 'Chrome 书签', status.chromeBookmarks);
+  const chromeInfBox = check('favoriteSyncChromeInfinity', 'Chrome Infinity 新标签页', status.chromeInfinity);
+
+  const intervals = [
+    ['5', '每 5 分钟'],
+    ['15', '每 15 分钟'],
+    ['30', '每 30 分钟（推荐）'],
+    ['60', '每 1 小时'],
+    ['180', '每 3 小时'],
+    ['360', '每 6 小时'],
+  ];
+  const currentInterval = String(status.intervalMinutes || 30);
+  if (!intervals.some(([val]) => val === currentInterval)) {
+    intervals.push([currentInterval, `每 ${currentInterval} 分钟`]);
+  }
+  const intervalField = field('favoriteSyncIntervalMinutes', '同步频率', {
+    choices: intervals,
+    value: currentInterval,
+    help: '仅单向从 Chrome 读取新网址增量入库；你在 EnvDock 手动删除的已同步网址会被记入忽略列表，不会反复复活。',
+  });
+
+  const statusBox = h('div', { className: 'sync-status-card' });
+  const renderStatus = (st) => {
+    const summary = st.lastSyncAt
+      ? `上次同步：${formatSyncTime(st.lastSyncAt)} · 本次扫描 ${st.lastTotal} 条（新增 ${st.lastAdded}，跳过重复/已忽略 ${st.lastSkipped}）`
+      : '尚未执行过自动同步。';
+    statusBox.replaceChildren(...[
+      h('p', {}, h('strong', {}, st.enabled ? `状态：已开启（每 ${st.intervalMinutes} 分钟）` : '状态：未开启')),
+      h('p', { className: 'muted' }, summary),
+      st.ignoredCount > 0 && h('p', { className: 'muted' }, `已忽略 ${st.ignoredCount} 条你在 EnvDock 手动删除过的网址。`),
+      st.lastError && h('p', { className: 'feedback', 'data-state': 'error', role: 'alert' }, `上次同步异常：${st.lastError}`),
+    ].filter(Boolean));
+  };
+  renderStatus(status);
+
+  const syncNowBtn = button('立即同步一次', async () => {
+    syncNowBtn.disabled = true;
+    const prevText = syncNowBtn.textContent;
+    syncNowBtn.textContent = '正在同步…';
+    try {
+      const form = syncNowBtn.closest('form');
+      const data = new FormData(form);
+      const patch = {
+        favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
+        favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
+      };
+      if (!patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
+        throw new Error('请至少勾选一个同步来源。');
+      }
+      await ctx.call('settings.save', { patch });
+      const fresh = await ctx.call('favorite.syncNow');
+      status = fresh;
+      renderStatus(fresh);
+      ctx.notify(formatFavoriteSyncToast(fresh));
+      if (fresh.lastAdded > 0) {
+        if (ctx.active()) void ctx.reload();
+        else document.dispatchEvent(new Event('envdock:reload'));
+      }
+    } catch (error) {
+      renderStatus({ ...status, lastError: error?.message || '同步未完成。' });
+    } finally {
+      syncNowBtn.disabled = false;
+      syncNowBtn.textContent = prevText;
+    }
+  });
+
+  const resetIgnoredBtn = button('重置已删除忽略记录', async () => {
+    resetIgnoredBtn.disabled = true;
+    try {
+      status = await ctx.call('favorite.syncResetIgnored');
+      renderStatus(status);
+      ctx.notify('已清空忽略记录，下次同步会重新补回之前删除的网址。');
+    } catch (error) {
+      ctx.notify(error?.message || '重置失败。', true);
+    } finally {
+      resetIgnoredBtn.disabled = status.ignoredCount === 0;
+    }
+  });
+  resetIgnoredBtn.disabled = !status.ignoredCount;
+
+  ctx.prompt({
+    title: '定时单向同步（Chrome）',
+    label: '保存设置',
+    size: 'form',
+    fields: h('div', { className: 'sync-dialog-root' },
+      enabledBox,
+      h('fieldset', {}, h('legend', {}, '同步来源（只读单向同步）'), h('div', { className: 'sync-source-checks' }, chromeBmBox, chromeInfBox)),
+      intervalField,
+      statusBox,
+      h('div', { className: 'actions' }, syncNowBtn, resetIgnoredBtn),
+    ),
+    onSubmit: async (data) => {
+      const patch = {
+        favoriteSyncEnabled: checked(data, 'favoriteSyncEnabled'),
+        favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
+        favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
+        favoriteSyncIntervalMinutes: Number(valueOf(data, 'favoriteSyncIntervalMinutes')) || 30,
+      };
+      if (patch.favoriteSyncEnabled && !patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
+        throw new Error('开启定时同步时，请至少勾选一个同步来源。');
+      }
+      await ctx.task(() => ctx.call('settings.save', { patch }), {
+        reload: true,
+        success: patch.favoriteSyncEnabled ? `已开启定时单向同步（每 ${patch.favoriteSyncIntervalMinutes} 分钟增量去重同步）。` : '已保存同步设置（定时同步已关闭）。',
+      });
+    },
+  });
+}
+
 async function favoriteView(ctx) {
-  const items = await ctx.list('favorite.list');
+  const [items, syncStatus] = await Promise.all([
+    ctx.list('favorite.list'),
+    ctx.call('favorite.syncStatus').catch(() => ({ enabled: false })),
+  ]);
   const previews = new Map();
   const unique = (values) => [...new Set(values.filter(Boolean))].sort((left, right) => left.localeCompare(right, 'zh-CN'));
   const groups = unique(items.map((item) => item.group));
@@ -101,7 +524,16 @@ async function favoriteView(ctx) {
   const clear = () => ctx.prompt({ title: '清空截图缓存', label: '清空', danger: true,
     fields: h('p', {}, '删除所有已生成的网页截图，不移除收藏。'),
     onSubmit: () => ctx.task(() => ctx.call('favorite.clearCache'), { reload: true, success: '截图缓存已清空。' }) });
-  return { actions: [button('清空截图缓存', clear), button('新增收藏', add, 'primary')], sections: [panel('收藏列表', h('div', { className: 'list-stack' }, toolbar, content))] };
+  const syncLabel = syncStatus?.enabled ? `定时同步（${syncStatus.intervalMinutes}m）` : '定时同步';
+  return {
+    actions: [
+      button('清空截图缓存', clear),
+      button(syncLabel, () => { void favoriteSyncDialog(ctx); }),
+      button('导入', () => importFavoritesDialog(ctx)),
+      button('新增收藏', add, 'primary'),
+    ],
+    sections: [panel('收藏列表', h('div', { className: 'list-stack' }, toolbar, content))],
+  };
 }
 
 async function mcpView(ctx) {
@@ -208,8 +640,8 @@ function backupView(ctx) {
         help: '请再次输入相同密码，避免输错导致后续无法解锁。',
       }),
       !exporting && field('mode', '遇到重复记录时', {
-        type: 'select', value: 'skip', full: true,
-        options: [
+        value: 'skip', full: true,
+        choices: [
           ['skip', '跳过已存在（推荐：保留本机已有项，仅导入新记录）'],
           ['overwrite', '覆盖已存在（用备份替换本机同 ID 记录）'],
           ['strict', '遇冲突中止（任一 ID 重复则整批不写入）'],
@@ -287,7 +719,103 @@ function paletteFields(settings) {
     glassSlider('glass', '模糊强度', settings.glass))];
 }
 
-function settingsFields(settings) {
+const CODE_PUNCTUATION = {
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+  Semicolon: ';', Quote: "'", Backquote: '`', Comma: ',', Period: '.', Slash: '/',
+};
+
+function formatRecordedShortcut(event) {
+  const mods = [];
+  if (event.ctrlKey) mods.push('Ctrl');
+  if (event.altKey) mods.push('Alt');
+  if (event.shiftKey) mods.push('Shift');
+  if (event.metaKey) mods.push('Super');
+  const ignore = new Set(['Control', 'Alt', 'Shift', 'Meta', 'OS', 'Process', 'Unidentified']);
+  if (ignore.has(event.key)) return { mods, key: '' };
+  let key = '';
+  if (event.code === 'Space' || event.key === ' ') key = 'Space';
+  else if (/^Key([A-Z])$/.test(event.code)) key = event.code.slice(3);
+  else if (/^Digit([0-9])$/.test(event.code)) key = event.code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(event.code)) key = event.code;
+  else if (event.code in CODE_PUNCTUATION) key = CODE_PUNCTUATION[event.code];
+  else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) key = event.key.replace('Arrow', '');
+  else if (['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Insert'].includes(event.key)) key = event.key;
+  return { mods, key };
+}
+
+function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', help = '', runtimeError = '', conflictInputName = '' } = {}) {
+  const hiddenInput = h('input', { type: 'hidden', name, value: initialValue || '' });
+  const display = h('span', { className: 'hotkey-value mono' }, initialValue || '已禁用');
+  const tip = h('small', { className: 'muted' }, '点击后按组合键');
+  const status = h('small', { className: runtimeError ? 'hotkey-hint error' : 'hotkey-hint muted' }, runtimeError || help);
+  let recording = false;
+
+  const setValue = (val, message = '', isError = false) => {
+    hiddenInput.value = val;
+    display.textContent = val || '已禁用';
+    status.textContent = message || help;
+    status.className = isError ? 'hotkey-hint error' : 'hotkey-hint muted';
+  };
+
+  const stopRecording = () => {
+    recording = false;
+    recorder.classList.remove('recording');
+    tip.textContent = '点击后按组合键';
+  };
+
+  const recorder = h('button', {
+    type: 'button',
+    className: 'hotkey-recorder-btn',
+    onClick: () => {
+      recording = !recording;
+      recorder.classList.toggle('recording', recording);
+      tip.textContent = recording ? '请直接按下组合键…' : '点击后按组合键';
+      if (recording) recorder.focus();
+    },
+    onBlur: () => { if (recording) stopRecording(); },
+    onKeydown: (event) => {
+      if (!recording) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+        stopRecording();
+        return;
+      }
+      const { mods, key } = formatRecordedShortcut(event);
+      if (!key) return;
+      if (!mods.length) {
+        status.textContent = '快捷键必须包含至少一个修饰键（如 Alt / Ctrl / Shift）。';
+        status.className = 'hotkey-hint error';
+        return;
+      }
+      const combo = [...mods, key].join('+');
+      const form = recorder.closest('form');
+      const other = conflictInputName && form?.elements.namedItem(conflictInputName)?.value?.trim();
+      if (other && other.toLowerCase() === combo.toLowerCase()) {
+        status.textContent = `不能与主窗口快捷键（${other}）重复，请换一组快捷键。`;
+        status.className = 'hotkey-hint error';
+        return;
+      }
+      stopRecording();
+      setValue(combo, `已录制 ${combo}，点击下方「保存设置」生效。`);
+    },
+  }, display, tip);
+
+  const controls = h('div', { className: 'hotkey-recorder-row' },
+    recorder,
+    defaultValue ? button('恢复默认', () => { stopRecording(); setValue(defaultValue, `已恢复默认 ${defaultValue}，点击「保存设置」生效。`); }) : null,
+    button('禁用', () => { stopRecording(); setValue('', '已禁用快捷键，点击「保存设置」生效。'); }),
+  );
+
+  return h('div', { className: 'field full hotkey-field' },
+    h('label', {}, label),
+    hiddenInput,
+    controls,
+    status,
+  );
+}
+
+function settingsFields(settings, runtime = {}) {
   const numbers = (key, label, min, max, step = 1, help) => field(key, label, {
     type: 'number', required: true, min, max, step, value: settings[key], help,
   });
@@ -296,14 +824,24 @@ function settingsFields(settings) {
   return [group('外观', ...paletteFields(settings), field('font', '字体', { choices: fontChoices, value: settings.font || 'system' }),
     numbers('fontSize', '字号（px）', 11, 28), numbers('lineHeight', '行高', 1.1, 2.2, 'any')),
   group('启动与托盘', h('div', { className: 'autostart-setting' }, check('autostart', '开机启动', settings.autostart), h('small', {}, '登录 Windows 后自动打开 EnvDock。')), check('minimizeToTray', '最小化到托盘', settings.minimizeToTray),
-    check('closeToTray', '关闭窗口时保留在托盘', settings.closeToTray), field('hotkey', '全局快捷键', { value: settings.hotkey, help: '留空时不注册快捷键。', sizeHint: 'medium' })),
+    check('closeToTray', '关闭窗口时保留在托盘', settings.closeToTray),
+    field('hotkey', '打开主窗口快捷键', { value: settings.hotkey, help: '留空时不注册主窗口快捷键。', sizeHint: 'medium' }),
+    hotkeyRecorderField('quickSearchHotkey', '快速搜索工具条快捷键', settings.quickSearchHotkey, {
+      defaultValue: 'Alt+Space',
+      help: '默认 Alt+Space；如与 Listary 等软件冲突，点击上方录制框按新组合键即可替换。',
+      runtimeError: runtime.quickSearchHotkeyError || '',
+      conflictInputName: 'hotkey',
+    })),
   group('审计保留', numbers('auditRetentionDays', '保留天数', 1, 3650), numbers('auditMaxEntries', '最多保留条数', 10, 500000))];
 }
 
 async function settingsView(ctx) {
-  let settings = await ctx.call('settings.get');
+  let [settings, runtime] = await Promise.all([
+    ctx.call('settings.get'),
+    ctx.call('settings.runtime').catch(() => ({})),
+  ]);
   if (ctx.active()) applyAppearance(settings);
-  const form = h('form', { autocomplete: 'off' }, settingsFields(settings),
+  const form = h('form', { autocomplete: 'off' }, settingsFields(settings, runtime),
     h('div', { className: 'actions settings-footer' }, h('button', { type: 'submit', className: 'primary' }, '保存设置')));
   const paletteInputs = ['theme', 'glass', 'glassTransparency'];
   const preview = () => {
@@ -317,7 +855,7 @@ async function settingsView(ctx) {
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const data = new FormData(form);
-    const patch = Object.fromEntries([...paletteInputs, 'font', 'hotkey', 'fontSize', 'lineHeight', 'auditRetentionDays', 'auditMaxEntries',
+    const patch = Object.fromEntries([...paletteInputs, 'font', 'hotkey', 'quickSearchHotkey', 'fontSize', 'lineHeight', 'auditRetentionDays', 'auditMaxEntries',
       'autostart', 'minimizeToTray', 'closeToTray'].map((key) => {
       const input = form.elements.namedItem(key);
       if (input.type === 'checkbox') return [key, checked(data, key)];

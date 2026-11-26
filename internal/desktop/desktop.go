@@ -20,10 +20,11 @@ import (
 // Options configures the initial native settings. Supply Services to share the
 // desktop capabilities with the business layer.
 type Options struct {
-	Services       *Services
-	InitialHotkey  string
-	MinimizeToTray bool
-	CloseToTray    bool
+	Services                 *Services
+	InitialHotkey            string
+	InitialQuickSearchHotkey string
+	MinimizeToTray           bool
+	CloseToTray              bool
 }
 
 const frontendURL = "mygo://localhost/"
@@ -47,8 +48,11 @@ type businessBridge struct {
 
 func (b businessBridge) Call(ctx context.Context, action string, payload json.RawMessage) (any, error) {
 	win := b.services.window.Load()
+	quick := b.services.quickWindow.Load()
 	page := mygo.CallerPage(ctx)
-	if win == nil || page == nil || page != win.Page() || !isFrontendURL(page.URL()) {
+	authorized := page != nil && isFrontendURL(page.URL()) &&
+		((win != nil && page == win.Page()) || (quick != nil && page == quick.Page()))
+	if !authorized {
 		return nil, errors.New("desktop: business bridge is available only to the embedded UI")
 	}
 	if err := ctx.Err(); err != nil {
@@ -87,9 +91,11 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		quitting = true
 		services.window.Store(nil)
+		services.quickWindow.Store(nil)
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		_ = services.replaceHotkey("", nil)
+		_ = services.replaceQuickHotkey("", nil)
 		if tray != nil {
 			tray.Destroy()
 		}
@@ -143,6 +149,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			ID: "envdock", ToolTip: "EnvDock", Icon: icon,
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "打开 EnvDock", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow(win) }},
+				{Label: "快速搜索", Click: func(*mygo.MenuItem, *mygo.Window) { services.showQuickSearchOnMain() }},
 				mygo.Separator(),
 				{Label: "退出 EnvDock", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 			}),
@@ -154,8 +161,14 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		}
 		tray.OnClick(func() { showWindow(win) })
 		services.window.Store(win)
+		if err := createQuickSearchWindow(services, &quitting, icon); err != nil {
+			log.Printf("EnvDock quick search window: %v", err)
+		}
 		if err := services.SetHotkey(context.Background(), options.InitialHotkey); err != nil {
 			log.Printf("EnvDock initial hotkey: %v", err)
+		}
+		if err := services.SetQuickSearchHotkey(context.Background(), options.InitialQuickSearchHotkey); err != nil {
+			log.Printf("EnvDock initial quick search hotkey: %v", err)
 		}
 		if err := win.Page().LoadURL(frontendURL); err != nil {
 			startupErr = fmt.Errorf("desktop: load frontend: %w", err)
@@ -166,6 +179,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 	})
 	err := mygo.App.Run()
 	services.window.Store(nil)
+	services.quickWindow.Store(nil)
 	return errors.Join(startupErr, err)
 }
 

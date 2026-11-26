@@ -181,6 +181,34 @@ document.addEventListener('envdock:reload', () => {
   if (current?.page && pages[current.page]) void load(current.page, { keepFeedback: true });
 });
 
+window.addEventListener('envdock:navigate', (event) => {
+  const { page, query = '', scope = '' } = event.detail || {};
+  if (!page || !pages[page]) return;
+  const st = getState(page);
+  if (page === 'middleware') {
+    st.middlewareList = 'registered';
+    st.registeredQuery = query;
+    st.registeredStatus = '';
+    st.registeredPage = 0;
+  } else if (page === 'env') {
+    if (scope === 'user' || scope === 'system') st.scope = scope;
+    st.envQuery = query;
+    st.envPage = 0;
+  } else if (page === 'config') {
+    st.query = query;
+    st.configEnvironment = '';
+    st.configType = '';
+    st.configPage = 0;
+  } else if (page === 'favorite') {
+    st.query = query;
+    st.group = '';
+    st.tag = '';
+  } else {
+    st.query = query;
+  }
+  void load(page, { focus: true });
+});
+
 byId('nav').addEventListener('click', (event) => {
   const page = event.target.closest('button')?.dataset.page;
   if (pages[page] && current?.page !== page) void load(page, { focus: true });

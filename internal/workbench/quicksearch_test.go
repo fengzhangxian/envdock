@@ -1,0 +1,189 @@
+package workbench
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSettingsQuickSearchHotkeyDefaultsAndValidation(t *testing.T) {
+	t.Run("default is Alt+Space and legacy inherits it", func(t *testing.T) {
+		s, _ := setup(t)
+		got := must(t, s, false, "settings.get", map[string]any{}).(Settings)
+		if got.QuickSearchHotkey != DefaultQuickSearchHotkey {
+			t.Fatalf("default QuickSearchHotkey = %q, want %q", got.QuickSearchHotkey, DefaultQuickSearchHotkey)
+		}
+
+		// 旧版本设置记录不包含 quickSearchHotkey 字段时，读取应自动补全默认 Alt+Space。
+		r, err := record("settings", "desktop", legacySettingsRecord(40))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.store.Put(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+		got = must(t, s, false, "settings.get", map[string]any{}).(Settings)
+		if got.QuickSearchHotkey != DefaultQuickSearchHotkey {
+			t.Fatalf("legacy QuickSearchHotkey = %q, want %q", got.QuickSearchHotkey, DefaultQuickSearchHotkey)
+		}
+	})
+
+	t.Run("explicit empty disables and survives other saves", func(t *testing.T) {
+		s, p := setup(t)
+		saved := must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": ""}}).(Settings)
+		if saved.QuickSearchHotkey != "" {
+			t.Fatalf("saved QuickSearchHotkey = %q, want empty", saved.QuickSearchHotkey)
+		}
+		if p.settingsNotified == 0 {
+			t.Fatalf("expected quick search settings change notification")
+		}
+		saved = must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"fontSize": 15}}).(Settings)
+		if saved.QuickSearchHotkey != "" {
+			t.Fatalf("disabled QuickSearchHotkey reverted to %q", saved.QuickSearchHotkey)
+		}
+	})
+
+	t.Run("rejects single key, bare plus, and equivalent modifier aliases", func(t *testing.T) {
+		s, _ := setup(t)
+		for _, bad := range []string{"K", "+", "Alt+", "+Space", "Ctrl+Alt+"} {
+			if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": bad}}); err == nil {
+				t.Fatalf("expected rejection for invalid quickSearchHotkey %q", bad)
+			}
+		}
+		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"hotkey": "Ctrl+Alt+E"}})
+		for _, dup := range []string{"ctrl+alt+e", "Alt+Control+E"} {
+			if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": dup}}); err == nil || !strings.Contains(err.Error(), "重复") {
+				t.Fatalf("expected duplicate hotkey error for %q, got %v", dup, err)
+			}
+		}
+	})
+
+	t.Run("retries quick hotkey registration when previous startup had conflict error", func(t *testing.T) {
+		s, p := setup(t)
+		p.quickHotkeyErrText = "快速搜索快捷键 Alt+Space 已被占用"
+		before := p.setHotkeysCalls
+		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": DefaultQuickSearchHotkey}})
+		if p.setHotkeysCalls <= before {
+			t.Fatal("expected SetHotkeys retry when QuickSearchHotkeyError was non-empty")
+		}
+		if p.quickHotkeyErrText != "" {
+			t.Fatalf("expected error banner cleared after retry, got %q", p.quickHotkeyErrText)
+		}
+	})
+
+	t.Run("rolls back main hotkey when quick hotkey registration fails", func(t *testing.T) {
+		s, p := setup(t)
+		p.quickHotkeyErr = errors.New("已被占用")
+		_, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"hotkey": "Ctrl+Alt+M", "quickSearchHotkey": "Ctrl+Space"}})
+		if err == nil {
+			t.Fatal("expected registration error")
+		}
+		if p.hotkey != "" {
+			t.Fatalf("main hotkey was not rolled back: %q", p.hotkey)
+		}
+	})
+
+	t.Run("backup round trip preserves custom quickSearchHotkey", func(t *testing.T) {
+		s, p := setup(t)
+		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": "Alt+Q"}})
+		p.path = filepath.Join(t.TempDir(), "qs-backup.envdock")
+		pwd := map[string]string{"password": "testing-only-backup"}
+		must(t, s, false, "backup.export", pwd)
+
+		restored, p2 := setup(t)
+		p2.path = p.path
+		must(t, restored, false, "backup.import", pwd)
+		got := must(t, restored, false, "settings.get", map[string]any{}).(Settings)
+		if got.QuickSearchHotkey != "Alt+Q" || p2.quickHotkey != "Alt+Q" {
+			t.Fatalf("restored QuickSearchHotkey = %q (platform %q), want Alt+Q", got.QuickSearchHotkey, p2.quickHotkey)
+		}
+	})
+}
+
+func TestQuickSearchSnapshotCopyUsageAndActions(t *testing.T) {
+	s, p := setup(t)
+	pw := "SuperSecret#2026"
+	savedCfg := must(t, s, false, "config.save", map[string]any{
+		"name": "测试 MySQL", "type": "mysql", "environment": "测试",
+		"address": "10.0.0.2:3306", "username": "dev", "password": pw,
+		"fields": []ConfigField{
+			{Name: "库名", Value: "orders", Secret: false},
+			{Name: "APIKey", Value: "top-secret-token", Secret: true},
+		},
+	}).(Config)
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "Apollo", "url": "https://apollo.example.com", "group": "平台", "tags": []string{"配置"},
+	})
+
+	snap := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), pw) || strings.Contains(string(rawJSON), "top-secret-token") {
+		t.Fatalf("quick.snapshot leaked secret values: %s", rawJSON)
+	}
+
+	// 按需复制密码与敏感字段
+	must(t, s, false, "quick.copy", map[string]any{"kind": "configSecret", "id": savedCfg.ID})
+	if p.clipboard != pw {
+		t.Fatalf("clipboard password = %q, want %q", p.clipboard, pw)
+	}
+	must(t, s, false, "quick.copy", map[string]any{"kind": "configSecret", "id": savedCfg.ID, "field": "APIKey"})
+	if p.clipboard != "top-secret-token" {
+		t.Fatalf("clipboard secret field = %q, want top-secret-token", p.clipboard)
+	}
+	must(t, s, false, "quick.copy", map[string]any{"text": "10.0.0.2:3306"})
+	if p.clipboard != "10.0.0.2:3306" {
+		t.Fatalf("clipboard plain text = %q", p.clipboard)
+	}
+
+	// 使用频次记录与持久化（且不污染备份导出）
+	stat1 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID}).(UsageStat)
+	stat2 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID}).(UsageStat)
+	if stat1.Count != 1 || stat2.Count != 2 || stat2.LastUsed == 0 {
+		t.Fatalf("unexpected usage stats: %+v -> %+v", stat1, stat2)
+	}
+	p.path = filepath.Join(t.TempDir(), "usage-clean.envdock")
+	must(t, s, false, "backup.export", map[string]string{"password": "testing-only-backup"})
+
+	// 窗口控制动作
+	must(t, s, false, "quick.resize", map[string]any{"width": 860, "height": 520})
+	if p.quickW != 860 || p.quickH != 520 {
+		t.Fatalf("resize got (%d,%d), want (860,520)", p.quickW, p.quickH)
+	}
+	must(t, s, false, "quick.openMain", map[string]any{"page": "env", "query": "JAVA_HOME", "scope": "system"})
+	if p.openedPage != "env" || p.openedQ != "JAVA_HOME" || p.openedScope != "system" {
+		t.Fatalf("openMain got (%q,%q,%q)", p.openedPage, p.openedQ, p.openedScope)
+	}
+	must(t, s, false, "quick.hide", map[string]any{})
+	if !p.quickHidden {
+		t.Fatal("expected quick.hide to call HideQuickSearch")
+	}
+}
+
+func TestNormalizeQuickURL(t *testing.T) {
+	valid := map[string]string{
+		"localhost:8080":              "http://localhost:8080",
+		"localhost/admin":             "http://localhost/admin",
+		"127.0.0.1:3000/api":          "http://127.0.0.1:3000/api",
+		"192.168.1.20:8080/health":    "http://192.168.1.20:8080/health",
+		"github.com/org/repo":         "https://github.com/org/repo",
+		"https://apollo.example.com/": "https://apollo.example.com/",
+	}
+	for in, want := range valid {
+		got, err := normalizeQuickURL(in)
+		if err != nil || got != want {
+			t.Fatalf("normalizeQuickURL(%q) = (%q, %v), want %q", in, got, err, want)
+		}
+	}
+	invalid := []string{"", "javascript:alert(1)", "file:///C:/Windows/win.ini", "https://user:pass@example.com", "not a url"}
+	for _, in := range invalid {
+		if got, err := normalizeQuickURL(in); err == nil {
+			t.Fatalf("normalizeQuickURL(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"envdock/internal/store"
@@ -17,10 +18,7 @@ import (
 
 var errCorruptSettings = errors.New("设置记录损坏")
 
-// readSettings reports a corrupt settings record instead of silently using
-// defaults, so background pruning is never run with a policy the user did not
-// choose.
-func (s *Service) readSettings(ctx context.Context) (Settings, error) {
+func (s *Service) readStoredSettings(ctx context.Context) (Settings, error) {
 	cfg := Defaults()
 	rs, e := s.store.List(ctx, "settings")
 	if e != nil {
@@ -36,11 +34,32 @@ func (s *Service) readSettings(ctx context.Context) (Settings, error) {
 			break
 		}
 	}
+	return cfg, nil
+}
+
+// readSettings reports a corrupt settings record instead of silently using
+// defaults, so background pruning is never run with a policy the user did not
+// choose.
+func (s *Service) readSettings(ctx context.Context) (Settings, error) {
+	cfg, e := s.readStoredSettings(ctx)
+	if e != nil {
+		return cfg, e
+	}
 	// 自动启动状态只是展示信息；查询失败不应阻止应用启动。
 	if autostart, autostartErr := winsys.Autostart(); autostartErr == nil {
 		cfg.Autostart = autostart
 	}
 	return cfg, nil
+}
+
+// storedSettingsFallback returns persisted settings without spawning schtasks,
+// used by quick search to avoid startup latency.
+func (s *Service) storedSettingsFallback(ctx context.Context) Settings {
+	cfg, err := s.readStoredSettings(ctx)
+	if err != nil {
+		return Defaults()
+	}
+	return cfg
 }
 
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -54,7 +73,7 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 }
 
 // decodeSettings 兼容旧记录：未写入 glassTransparency 时沿用 glass 的值，
-// 已显式保存的 0 保持不变。
+// 未写入 quickSearchHotkey 时沿用默认 Alt+Space；已显式保存的空值或 0 保持不变。
 func decodeSettings(data []byte) (Settings, error) {
 	cfg := Defaults()
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -67,47 +86,75 @@ func decodeSettings(data []byte) (Settings, error) {
 	if _, ok := fields["glassTransparency"]; !ok {
 		cfg.GlassTransparency = cfg.Glass
 	}
+	if _, ok := fields["quickSearchHotkey"]; !ok {
+		cfg.QuickSearchHotkey = DefaultQuickSearchHotkey
+	}
+	if _, ok := fields["favoriteSyncIntervalMinutes"]; !ok {
+		cfg.FavoriteSyncIntervalMinutes = 30
+	}
+	if _, ok := fields["favoriteSyncChromeBookmarks"]; !ok {
+		cfg.FavoriteSyncChromeBookmarks = true
+	}
+	if _, ok := fields["favoriteSyncChromeInfinity"]; !ok {
+		cfg.FavoriteSyncChromeInfinity = true
+	}
 	return cfg, nil
 }
 func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, error) {
+	cfg, err := s.saveSettingsLocked(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	// 释放 settingsMu 后异步通知快速搜索窗口，避免持锁期间阻塞或重入 UI 消息循环。
+	s.platform.NotifyQuickSearchSettingsChanged()
+	s.wakeFavoriteSync()
+	return cfg, nil
+}
+
+func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (Settings, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	p, e := decode[struct {
 		Patch json.RawMessage `json:"patch"`
 	}](raw)
 	if e != nil {
-		return nil, e
+		return Settings{}, e
 	}
 	old, e := s.Settings(ctx)
 	if e != nil {
-		return nil, e
+		return Settings{}, e
 	}
 	cfg := old
 	if len(p.Patch) == 0 || json.Unmarshal(p.Patch, &cfg) != nil {
-		return nil, errors.New("设置格式不正确")
+		return Settings{}, errors.New("设置格式不正确")
 	}
+	cfg.Hotkey = strings.TrimSpace(cfg.Hotkey)
+	cfg.QuickSearchHotkey = strings.TrimSpace(cfg.QuickSearchHotkey)
 	if e = validateSettings(cfg); e != nil {
-		return nil, e
+		return Settings{}, e
 	}
-	if cfg.Hotkey != old.Hotkey {
-		if e = s.platform.SetHotkey(ctx, cfg.Hotkey); e != nil {
-			return nil, e
+	hotkeysChanged := cfg.Hotkey != old.Hotkey || cfg.QuickSearchHotkey != old.QuickSearchHotkey || s.platform.QuickSearchHotkeyError() != ""
+	if hotkeysChanged {
+		if e = s.platform.SetHotkeys(ctx, cfg.Hotkey, cfg.QuickSearchHotkey); e != nil {
+			return Settings{}, e
 		}
 	}
 	if cfg.Autostart != old.Autostart {
 		if e = winsys.SetAutostart(cfg.Autostart); e != nil {
-			_ = s.platform.SetHotkey(context.WithoutCancel(ctx), old.Hotkey)
-			return nil, e
+			if hotkeysChanged {
+				_ = s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey)
+			}
+			return Settings{}, e
 		}
 	}
 	if e = put(ctx, s.store, "settings", "desktop", cfg); e != nil {
 		if cfg.Autostart != old.Autostart {
 			e = errors.Join(e, winsys.SetAutostart(old.Autostart))
 		}
-		if cfg.Hotkey != old.Hotkey {
-			e = errors.Join(e, s.platform.SetHotkey(context.WithoutCancel(ctx), old.Hotkey))
+		if hotkeysChanged {
+			e = errors.Join(e, s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey))
 		}
-		return nil, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
+		return Settings{}, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
 	}
 	s.platform.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
 	if cfg.AuditRetentionDays != old.AuditRetentionDays || cfg.AuditMaxEntries != old.AuditMaxEntries {
@@ -120,14 +167,67 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 	return cfg, nil
 }
 
+// canonicalHotkey normalizes modifier aliases and ordering (e.g. "Alt+Control+E"
+// -> "alt+ctrl+e") and verifies at least one modifier and one non-empty primary key.
+func canonicalHotkey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	parts := strings.Split(trimmed, "+")
+	if len(parts) < 2 {
+		return "", false
+	}
+	modSet := make(map[string]bool, 4)
+	var key string
+	for _, part := range parts {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "" {
+			return "", false
+		}
+		switch token {
+		case "ctrl", "control", "commandorcontrol", "cmdorctrl":
+			modSet["ctrl"] = true
+		case "alt", "option":
+			modSet["alt"] = true
+		case "shift":
+			modSet["shift"] = true
+		case "super", "meta", "win", "cmd", "command":
+			modSet["super"] = true
+		default:
+			if key != "" {
+				return "", false
+			}
+			key = token
+		}
+	}
+	if len(modSet) == 0 || key == "" {
+		return "", false
+	}
+	mods := make([]string, 0, len(modSet))
+	for m := range modSet {
+		mods = append(mods, m)
+	}
+	sort.Strings(mods)
+	return strings.Join(append(mods, key), "+"), true
+}
+
 func validateSettings(cfg Settings) error {
 	switch cfg.Theme {
 	case "system", "light", "dark", "midnight", "forest", "violet", "sand":
 	default:
 		return errors.New("主题无效")
 	}
-	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) {
+	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || (cfg.FavoriteSyncIntervalMinutes != 0 && (cfg.FavoriteSyncIntervalMinutes < 5 || cfg.FavoriteSyncIntervalMinutes > 1440)) || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) || !validateText(cfg.QuickSearchHotkey, 60, false) {
 		return errors.New("设置值超出允许范围")
+	}
+	quickCanon, quickOK := canonicalHotkey(cfg.QuickSearchHotkey)
+	if !quickOK {
+		return errors.New("快速搜索快捷键必须包含修饰键与主键（如 Alt+Space）")
+	}
+	mainCanon, mainOK := canonicalHotkey(cfg.Hotkey)
+	if mainOK && mainCanon != "" && quickCanon != "" && mainCanon == quickCanon {
+		return errors.New("快速搜索快捷键不能与全局快捷键重复")
 	}
 	return nil
 }
@@ -253,18 +353,26 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 			return nil, e
 		}
 		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
-		if restored.Hotkey != previous.Hotkey {
-			if e := s.platform.SetHotkey(ctx, restored.Hotkey); e != nil {
-				// 注册失败时把设置退回原热键，避免界面显示的热键实际未生效。
+		var hotkeyErr error
+		if restored.Hotkey != previous.Hotkey || restored.QuickSearchHotkey != previous.QuickSearchHotkey {
+			if e := s.platform.SetHotkeys(ctx, restored.Hotkey, restored.QuickSearchHotkey); e != nil {
+				// 注册失败时把热键退回原值，但仍继续同步外观与审计保留策略。
 				restored.Hotkey = previous.Hotkey
+				restored.QuickSearchHotkey = previous.QuickSearchHotkey
 				if rollbackErr := put(ctx, s.store, "settings", "desktop", restored); rollbackErr != nil {
-					return nil, fmt.Errorf("备份已导入，但新热键无法注册且设置记录未能回滚；请重启工作台后在设置中重新保存热键：%w", errors.Join(e, rollbackErr))
+					hotkeyErr = fmt.Errorf("备份已导入，但新热键无法注册且设置记录未能回滚；请重启工作台后在设置中重新保存热键：%w", errors.Join(e, rollbackErr))
+				} else {
+					hotkeyErr = fmt.Errorf("备份已导入；新热键无法注册，已保留原热键：%w", e)
 				}
-				return nil, fmt.Errorf("备份已导入；新热键无法注册，已保留原热键：%w", e)
 			}
 		}
-		if e := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries); e != nil {
-			return nil, errors.New("备份已导入；审计日志清理未能完成，可稍后在设置中重新保存保留策略")
+		if e := s.store.Prune(ctx, restored.AuditRetentionDays, restored.AuditMaxEntries); e != nil && hotkeyErr == nil {
+			hotkeyErr = errors.New("备份已导入；审计日志清理未能完成，可稍后在设置中重新保存保留策略")
+		}
+		s.platform.NotifyQuickSearchSettingsChanged()
+		s.wakeFavoriteSync()
+		if hotkeyErr != nil {
+			return nil, hotkeyErr
 		}
 		return map[string]any{
 			"ok":      true,

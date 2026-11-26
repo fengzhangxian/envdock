@@ -51,6 +51,8 @@ type Scene struct {
 	IDs  []string `json:"ids"`
 }
 
+const DefaultQuickSearchHotkey = "Alt+Space"
+
 type Settings struct {
 	Theme  string `json:"theme"`
 	Accent string `json:"accent"`
@@ -62,14 +64,23 @@ type Settings struct {
 	LineHeight         float64 `json:"lineHeight"`
 	Autostart          bool    `json:"autostart"`
 	Hotkey             string  `json:"hotkey"`
+	QuickSearchHotkey  string  `json:"quickSearchHotkey"`
 	MinimizeToTray     bool    `json:"minimizeToTray"`
 	CloseToTray        bool    `json:"closeToTray"`
-	AuditRetentionDays int     `json:"auditRetentionDays"`
-	AuditMaxEntries    int     `json:"auditMaxEntries"`
+	AuditRetentionDays          int     `json:"auditRetentionDays"`
+	AuditMaxEntries             int     `json:"auditMaxEntries"`
+	FavoriteSyncEnabled         bool    `json:"favoriteSyncEnabled"`
+	FavoriteSyncIntervalMinutes int     `json:"favoriteSyncIntervalMinutes"`
+	FavoriteSyncChromeBookmarks bool    `json:"favoriteSyncChromeBookmarks"`
+	FavoriteSyncChromeInfinity  bool    `json:"favoriteSyncChromeInfinity"`
 }
 
 func Defaults() Settings {
-	cfg := Settings{Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000}
+	cfg := Settings{
+		Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5,
+		QuickSearchHotkey: DefaultQuickSearchHotkey, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000,
+		FavoriteSyncEnabled: false, FavoriteSyncIntervalMinutes: 30, FavoriteSyncChromeBookmarks: true, FavoriteSyncChromeInfinity: true,
+	}
 	cfg.GlassTransparency = cfg.Glass
 	return cfg
 }

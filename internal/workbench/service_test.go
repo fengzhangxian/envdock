@@ -77,16 +77,62 @@ func TestCallRecoversHandlerPanic(t *testing.T) {
 	}
 }
 
-type fakePlatform struct{ clipboard, path string }
+type fakePlatform struct {
+	clipboard, path          string
+	hotkey, quickHotkey      string
+	hotkeyErr                error
+	quickHotkeyErr           error
+	quickHotkeyErrText       string
+	quickHidden              bool
+	quickW, quickH           int
+	openedPage, openedQ      string
+	openedScope              string
+	settingsNotified         int
+	setHotkeysCalls          int
+}
 
 func (p *fakePlatform) WriteClipboard(_ context.Context, s string) error { p.clipboard = s; return nil }
 func (p *fakePlatform) SaveFile(context.Context, string) (string, error) { return p.path, nil }
 func (p *fakePlatform) OpenFile(context.Context) (string, error)         { return p.path, nil }
+func (p *fakePlatform) OpenFileWithFilters(context.Context, string, string, []string) (string, error) {
+	return p.path, nil
+}
 func (p *fakePlatform) CapturePNG(context.Context, string) ([]byte, error) {
 	return []byte("preview fixture"), nil
 }
-func (p *fakePlatform) SetHotkey(context.Context, string) error { return nil }
-func (p *fakePlatform) SetTrayBehavior(bool, bool)              {}
+func (p *fakePlatform) SetHotkey(_ context.Context, h string) error {
+	if p.hotkeyErr != nil {
+		return p.hotkeyErr
+	}
+	p.hotkey = h
+	return nil
+}
+func (p *fakePlatform) SetQuickSearchHotkey(_ context.Context, h string) error {
+	if p.quickHotkeyErr != nil {
+		return p.quickHotkeyErr
+	}
+	p.quickHotkey = h
+	return nil
+}
+func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH string) error {
+	p.setHotkeysCalls++
+	if p.hotkeyErr != nil {
+		return p.hotkeyErr
+	}
+	if p.quickHotkeyErr != nil {
+		return p.quickHotkeyErr
+	}
+	p.hotkey = mainH
+	p.quickHotkey = quickH
+	p.quickHotkeyErrText = ""
+	return nil
+}
+func (p *fakePlatform) QuickSearchHotkeyError() string            { return p.quickHotkeyErrText }
+func (p *fakePlatform) SetTrayBehavior(bool, bool)                {}
+func (p *fakePlatform) HideQuickSearch()                          { p.quickHidden = true }
+func (p *fakePlatform) ResizeQuickSearch(w, h int)                { p.quickW, p.quickH = w, h }
+func (p *fakePlatform) OpenMainWindow(page, q, scope string)      { p.openedPage, p.openedQ, p.openedScope = page, q, scope }
+func (p *fakePlatform) NotifyQuickSearchSettingsChanged()         { p.settingsNotified++ }
 
 func setup(t *testing.T) (*Service, *fakePlatform) {
 	t.Helper()

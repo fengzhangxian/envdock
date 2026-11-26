@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>EnvDock 快速搜索</title>
+  <link rel="stylesheet" href="./quicksearch.css">
+  <script type="module" src="./quicksearch.js"></script>
+</head>
+<body>
+  <div class="launcher-card" id="launcher-card">
+    <div class="search-bar" id="search-bar">
+      <span class="prefix-badge" id="prefix-badge" hidden></span>
+      <input
+        id="search-input"
+        class="search-input"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="搜索配置、中间件、环境变量和收藏"
+        aria-label="快速搜索"
+      >
+      <button id="clear-btn" class="clear-btn" type="button" title="清空输入" aria-label="清空输入" hidden>
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+          <path d="M3.5 3.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <div class="brand-cluster">
+        <img class="brand-logo" src="./envdock.svg" width="32" height="32" alt="EnvDock">
+        <button id="open-main-btn" class="open-main-btn" type="button" title="打开 EnvDock 主窗口" aria-label="打开 EnvDock 主窗口">
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3.2 8.8L8.8 3.2M4.5 3.2H8.8V7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="dropdown" id="dropdown" hidden>
+      <div class="filter-strip">
+        <div class="tabs" id="category-tabs" role="tablist" aria-label="结果分类"></div>
+        <div class="tab-tip"><kbd>Tab</kbd> 切换分类</div>
+      </div>
+
+      <div class="results-body" id="results-body">
+        <div class="result-list" id="result-list" role="listbox" aria-label="搜索结果">
+          <div class="result-list-inner" id="result-list-inner"></div>
+        </div>
+        <aside class="detail-pane" id="detail-pane" aria-label="条目详情" hidden>
+          <div class="detail-pane-inner" id="detail-pane-inner"></div>
+        </aside>
+      </div>
+
+      <div class="footer-bar">
+        <div class="footer-keys">
+          <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+          <span><kbd>Enter</kbd> 打开 / 展开详情</span>
+          <span><kbd>Ctrl+C</kbd> 复制主值</span>
+          <span><kbd>Esc</kbd> 收起</span>
+        </div>
+        <span class="result-summary" id="result-summary"></span>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

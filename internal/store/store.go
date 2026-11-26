@@ -34,8 +34,17 @@ type Record struct {
 }
 
 type Store struct {
+	dir       string
 	db        *sql.DB
 	auditRead *sql.DB
+}
+
+// Dir returns the absolute data directory backing this store.
+func (s *Store) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
 }
 
 const schema = `
@@ -97,7 +106,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	store := &Store{db: db}
+	store := &Store{dir: dir, db: db}
 	ctx := context.Background()
 	if err := store.initialize(ctx); err != nil {
 		_ = db.Close()

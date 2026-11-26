@@ -148,14 +148,25 @@ func (s *Service) favorite(ctx context.Context, action string, raw json.RawMessa
 		if e != nil {
 			return nil, e
 		}
-		return v, put(ctx, s.store, "favorite", v.ID, v)
+		if e = put(ctx, s.store, "favorite", v.ID, v); e != nil {
+			return nil, e
+		}
+		s.clearFavoriteSyncIgnored([]string{v.URL})
+		return v, nil
 	case "favorite.delete":
 		if e = validIDs(p.IDs); e != nil {
 			return nil, e
 		}
+		var deletedURLs []string
+		for _, id := range p.IDs {
+			if existing, err := get[Favorite](ctx, s.store, "favorite", id); err == nil {
+				deletedURLs = append(deletedURLs, existing.URL)
+			}
+		}
 		if e = s.store.Delete(ctx, "favorite", p.IDs); e != nil {
 			return nil, e
 		}
+		s.markSyncedFavoritesDeleted(deletedURLs)
 		s.snapshotsMu.Lock()
 		for _, id := range p.IDs {
 			delete(s.snapshots, id)

@@ -18,9 +18,17 @@ type Platform interface {
 	WriteClipboard(context.Context, string) error
 	SaveFile(context.Context, string) (string, error)
 	OpenFile(context.Context) (string, error)
+	OpenFileWithFilters(ctx context.Context, title, filterName string, extensions []string) (string, error)
 	CapturePNG(context.Context, string) ([]byte, error)
 	SetHotkey(context.Context, string) error
+	SetQuickSearchHotkey(context.Context, string) error
+	SetHotkeys(ctx context.Context, mainHotkey, quickHotkey string) error
+	QuickSearchHotkeyError() string
 	SetTrayBehavior(bool, bool)
+	HideQuickSearch()
+	ResizeQuickSearch(width, height int)
+	OpenMainWindow(page, query, scope string)
+	NotifyQuickSearchSettingsChanged()
 }
 
 type middlewareManager interface {
@@ -46,6 +54,15 @@ type Service struct {
 	settingsMu             sync.Mutex
 	snapshotsMu            sync.Mutex
 	snapshots              map[string]snapshot
+	usageMu                sync.Mutex
+	usageLoaded            bool
+	usage                  map[string]UsageStat
+	syncMu                 sync.Mutex
+	syncStateMu            sync.Mutex
+	syncStateLoaded        bool
+	syncState              favoriteSyncDiskState
+	syncStatus             FavoriteSyncStatus
+	syncWake               chan struct{}
 	mcpFailed              atomic.Bool
 }
 
@@ -58,6 +75,7 @@ func New(s *store.Store, m middlewareManager, p Platform) *Service {
 		store: s, manager: m, platform: p, snapshots: make(map[string]snapshot),
 		middlewareMu: make(chan struct{}, 1), busyMiddlewareEntries: make(map[string]chan struct{}),
 		middlewareControlSlots: make(chan struct{}, middlewareControlConcurrency),
+		syncWake:               make(chan struct{}, 1),
 	}
 }
 
@@ -92,8 +110,20 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if raw != nil && (len(raw) > 1<<20 || !json.Valid(raw) || len(raw) == 0 || raw[0] != '{') {
-		return nil, errors.New("请求必须为 JSON 对象")
+	maxBody := 1 << 20
+	if action == "favorite.importCommit" {
+		maxBody = 8 << 20
+	}
+	if raw != nil {
+		if len(raw) > maxBody {
+			if action == "favorite.importCommit" {
+				return nil, errors.New("导入数据体积过大，请分批导入")
+			}
+			return nil, errors.New("请求体超过允许大小")
+		}
+		if !json.Valid(raw) || len(raw) == 0 || raw[0] != '{' {
+			return nil, errors.New("请求必须为 JSON 对象")
+		}
 	}
 	switch action {
 	case "config.list", "config.get", "config.save", "config.delete", "config.copy", "config.open", "config.batch", "config.duplicate":
@@ -104,8 +134,16 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.environment(action, raw, ai)
 	case "favorite.list", "favorite.save", "favorite.delete", "favorite.open", "favorite.capture", "favorite.clearCache":
 		return s.favorite(ctx, action, raw)
+	case "favorite.importSources", "favorite.importParse", "favorite.importCommit":
+		return s.favoriteImport(ctx, action, raw)
+	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored":
+		return s.favoriteSyncAction(ctx, action)
+	case "quick.snapshot", "quick.middlewareStatus", "quick.recordUse", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.openMain":
+		return s.quickSearch(ctx, action, raw)
 	case "settings.get":
 		return s.Settings(ctx)
+	case "settings.runtime":
+		return map[string]any{"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError()}, nil
 	case "settings.save":
 		return s.saveSettings(ctx, raw)
 	case "mcp.list", "mcp.copy":

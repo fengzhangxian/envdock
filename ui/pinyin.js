@@ -12,33 +12,202 @@ for (const group of SYLLABLES.split('|')) {
 
 const cache = new Map();
 
+function normalizeFuzzySyllable(syllable) {
+  let s = syllable;
+  if (s.startsWith('zh') || s.startsWith('ch') || s.startsWith('sh')) {
+    s = s[0] + s.slice(2);
+  } else if (s.startsWith('l')) {
+    s = 'n' + s.slice(1);
+  }
+  if (s.endsWith('ing') || s.endsWith('eng') || s.endsWith('ang') || s.endsWith('ong')) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+function normalizeFuzzyQuery(text) {
+  return text
+    .replace(/zh/g, 'z')
+    .replace(/ch/g, 'c')
+    .replace(/sh/g, 's')
+    .replace(/ing/g, 'in')
+    .replace(/eng/g, 'en')
+    .replace(/ang/g, 'an')
+    .replace(/ong/g, 'on')
+    .replace(/l/g, 'n');
+}
+
 function formsOf(text) {
   let forms = cache.get(text);
   if (forms) return forms;
+  const chars = [...text];
+  let plain = '';
   let full = '';
+  let fullFuzzy = '';
   let initials = '';
-  for (const char of text) {
-    const syllable = byChar.get(char);
-    if (syllable) { full += syllable; initials += syllable[0]; }
-    else { full += char; initials += char; }
+  let initialsFuzzy = '';
+  const plainMap = [];
+  const fullMap = [];
+  const fuzzyMap = [];
+  const initialMap = [];
+
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const lowCh = ch.toLocaleLowerCase();
+    for (let k = 0; k < lowCh.length; k++) plainMap.push(i);
+    plain += lowCh;
+
+    const syllable = byChar.get(ch);
+    if (syllable) {
+      const low = syllable.toLocaleLowerCase();
+      const fz = normalizeFuzzySyllable(low);
+      for (let k = 0; k < low.length; k++) fullMap.push(i);
+      for (let k = 0; k < fz.length; k++) fuzzyMap.push(i);
+      full += low;
+      fullFuzzy += fz;
+      initials += low[0];
+      initialsFuzzy += fz[0];
+      initialMap.push(i);
+    } else {
+      const fz = lowCh === 'l' ? 'n' : lowCh;
+      for (let k = 0; k < lowCh.length; k++) fullMap.push(i);
+      for (let k = 0; k < fz.length; k++) fuzzyMap.push(i);
+      full += lowCh;
+      fullFuzzy += fz;
+      initials += lowCh;
+      initialsFuzzy += fz;
+      for (let k = 0; k < lowCh.length; k++) initialMap.push(i);
+    }
   }
-  forms = { plain: text.toLocaleLowerCase(), full: full.toLocaleLowerCase(), initials: initials.toLocaleLowerCase() };
-  if (cache.size > 800) cache.clear();
+  forms = {
+    chars,
+    plain,
+    plainMap,
+    full,
+    fullFuzzy,
+    initials,
+    initialsFuzzy,
+    fullMap,
+    fuzzyMap,
+    initialMap,
+  };
+  if (cache.size > 8000) {
+    let drop = 2000;
+    for (const k of cache.keys()) {
+      cache.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
   cache.set(text, forms);
   return forms;
 }
 
 const hasCJK = (value) => /[㐀-鿿]/.test(value);
 
-// matchesQuery 支持中文直接匹配、无声调全拼（yejing）、首字母（yjjk）
-// 以及用空格分隔的多个关键词。
-export function matchesQuery(text, query) {
-  const forms = formsOf(String(text ?? ''));
-  const plainQuery = query.trim().toLocaleLowerCase();
-  if (!plainQuery) return true;
-  if (forms.plain.includes(plainQuery) || forms.full.includes(plainQuery) || forms.initials.includes(plainQuery)) return true;
+function mergeRanges(ranges) {
+  if (!ranges.length) return [];
+  const sorted = ranges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out = [sorted[0].slice()];
+  for (let i = 1; i < sorted.length; i++) {
+    const [start, end] = sorted[i];
+    const last = out[out.length - 1];
+    if (start <= last[1]) last[1] = Math.max(last[1], end);
+    else out.push([start, end]);
+  }
+  return out;
+}
+
+function matchSingleToken(forms, token) {
+  const plainIdx = forms.plain.indexOf(token);
+  if (plainIdx >= 0) {
+    const startChar = forms.plainMap[plainIdx];
+    const endChar = forms.plainMap[Math.min(forms.plainMap.length - 1, plainIdx + token.length - 1)] + 1;
+    const score = plainIdx === 0 ? (token.length === forms.plain.length ? 100 : 88) : 72;
+    return { matched: true, score, range: [startChar, endChar] };
+  }
+  if (hasCJK(token)) {
+    return { matched: false, score: 0, range: null };
+  }
+  const fullIdx = forms.full.indexOf(token);
+  if (fullIdx >= 0) {
+    const startChar = forms.fullMap[fullIdx];
+    const endChar = forms.fullMap[Math.min(forms.fullMap.length - 1, fullIdx + token.length - 1)] + 1;
+    return { matched: true, score: fullIdx === 0 ? 68 : 58, range: [startChar, endChar] };
+  }
+  const initIdx = forms.initials.indexOf(token);
+  if (initIdx >= 0) {
+    const startChar = forms.initialMap[initIdx];
+    const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, initIdx + token.length - 1)] + 1;
+    return { matched: true, score: initIdx === 0 ? 64 : 54, range: [startChar, endChar] };
+  }
+  const fuzzyToken = normalizeFuzzyQuery(token);
+  if (fuzzyToken) {
+    const fzFullIdx = forms.fullFuzzy.indexOf(fuzzyToken);
+    if (fzFullIdx >= 0) {
+      const startChar = forms.fuzzyMap[fzFullIdx];
+      const endChar = forms.fuzzyMap[Math.min(forms.fuzzyMap.length - 1, fzFullIdx + fuzzyToken.length - 1)] + 1;
+      return { matched: true, score: 46, range: [startChar, endChar] };
+    }
+    const fzInitIdx = forms.initialsFuzzy.indexOf(fuzzyToken);
+    if (fzInitIdx >= 0) {
+      const startChar = forms.initialMap[fzInitIdx];
+      const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, fzInitIdx + fuzzyToken.length - 1)] + 1;
+      return { matched: true, score: 42, range: [startChar, endChar] };
+    }
+  }
+  return { matched: false, score: 0, range: null };
+}
+
+// matchWithHighlights 返回匹配状态、相关性评分与原文字符高亮区间（支持拼音反查汉字高亮及模糊音容错）。
+export function matchWithHighlights(text, query) {
+  const raw = String(text ?? '');
+  const plainQuery = String(query ?? '').trim().toLocaleLowerCase();
+  if (!plainQuery) return { matched: true, score: 0, ranges: [] };
+  const forms = formsOf(raw);
+  const direct = matchSingleToken(forms, plainQuery);
+  if (direct.matched) {
+    return { matched: true, score: direct.score, ranges: direct.range ? [direct.range] : [] };
+  }
   const tokens = plainQuery.split(/\s+/).filter(Boolean);
-  return tokens.every((token) => hasCJK(token)
-    ? forms.plain.includes(token)
-    : forms.plain.includes(token) || forms.full.includes(token) || forms.initials.includes(token));
+  if (tokens.length <= 1) return { matched: false, score: 0, ranges: [] };
+  let totalScore = 0;
+  const ranges = [];
+  for (const token of tokens) {
+    const res = matchSingleToken(forms, token);
+    if (!res.matched) return { matched: false, score: 0, ranges: [] };
+    totalScore += res.score;
+    if (res.range) ranges.push(res.range);
+  }
+  return { matched: true, score: Math.round(totalScore / tokens.length), ranges: mergeRanges(ranges) };
+}
+
+// matchesQuery 支持中文直接匹配、无声调全拼（yejing）、首字母（yjjk）、
+// 常用模糊音容错以及用空格分隔的多个关键词。
+export function matchesQuery(text, query) {
+  return matchWithHighlights(text, query).matched;
+}
+
+// renderHighlighted 将原文与命中区间安全渲染为 DOM 节点片段（不使用 innerHTML）。
+export function renderHighlighted(text, ranges) {
+  const frag = document.createDocumentFragment();
+  const str = String(text ?? '');
+  if (!ranges || !ranges.length) {
+    frag.append(document.createTextNode(str));
+    return frag;
+  }
+  const chars = [...str];
+  let cursor = 0;
+  for (const [start, end] of mergeRanges(ranges)) {
+    const s = Math.max(cursor, Math.min(chars.length, start));
+    const e = Math.max(s, Math.min(chars.length, end));
+    if (s > cursor) frag.append(document.createTextNode(chars.slice(cursor, s).join('')));
+    if (e > s) {
+      const mark = document.createElement('mark');
+      mark.textContent = chars.slice(s, e).join('');
+      frag.append(mark);
+    }
+    cursor = e;
+  }
+  if (cursor < chars.length) frag.append(document.createTextNode(chars.slice(cursor).join('')));
+  return frag;
 }
