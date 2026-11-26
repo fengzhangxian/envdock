@@ -45,7 +45,8 @@ try {
 
     $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
     $targetArch = $Architecture.ToLowerInvariant()
-    $archiveName = "EnvDock-windows-$targetArch.zip"
+    $normalizedVersion = $Version.TrimStart('v', 'V')
+    $archiveName = "EnvDock-v$normalizedVersion-windows-$targetArch.zip"
     $archivePath = Join-Path $outputPath $archiveName
     $buildDirectory = Join-Path $outputPath ".envdock-build-$([guid]::NewGuid())"
     $packageDirectory = Join-Path $buildDirectory 'package'
@@ -104,9 +105,8 @@ try {
             throw "Inno Setup compiler (ISCC.exe) was not found. Install Inno Setup 6 or pass -InnoSetupExe."
         }
 
-        $setupBaseName = "EnvDock-windows-$targetArch-setup"
+        $setupBaseName = "EnvDock-v$normalizedVersion-windows-$targetArch-setup"
         $setupPath = Join-Path $outputPath "$setupBaseName.exe"
-        $normalizedVersion = $Version.TrimStart('v', 'V')
         & $isccPath /Q "/DAppVersion=$normalizedVersion" "/DAppArch=$targetArch" "/DSourceDir=$packageDirectory" "/DOutputDir=$outputPath" "/DOutputBaseFilename=$setupBaseName" $issPath
         if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
