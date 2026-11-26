@@ -1,4 +1,5 @@
 import { matchWithHighlights, renderHighlighted } from './pinyin.js';
+import { isWebAddress, safeFavicon, siteAvatarSpec, siteHostInfo } from './components.js';
 
 const CATEGORIES = [
   { id: 'all', label: '全部', prefix: '' },
@@ -22,7 +23,10 @@ const COMPACT_WIDTH = 700;
 const DETAIL_WIDTH = 860;
 const COMPACT_HEIGHT = 68;
 const MAX_EXPANDED_HEIGHT = 560;
+const INITIAL_RENDER_ROWS = 24;
+const RENDER_CHUNK_ROWS = 24;
 const MAX_RENDER_ROWS = 100;
+const SHRINK_DEBOUNCE_MS = 260;
 
 const $ = (id) => document.getElementById(id);
 const card = $('launcher-card');
@@ -47,11 +51,20 @@ const state = {
   selectedIndex: 0,
   detailKey: null,
   visibleEntries: [],
+  renderedRows: 0,
   totalMatchedCount: 0,
   revealedConfigs: new Map(), // configId -> full config with secret fields
   revealedKeys: new Set(),
   busyMiddleware: new Set(),
+  faviconCache: new Map(), // `${itemKey}|${url}` -> safe data URL
+  faviconEpoch: -1,
+  faviconReqSeq: 0,
   snapshotSeq: 0,
+  expandSeq: 0,
+  sessionGen: 0,
+  resizeSeq: 0,
+  resizePromise: null,
+  pendingResize: null,
   lastW: COMPACT_WIDTH,
   lastH: COMPACT_HEIGHT,
   resizeTimer: null,
@@ -103,10 +116,45 @@ function clearSecretsInMemory() {
   state.revealedKeys.clear();
 }
 
+function resetQuickUI() {
+  clearTimeout(state.resizeTimer);
+  state.resizeTimer = null;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = null;
+  state.query = '';
+  state.category = 'all';
+  state.selectedIndex = 0;
+  state.detailKey = null;
+  state.visibleEntries = [];
+  state.renderedRows = 0;
+  state.totalMatchedCount = 0;
+  state.expandSeq++;
+  state.pendingResize = null;
+  clearSecretsInMemory();
+  state.lastW = COMPACT_WIDTH;
+  state.lastH = COMPACT_HEIGHT;
+  input.value = '';
+  clearBtn.hidden = true;
+  prefixBadge.hidden = true;
+  dropdown.hidden = true;
+  resultListInner.replaceChildren();
+  renderDetail(null);
+  toastEl.hidden = true;
+}
+
+function requestHide() {
+  const gen = state.sessionGen;
+  void call('quick.hide', { gen }).catch(() => {});
+}
+
 function applyAppearance(settings) {
   if (!settings || typeof settings !== 'object') return;
   const root = document.documentElement;
-  const themes = ['system', 'light', 'dark', 'midnight', 'forest', 'violet', 'sand'];
+  const themes = [
+    'system', 'light', 'dark', 'midnight', 'forest', 'violet', 'sand',
+    'obsidian', 'nord', 'tokyo', 'rosepine', 'ember', 'ocean',
+    'mint', 'sakura', 'slate', 'lavender',
+  ];
   root.dataset.theme = themes.includes(settings.theme) ? settings.theme : 'dark';
   const transparency = Number.isFinite(settings.glassTransparency)
     ? Math.min(100, Math.max(0, settings.glassTransparency))
@@ -125,16 +173,107 @@ function applyAppearance(settings) {
   }
 }
 
-function isWebAddress(addr) {
-  return /^https?:\/\//i.test(String(addr || '').trim());
-}
-
 function isWebItem(item) {
   if (item.category === 'direct' || item.category === 'favorite') return true;
   if (item.category === 'config') {
-    return item.data.type === 'web' || isWebAddress(item.data.address);
+    return String(item.data.type || '').toLowerCase() === 'web' || isWebAddress(item.data.address);
   }
   return false;
+}
+
+function itemWebURL(item) {
+  if (item.category === 'favorite') return item.data.url || '';
+  if (item.category === 'config' && isWebItem(item)) return item.data.address || '';
+  return '';
+}
+
+function canLoadFavicon(item) {
+  return (item.category === 'favorite' || (item.category === 'config' && isWebItem(item))) && isWebAddress(itemWebURL(item));
+}
+
+function faviconCacheKey(item) {
+  return `${item.key}|${itemWebURL(item)}`;
+}
+
+function makeItemIconNode(item) {
+  if (canLoadFavicon(item)) {
+    const { host } = siteHostInfo(itemWebURL(item));
+    const { glyph, tone } = siteAvatarSpec(item.title, host);
+    const box = h('div', { className: `item-icon site-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph);
+    const cached = state.faviconCache.get(faviconCacheKey(item));
+    if (cached) applyFaviconToIconBox(box, cached, glyph);
+    return box;
+  }
+  return h('div', { className: `item-icon kind-${item.category}`, 'aria-hidden': 'true' }, makeIconSVG(item.category));
+}
+
+function applyFaviconToIconBox(box, dataURL, fallbackGlyph, glowBox = null) {
+  const src = safeFavicon(dataURL);
+  if (!src || !box) return;
+  const img = h('img', {
+    className: 'item-favicon',
+    src,
+    alt: '',
+    decoding: 'async',
+    onError: () => {
+      box.classList.remove('has-icon');
+      box.replaceChildren(fallbackGlyph);
+      glowBox?.replaceChildren();
+    },
+  });
+  box.classList.add('has-icon');
+  box.replaceChildren(img);
+  if (glowBox) {
+    glowBox.replaceChildren(h('img', { className: 'result-item-glow-img', src, alt: '', decoding: 'async' }));
+  }
+}
+
+function requestQuickFavicons(items) {
+  const missingByKey = new Map();
+  for (const item of items) {
+    const cKey = faviconCacheKey(item);
+    if (!state.faviconCache.has(cKey) && !missingByKey.has(item.key)) {
+      missingByKey.set(item.key, cKey);
+    }
+  }
+  const uniqueKeys = [...missingByKey.keys()];
+  if (!uniqueKeys.length) return;
+  const reqEpoch = state.faviconReqSeq;
+  const applyIcons = (iconsObj) => {
+    if (!iconsObj || typeof iconsObj !== 'object') return;
+    for (const [key, raw] of Object.entries(iconsObj)) {
+      const safe = safeFavicon(raw);
+      const cKey = missingByKey.get(key);
+      if (!safe || !cKey) continue;
+      state.faviconCache.set(cKey, safe);
+      for (const row of resultListInner.querySelectorAll('.result-item')) {
+        if (row.dataset.itemKey !== key) continue;
+        const iconBox = row.querySelector('.item-icon');
+        const glowBox = row.querySelector('.result-item-glow');
+        applyFaviconToIconBox(iconBox, safe, row.dataset.fallbackGlyph || '?', glowBox);
+      }
+      if (state.detailKey === key) {
+        const detailIcon = detailPaneInner.querySelector('.detail-title-with-icon .item-icon');
+        if (detailIcon) applyFaviconToIconBox(detailIcon, safe, detailIcon.dataset.fallbackGlyph || '?');
+      }
+    }
+  };
+  // 与后端 maxFaviconBatchIDs = 64 对齐，避免向上翻到末尾展开 100 行时超过单批上限被截断。
+  for (let i = 0; i < uniqueKeys.length; i += 64) {
+    const batch = uniqueKeys.slice(i, i + 64);
+    void call('quick.favicons', { keys: batch, fetchRemote: false })
+      .then((res) => {
+        if (reqEpoch !== state.faviconReqSeq) return;
+        applyIcons(res?.icons);
+        const stillMissing = batch.filter((k) => !state.faviconCache.has(missingByKey.get(k)));
+        if (!stillMissing.length) return;
+        return call('quick.favicons', { keys: stillMissing, fetchRemote: true }).then((remoteRes) => {
+          if (reqEpoch !== state.faviconReqSeq) return;
+          applyIcons(remoteRes?.icons);
+        });
+      })
+      .catch(() => {});
+  }
 }
 
 function isProtectedEnv(scope, name) {
@@ -144,12 +283,13 @@ function isProtectedEnv(scope, name) {
 function buildItems(snapshot) {
   const list = [];
   for (const fav of snapshot.favorites || []) {
+    const { display } = siteHostInfo(fav.url);
     list.push({
       key: `favorite:${fav.id}`,
       id: fav.id,
       category: 'favorite',
       title: fav.name || fav.url,
-      subtitle: [fav.group, fav.url].filter(Boolean).join(' · '),
+      subtitle: [fav.group, display].filter(Boolean).join(' · '),
       extraFields: [fav.url, fav.group, fav.description, ...(fav.tags || [])].filter(Boolean),
       data: fav,
     });
@@ -158,12 +298,15 @@ function buildItems(snapshot) {
     const nonSecretFields = (cfg.fields || [])
       .filter((f) => !f.secret)
       .flatMap((f) => [f.name, f.value]);
+    const addrDisplay = (String(cfg.type || '').toLowerCase() === 'web' || isWebAddress(cfg.address))
+      ? siteHostInfo(cfg.address).display
+      : cfg.address;
     list.push({
       key: `config:${cfg.id}`,
       id: cfg.id,
       category: 'config',
       title: cfg.name,
-      subtitle: [cfg.address, cfg.username].filter(Boolean).join(' · '),
+      subtitle: [addrDisplay, cfg.username].filter(Boolean).join(' · '),
       extraFields: [cfg.type, cfg.environment, cfg.address, cfg.username, cfg.note, ...nonSecretFields].filter(Boolean),
       data: cfg,
     });
@@ -451,12 +594,12 @@ async function openWebEntry(item) {
     if (item.category === 'favorite') {
       await call('favorite.open', { id: item.id });
     } else if (item.category === 'config') {
-      if (item.data.type === 'web') await call('config.open', { id: item.id });
+      if (String(item.data.type || '').toLowerCase() === 'web') await call('config.open', { id: item.id });
       else await call('quick.openURL', { url: item.data.address });
     } else if (item.category === 'direct') {
       await call('quick.openURL', { url: item.data.url });
     }
-    await call('quick.hide');
+    requestHide();
   } catch (err) {
     showToast(err?.message || '打开网页失败', true);
   }
@@ -468,6 +611,7 @@ function openMainFor(item) {
   const page = pageMap[item.category] || '';
   const query = item.isScene ? '' : (item.category === 'env' ? item.data.name : item.title);
   const scope = item.category === 'env' ? item.data.scope : '';
+  resetQuickUI();
   void call('quick.openMain', { page, query, scope }).catch(() => {});
 }
 
@@ -531,7 +675,7 @@ async function controlMiddleware(item, operation) {
     showToast(err?.message || `${label}未完成`, true);
   } finally {
     state.busyMiddleware.delete(item.key);
-    render();
+    render({ resetScroll: false });
   }
 }
 
@@ -563,15 +707,23 @@ function renderDetail(item) {
     onClick: () => {
       state.detailKey = null;
       renderDetail(null);
-      scheduleWindowResize();
+      scheduleWindowResize(true);
       input.focus();
     },
   }, '✕');
 
+  const detailIcon = makeItemIconNode(item);
+  if (canLoadFavicon(item)) {
+    const { host } = siteHostInfo(itemWebURL(item));
+    detailIcon.dataset.fallbackGlyph = siteAvatarSpec(item.title, host).glyph;
+  }
   const head = h('div', { className: 'detail-head' },
-    h('div', {},
-      h('div', { className: 'detail-title' }, item.title),
-      h('div', { className: 'detail-meta' }, makeBadges(item)),
+    h('div', { className: 'detail-title-with-icon' },
+      detailIcon,
+      h('div', {},
+        h('div', { className: 'detail-title' }, item.title),
+        h('div', { className: 'detail-meta' }, makeBadges(item)),
+      ),
     ),
     closeBtn,
   );
@@ -795,9 +947,71 @@ function updateSelectedRowInPlace() {
   }
 }
 
-function scheduleWindowResize() {
+function estimateExpandedHeight(rowCount, withDetail) {
+  const listH = rowCount === 0
+    ? 128
+    : Math.min(404, Math.max(96, rowCount * 58 + 16));
+  const detailH = withDetail ? 360 : 0;
+  const bodyH = Math.max(listH, detailH);
+  return Math.min(MAX_EXPANDED_HEIGHT, Math.max(220, 158 + bodyH));
+}
+
+function flushPendingResize() {
+  if (state.resizePromise || !state.pendingResize) {
+    return state.resizePromise || Promise.resolve();
+  }
+  const { w, h, gen } = state.pendingResize;
+  state.pendingResize = null;
+  const seq = ++state.resizeSeq;
+  state.lastW = w;
+  state.lastH = h;
+  const p = call('quick.resize', { width: w, height: h, seq, gen })
+    .then((res) => {
+      if (res && res.applied === false && !state.pendingResize && state.resizeSeq === seq) {
+        state.lastW = 0;
+        state.lastH = 0;
+      }
+    })
+    .catch(() => {
+      if (!state.pendingResize && state.resizeSeq === seq) {
+        state.lastW = 0;
+        state.lastH = 0;
+      }
+    })
+    .finally(() => {
+      if (state.resizePromise === p) {
+        state.resizePromise = null;
+      }
+      if (state.pendingResize) {
+        void flushPendingResize();
+      }
+    });
+  state.resizePromise = p;
+  return p;
+}
+
+function applyWindowSize(targetW, targetH) {
+  const effectiveW = state.pendingResize ? state.pendingResize.w : state.lastW;
+  const effectiveH = state.pendingResize ? state.pendingResize.h : state.lastH;
+  if (targetW === effectiveW && Math.abs(targetH - effectiveH) <= 4) {
+    return state.resizePromise || Promise.resolve();
+  }
+  state.pendingResize = { w: targetW, h: targetH, gen: state.sessionGen };
+  return flushPendingResize();
+}
+
+function scheduleWindowResize(immediate = false) {
   clearTimeout(state.resizeTimer);
-  state.resizeTimer = setTimeout(() => {
+  // 首次由单行展开期间，不让中间状态把窗口缩回 68px；改为按当前详情宽度更新展开目标高度。
+  if (dropdown.hidden && state.query.trim()) {
+    const withDetail = !detailPane.hidden;
+    const targetW = withDetail ? DETAIL_WIDTH : COMPACT_WIDTH;
+    const targetH = estimateExpandedHeight(state.visibleEntries.length, withDetail);
+    void applyWindowSize(targetW, targetH);
+    return;
+  }
+
+  const computeTarget = () => {
     const expanded = !dropdown.hidden;
     const withDetail = !detailPane.hidden;
     const targetW = withDetail ? DETAIL_WIDTH : COMPACT_WIDTH;
@@ -810,13 +1024,117 @@ function scheduleWindowResize() {
       // 66(search) + 46(filter) + 42(footer) + 4(borders)
       targetH = Math.min(MAX_EXPANDED_HEIGHT, Math.max(210, 158 + bodyH));
     }
-    if (targetW !== state.lastW || Math.abs(targetH - state.lastH) > 4) {
-      state.lastW = targetW;
-      state.lastH = targetH;
-      void call('quick.resize', { width: targetW, height: targetH }).catch(() => {});
-    }
-  }, 16);
+    return { targetW, targetH, expanded };
+  };
+
+  const { targetW, targetH, expanded } = computeTarget();
+  const isShrinkingWhileExpanded = expanded && state.lastH > COMPACT_HEIGHT && targetH < state.lastH && targetW === state.lastW;
+  const delay = immediate ? 0 : (isShrinkingWhileExpanded ? SHRINK_DEBOUNCE_MS : 0);
+
+  const commit = () => {
+    const next = computeTarget();
+    void applyWindowSize(next.targetW, next.targetH);
+  };
+  if (delay === 0) {
+    commit();
+  } else {
+    state.resizeTimer = setTimeout(commit, delay);
+  }
 }
+
+function buildResultRow(entry, idx) {
+  const { item, titleRanges, subRanges } = entry;
+  const selected = idx === state.selectedIndex;
+  const web = isWebItem(item);
+  const titleEl = h('span', { className: 'item-title' });
+  titleEl.append(renderHighlighted(item.title, titleRanges));
+  const subEl = h('div', { className: 'item-sub' });
+  subEl.append(renderHighlighted(item.subtitle, subRanges));
+
+  const peekBtn = web && item.category !== 'direct'
+    ? h('button', {
+        type: 'button',
+        className: 'row-mini-btn',
+        title: '展开详情与复制',
+        onClick: (e) => {
+          e.stopPropagation();
+          state.selectedIndex = idx;
+          state.detailKey = item.key;
+          updateSelectedRowInPlace();
+        },
+      }, '详情')
+    : null;
+
+  const isSite = canLoadFavicon(item);
+  const iconNode = makeItemIconNode(item);
+  const glowNode = isSite ? h('div', { className: 'result-item-glow', 'aria-hidden': 'true' }) : null;
+  let fallbackGlyph = '';
+  if (isSite) {
+    const { host } = siteHostInfo(itemWebURL(item));
+    fallbackGlyph = siteAvatarSpec(item.title, host).glyph;
+    const cached = state.faviconCache.get(faviconCacheKey(item));
+    if (cached && glowNode) {
+      glowNode.replaceChildren(h('img', { className: 'result-item-glow-img', src: cached, alt: '', decoding: 'async' }));
+    }
+  }
+
+  const rowEl = h('div', {
+    className: selected ? 'result-item selected' : 'result-item',
+    role: 'option',
+    'aria-selected': String(selected),
+    onClick: () => {
+      state.selectedIndex = idx;
+      updateSelectedRowInPlace();
+      void triggerPrimaryAction(item);
+    },
+  },
+    glowNode,
+    iconNode,
+    h('div', { className: 'item-main' },
+      h('div', { className: 'item-title-row' }, titleEl, ...makeBadges(item)),
+      subEl,
+    ),
+    h('div', { className: 'item-right' },
+      peekBtn,
+      h('span', { className: 'enter-hint' }, web ? '↵ 跳转 ↗' : '↵ 详情'),
+    ),
+  );
+  if (isSite) {
+    rowEl.dataset.itemKey = item.key;
+    rowEl.dataset.fallbackGlyph = fallbackGlyph;
+  }
+  return rowEl;
+}
+
+function ensureRenderedUpTo(targetCount) {
+  const total = state.visibleEntries.length;
+  const end = Math.min(total, Math.max(state.renderedRows, targetCount));
+  if (end <= state.renderedRows) return;
+  const frag = document.createDocumentFragment();
+  const newlyRenderedSiteItems = [];
+  for (let idx = state.renderedRows; idx < end; idx++) {
+    const entry = state.visibleEntries[idx];
+    frag.append(buildResultRow(entry, idx));
+    if (canLoadFavicon(entry.item) && !state.faviconCache.has(faviconCacheKey(entry.item))) {
+      newlyRenderedSiteItems.push(entry.item);
+    }
+  }
+  state.renderedRows = end;
+  if (state.renderedRows === total && state.totalMatchedCount > MAX_RENDER_ROWS) {
+    frag.append(h('div', { className: 'list-truncation-tip' }, `仅显示前 ${MAX_RENDER_ROWS} 条结果，继续输入关键词可进一步精确筛选`));
+  }
+  resultListInner.append(frag);
+  if (newlyRenderedSiteItems.length) {
+    requestQuickFavicons(newlyRenderedSiteItems);
+  }
+}
+
+resultList.addEventListener('scroll', () => {
+  if (state.renderedRows >= state.visibleEntries.length) return;
+  if (resultList.scrollTop + resultList.clientHeight >= resultList.scrollHeight - 180) {
+    ensureRenderedUpTo(state.renderedRows + RENDER_CHUNK_ROWS);
+  }
+});
 
 function switchCategory(targetCatId) {
   const { prefix, text } = parseQueryInput(state.query);
@@ -846,7 +1164,7 @@ function switchCategory(targetCatId) {
   input.focus();
 }
 
-function render() {
+function render({ resetScroll = true } = {}) {
   const { prefix, activeCat, counts, entries } = computeMatches();
   const hasInput = state.query.trim().length > 0;
   clearBtn.hidden = !hasInput;
@@ -859,16 +1177,21 @@ function render() {
   }
 
   if (!hasInput) {
+    state.expandSeq++;
     dropdown.hidden = true;
     state.visibleEntries = [];
+    state.renderedRows = 0;
     state.totalMatchedCount = 0;
     state.detailKey = null;
+    resultListInner.replaceChildren();
     renderDetail(null);
-    scheduleWindowResize();
+    scheduleWindowResize(true);
     return;
   }
 
-  dropdown.hidden = false;
+  const wasCompact = dropdown.hidden;
+  const prevScrollTop = resetScroll ? 0 : resultList.scrollTop;
+  const prevRendered = resetScroll ? 0 : state.renderedRows;
   const tabNodes = CATEGORIES.map((c) => h('button', {
     type: 'button',
     role: 'tab',
@@ -889,77 +1212,54 @@ function render() {
     : `找到 ${entries.length} 条结果`;
 
   if (!state.visibleEntries.length) {
+    state.renderedRows = 0;
+    resultList.scrollTop = 0;
     resultListInner.replaceChildren(h('div', { className: 'empty-state' },
       h('strong', {}, '没有匹配的结果'),
       '试试全拼、首字母、空格组合，或按 Tab 切换分类；输入完整网址也可直接打开。',
     ));
     state.detailKey = null;
     renderDetail(null);
-    scheduleWindowResize();
+  } else {
+    state.renderedRows = 0;
+    resultListInner.replaceChildren();
+    ensureRenderedUpTo(Math.max(INITIAL_RENDER_ROWS, prevRendered, state.selectedIndex + 8));
+
+    if (state.detailKey) {
+      const found = state.visibleEntries.find((r) => r.item.key === state.detailKey)?.item || state.visibleEntries[state.selectedIndex]?.item || null;
+      state.detailKey = found && found.category !== 'direct' ? found.key : null;
+      renderDetail(state.detailKey ? found : null);
+    } else {
+      renderDetail(null);
+    }
+
+    if (resetScroll) {
+      resultList.scrollTop = 0;
+      const activeEl = resultListInner.querySelector('.result-item.selected');
+      activeEl?.scrollIntoView({ block: 'nearest' });
+    } else {
+      resultList.scrollTop = prevScrollTop;
+    }
+  }
+
+  if (wasCompact) {
+    // 从单行紧凑态首次展开时：先同步把窗口拉到目标高度，再露出下拉区，避免 68px 窗口把分类栏拦腰截断并露底
+    const seq = ++state.expandSeq;
+    const targetW = !detailPane.hidden ? DETAIL_WIDTH : COMPACT_WIDTH;
+    const targetH = estimateExpandedHeight(state.visibleEntries.length, !detailPane.hidden);
+    clearTimeout(state.resizeTimer);
+    void applyWindowSize(targetW, targetH).then(() => {
+      if (seq !== state.expandSeq || !state.query.trim()) return;
+      dropdown.hidden = false;
+      requestAnimationFrame(() => {
+        if (seq !== state.expandSeq || dropdown.hidden) return;
+        scheduleWindowResize(true);
+      });
+    });
     return;
   }
 
-  const rowNodes = state.visibleEntries.map((entry, idx) => {
-    const { item, titleRanges, subRanges } = entry;
-    const selected = idx === state.selectedIndex;
-    const web = isWebItem(item);
-    const titleEl = h('span', { className: 'item-title' });
-    titleEl.append(renderHighlighted(item.title, titleRanges));
-    const subEl = h('div', { className: 'item-sub' });
-    subEl.append(renderHighlighted(item.subtitle, subRanges));
-
-    const peekBtn = web && item.category !== 'direct'
-      ? h('button', {
-          type: 'button',
-          className: 'row-mini-btn',
-          title: '展开详情与复制',
-          onClick: (e) => {
-            e.stopPropagation();
-            state.selectedIndex = idx;
-            state.detailKey = item.key;
-            updateSelectedRowInPlace();
-          },
-        }, '详情')
-      : null;
-
-    return h('div', {
-      className: selected ? 'result-item selected' : 'result-item',
-      role: 'option',
-      'aria-selected': String(selected),
-      onClick: () => {
-        state.selectedIndex = idx;
-        updateSelectedRowInPlace();
-        void triggerPrimaryAction(item);
-      },
-    },
-      h('div', { className: `item-icon kind-${item.category}` }, makeIconSVG(item.category)),
-      h('div', { className: 'item-main' },
-        h('div', { className: 'item-title-row' }, titleEl, ...makeBadges(item)),
-        subEl,
-      ),
-      h('div', { className: 'item-right' },
-        peekBtn,
-        h('span', { className: 'enter-hint' }, web ? '↵ 跳转 ↗' : '↵ 详情'),
-      ),
-    );
-  });
-
-  if (entries.length > MAX_RENDER_ROWS) {
-    rowNodes.push(h('div', { className: 'list-truncation-tip' }, `仅显示前 ${MAX_RENDER_ROWS} 条结果，继续输入关键词可进一步精确筛选`));
-  }
-
-  resultListInner.replaceChildren(...rowNodes);
-
-  if (state.detailKey) {
-    const found = state.visibleEntries.find((r) => r.item.key === state.detailKey)?.item || state.visibleEntries[state.selectedIndex]?.item || null;
-    state.detailKey = found && found.category !== 'direct' ? found.key : null;
-    renderDetail(state.detailKey ? found : null);
-  } else {
-    renderDetail(null);
-  }
-
-  const activeEl = resultListInner.querySelector('.result-item.selected');
-  activeEl?.scrollIntoView({ block: 'nearest' });
+  dropdown.hidden = false;
   scheduleWindowResize();
 }
 
@@ -974,15 +1274,19 @@ async function refreshMiddlewareStatus(expectedSeq) {
       if (item.category === 'middleware' && !item.isScene) {
         const fresh = byId.get(item.id);
         if (fresh) {
-          item.data = fresh;
+          const prev = item.data;
           const ports = Array.isArray(fresh.ports) && fresh.ports.length ? fresh.ports.map((p) => `:${p}`).join(', ') : '';
-          item.subtitle = [fresh.kind, fresh.version, ports, fresh.service || fresh.executable].filter(Boolean).join(' · ');
+          const nextSub = [fresh.kind, fresh.version, ports, fresh.service || fresh.executable].filter(Boolean).join(' · ');
+          if (prev?.status !== fresh.status || prev?.detail !== fresh.detail || item.subtitle !== nextSub) {
+            changed = true;
+          }
+          item.data = fresh;
+          item.subtitle = nextSub;
           item.extraFields = [fresh.kind, fresh.version, fresh.service, fresh.executable, ...(fresh.ports || []).map(String)].filter(Boolean);
-          changed = true;
         }
       }
     }
-    if (changed && state.query.trim()) render();
+    if (changed && state.query.trim()) render({ resetScroll: false });
   } catch { /* 状态探测失败不打扰搜索使用 */ }
 }
 
@@ -991,10 +1295,15 @@ async function refreshSnapshot() {
   try {
     const snap = await call('quick.snapshot');
     if (seq !== state.snapshotSeq) return;
+    if (typeof snap.faviconEpoch === 'number' && snap.faviconEpoch !== state.faviconEpoch) {
+      state.faviconEpoch = snap.faviconEpoch;
+      state.faviconReqSeq++;
+      state.faviconCache.clear();
+    }
     state.items = buildItems(snap);
     state.usage = snap.usage || Object.create(null);
     applyAppearance(snap.settings);
-    if (state.query.trim()) render();
+    if (state.query.trim()) render({ resetScroll: false });
     void refreshMiddlewareStatus(seq);
   } catch (err) {
     if (seq === state.snapshotSeq) showToast(err?.message || '读取本地数据失败', true);
@@ -1004,7 +1313,7 @@ async function refreshSnapshot() {
 input.addEventListener('input', (e) => {
   state.query = e.target.value;
   state.selectedIndex = 0;
-  if (!state.query.trim()) state.detailKey = null;
+  state.detailKey = null;
   render();
 });
 
@@ -1018,6 +1327,7 @@ clearBtn.addEventListener('click', () => {
 });
 
 openMainBtn.addEventListener('click', () => {
+  resetQuickUI();
   void call('quick.openMain', { page: '', query: '', scope: '' }).catch(() => {});
 });
 
@@ -1030,10 +1340,10 @@ window.addEventListener('keydown', (e) => {
     if (state.detailKey) {
       state.detailKey = null;
       renderDetail(null);
-      scheduleWindowResize();
+      scheduleWindowResize(true);
       input.focus();
     } else {
-      void call('quick.hide').catch(() => {});
+      requestHide();
     }
     return;
   }
@@ -1044,6 +1354,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (!state.visibleEntries.length) return;
     state.selectedIndex = (state.selectedIndex + 1) % state.visibleEntries.length;
+    ensureRenderedUpTo(state.selectedIndex + 8);
     updateSelectedRowInPlace();
     return;
   }
@@ -1052,6 +1363,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (!state.visibleEntries.length) return;
     state.selectedIndex = (state.selectedIndex - 1 + state.visibleEntries.length) % state.visibleEntries.length;
+    ensureRenderedUpTo(state.selectedIndex + 8);
     updateSelectedRowInPlace();
     return;
   }
@@ -1071,7 +1383,14 @@ window.addEventListener('keydown', (e) => {
     if (e.target instanceof HTMLButtonElement) return;
     e.preventDefault();
     const cur = state.visibleEntries[state.selectedIndex]?.item;
-    if (cur) void triggerPrimaryAction(cur);
+    if (!cur) return;
+    if (e.altKey && cur.category !== 'direct') {
+      state.detailKey = state.detailKey === cur.key ? null : cur.key;
+      renderDetail(state.detailKey ? cur : null);
+      scheduleWindowResize(true);
+      return;
+    }
+    void triggerPrimaryAction(cur);
     return;
   }
 
@@ -1086,26 +1405,25 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-window.addEventListener('envdock:quick-open', () => {
-  state.query = '';
-  state.category = 'all';
-  state.selectedIndex = 0;
-  state.detailKey = null;
-  clearSecretsInMemory();
-  state.lastW = COMPACT_WIDTH;
-  state.lastH = COMPACT_HEIGHT;
-  input.value = '';
-  render();
+window.addEventListener('envdock:quick-open', (event) => {
+  const detail = event.detail || {};
+  if (typeof detail.gen === 'number' && detail.gen > 0) {
+    state.sessionGen = detail.gen;
+  }
+  if (typeof detail.cornerRadius === 'number' && detail.cornerRadius >= 0) {
+    document.documentElement.style.setProperty('--card-radius', `${detail.cornerRadius}px`);
+  }
+  resetQuickUI();
   setTimeout(() => input.focus(), 10);
   void refreshSnapshot();
 });
 
-window.addEventListener('envdock:quick-hide', () => {
-  clearSecretsInMemory();
-  if (state.detailKey) {
-    state.detailKey = null;
-    renderDetail(null);
+window.addEventListener('envdock:quick-hide', (event) => {
+  const gen = event.detail?.gen;
+  if (typeof gen === 'number' && gen > 0 && gen < state.sessionGen) {
+    return;
   }
+  resetQuickUI();
 });
 
 window.addEventListener('envdock:settings-changed', () => {

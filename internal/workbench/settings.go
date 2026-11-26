@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"envdock/internal/middleware"
 	"envdock/internal/store"
 	"envdock/internal/winsys"
 	"golang.org/x/sys/windows"
@@ -214,7 +215,9 @@ func canonicalHotkey(raw string) (string, bool) {
 
 func validateSettings(cfg Settings) error {
 	switch cfg.Theme {
-	case "system", "light", "dark", "midnight", "forest", "violet", "sand":
+	case "system", "light", "dark", "midnight", "forest", "violet", "sand",
+		"obsidian", "nord", "tokyo", "rosepine", "ember", "ocean",
+		"mint", "sakura", "slate", "lavender":
 	default:
 		return errors.New("主题无效")
 	}
@@ -236,8 +239,11 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 	switch action {
 	case "audit.list":
 		p, e := decode[struct {
-			Limit  int `json:"limit"`
-			Offset int `json:"offset"`
+			Limit        int    `json:"limit"`
+			Offset       int    `json:"offset"`
+			Category     string `json:"category"`
+			Result       string `json:"result"`
+			HideReadOnly bool   `json:"hideReadOnly"`
 		}](raw)
 		if e != nil {
 			return nil, e
@@ -248,7 +254,11 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if p.Limit > 100 || p.Offset < 0 {
 			return nil, errors.New("分页参数无效")
 		}
-		rs, e := s.store.Logs(ctx, p.Limit+1, p.Offset)
+		rs, total, e := s.store.LogsFiltered(ctx, p.Limit+1, p.Offset, store.AuditFilter{
+			Category:     p.Category,
+			Result:       p.Result,
+			HideReadOnly: p.HideReadOnly,
+		})
 		if e != nil {
 			return nil, e
 		}
@@ -256,19 +266,56 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if more {
 			rs = rs[:p.Limit]
 		}
+		// 按每条日志的 action 前缀精准按主键查询对象名称，避免全表反序列化。
+		targetNames := make(map[string]string)
+		seenTarget := make(map[string]bool)
+		for _, r := range rs {
+			if r.TargetID == "" || seenTarget[r.TargetID] {
+				continue
+			}
+			seenTarget[r.TargetID] = true
+			switch {
+			case strings.HasPrefix(r.Action, "config_"):
+				if c, err := get[Config](ctx, s.store, "config", r.TargetID); err == nil {
+					if c.Environment != "" {
+						targetNames[r.TargetID] = fmt.Sprintf("%s（%s）", c.Name, c.Environment)
+					} else {
+						targetNames[r.TargetID] = c.Name
+					}
+				}
+			case strings.HasPrefix(r.Action, "middleware_"):
+				if m, err := get[middleware.Instance](ctx, s.store, "middleware", r.TargetID); err == nil {
+					targetNames[r.TargetID] = m.Name
+				}
+			case strings.HasPrefix(r.Action, "scene_"):
+				if sc, err := get[Scene](ctx, s.store, "scene", r.TargetID); err == nil {
+					targetNames[r.TargetID] = sc.Name
+				}
+			}
+		}
+
 		type row struct {
-			ID      int64             `json:"id"`
-			Time    string            `json:"time"`
-			Action  string            `json:"action"`
-			Target  string            `json:"target"`
-			Result  string            `json:"result"`
-			Details map[string]string `json:"details"`
+			ID         int64             `json:"id"`
+			Time       string            `json:"time"`
+			Action     string            `json:"action"`
+			Target     string            `json:"target"`
+			TargetName string            `json:"targetName,omitempty"`
+			Result     string            `json:"result"`
+			Details    map[string]string `json:"details"`
 		}
 		out := make([]row, 0, len(rs))
 		for _, r := range rs {
-			out = append(out, row{r.ID, r.Time.Format("2006-01-02T15:04:05.999Z07:00"), r.Action, r.TargetID, r.Result, r.Details})
+			out = append(out, row{
+				ID:         r.ID,
+				Time:       r.Time.Format("2006-01-02T15:04:05.999Z07:00"),
+				Action:     r.Action,
+				Target:     r.TargetID,
+				TargetName: targetNames[r.TargetID],
+				Result:     r.Result,
+				Details:    r.Details,
+			})
 		}
-		return map[string]any{"items": out, "hasMore": more}, nil
+		return map[string]any{"items": out, "hasMore": more, "total": total}, nil
 	case "audit.clear":
 		return done, s.store.ClearLogs(ctx)
 	case "audit.export":

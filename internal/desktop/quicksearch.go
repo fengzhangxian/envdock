@@ -68,19 +68,17 @@ func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) er
 	win.OnClose(func(e *mygo.CloseEvent) {
 		if !*quitting {
 			e.PreventDefault()
-			win.Hide()
-			evalAsync(win.Page(), `window.dispatchEvent(new CustomEvent('envdock:quick-hide'))`, "quick hide event")
+			services.hideQuickSearchOnMain(win)
 		}
 	})
 	win.OnBlur(func() {
-		if *quitting || !win.IsVisible() {
+		if *quitting || !win.IsVisible() || services.quickHiding.Load() {
 			return
 		}
 		if time.Now().UnixMilli()-services.quickShownAt.Load() < quickBlurGraceMillis {
 			return
 		}
-		win.Hide()
-		evalAsync(win.Page(), `window.dispatchEvent(new CustomEvent('envdock:quick-hide'))`, "quick hide event")
+		services.hideQuickSearchOnMain(win)
 	})
 	if err := win.Page().LoadURL(quickSearchURL); err != nil {
 		win.Close()
@@ -90,14 +88,48 @@ func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) er
 	return nil
 }
 
+func (s *Services) hideQuickSearchOnMain(win *mygo.Window) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	sessionGen := s.quickSessionGen.Load()
+	hideGen := s.quickHideGen.Add(1)
+	s.quickHiding.Store(true)
+	// 先把透明度归零，避免清空下拉区后等待 1 帧期间闪现一整块空白毛玻璃。
+	win.SetOpacity(0)
+	page := win.Page()
+	go func() {
+		if page != nil {
+			if s.quickHideGen.Load() != hideGen || s.quickSessionGen.Load() != sessionGen {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-hide',{detail:{gen:%d}}))`, sessionGen)
+			_, _ = page.EvalContext(ctx, script)
+			cancel()
+			// 等待约 1 帧让 WebView2 把清空后的空白搜索框提交到合成层，避免下次呼出时闪现旧输入内容。
+			time.Sleep(32 * time.Millisecond)
+		}
+		mygo.RunOnMain(func() {
+			if s.quickHideGen.Load() != hideGen || s.quickSessionGen.Load() != sessionGen {
+				return
+			}
+			s.quickHiding.Store(false)
+			if cur := s.quickWindow.Load(); cur != nil && !cur.IsDestroyed() {
+				cur.Hide()
+				cur.SetOpacity(1)
+			}
+		})
+	}()
+}
+
 func (s *Services) toggleQuickSearchOnMain() {
 	win := s.quickWindow.Load()
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	if win.IsVisible() {
-		win.Hide()
-		evalAsync(win.Page(), `window.dispatchEvent(new CustomEvent('envdock:quick-hide'))`, "quick hide event")
+	if win.IsVisible() && !s.quickHiding.Load() {
+		s.hideQuickSearchOnMain(win)
 		return
 	}
 	s.showQuickSearchOnMain()
@@ -108,6 +140,10 @@ func (s *Services) showQuickSearchOnMain() {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	sessionGen := s.quickSessionGen.Add(1)
+	s.quickHideGen.Add(1)
+	s.quickHiding.Store(false)
+	s.quickResizeSeq = 0
 	wa := activeDisplayWorkArea()
 	w := min(quickDefaultWidth, max(420, wa.Width-32))
 	h := quickDefaultHeight
@@ -117,10 +153,13 @@ func (s *Services) showQuickSearchOnMain() {
 		y = wa.Y + max(16, (wa.Height-h)/3)
 	}
 	win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
+	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
 	win.Show()
 	win.Focus()
-	evalAsync(win.Page(), `window.dispatchEvent(new CustomEvent('envdock:quick-open'))`, "quick open event")
+	cornerRadius := int(win.CornerRadius())
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:{gen:%d,cornerRadius:%d}}))`, sessionGen, cornerRadius)
+	evalAsync(win.Page(), script, "quick open event")
 }
 
 func activeDisplayWorkArea() mygo.Rectangle {
@@ -136,24 +175,34 @@ func activeDisplayWorkArea() mygo.Rectangle {
 	return wa
 }
 
-func (s *Services) HideQuickSearch() {
-	var page *mygo.Page
+func (s *Services) HideQuickSearch(gen uint64) {
 	mygo.RunOnMain(func() {
-		if win := s.quickWindow.Load(); win != nil && !win.IsDestroyed() {
-			win.Hide()
-			page = win.Page()
+		if gen != 0 && gen != s.quickSessionGen.Load() {
+			return
 		}
+		win := s.quickWindow.Load()
+		if win == nil || win.IsDestroyed() || !win.IsVisible() || s.quickHiding.Load() {
+			return
+		}
+		s.hideQuickSearchOnMain(win)
 	})
-	if page != nil {
-		evalAsync(page, `window.dispatchEvent(new CustomEvent('envdock:quick-hide'))`, "quick hide event")
-	}
 }
 
-func (s *Services) ResizeQuickSearch(width, height int) {
+func (s *Services) ResizeQuickSearch(width, height int, seq, gen uint64) bool {
+	applied := false
 	mygo.RunOnMain(func() {
 		win := s.quickWindow.Load()
-		if win == nil || win.IsDestroyed() {
+		if win == nil || win.IsDestroyed() || !win.IsVisible() || s.quickHiding.Load() {
 			return
+		}
+		if gen != 0 && gen != s.quickSessionGen.Load() {
+			return
+		}
+		if seq != 0 && seq < s.quickResizeSeq {
+			return
+		}
+		if seq != 0 {
+			s.quickResizeSeq = seq
 		}
 		cur := win.Bounds()
 		disp := mygo.Screen.DisplayMatching(cur)
@@ -183,16 +232,20 @@ func (s *Services) ResizeQuickSearch(width, height int) {
 			y = wa.Y + 16
 		}
 		win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
+		applied = true
 	})
+	return applied
 }
 
 func (s *Services) OpenMainWindow(page, query, scope string) {
 	var mainPage *mygo.Page
-	var quickPage *mygo.Page
 	mygo.RunOnMain(func() {
+		s.quickSessionGen.Add(1)
+		s.quickHideGen.Add(1)
+		s.quickHiding.Store(false)
 		if quick := s.quickWindow.Load(); quick != nil && !quick.IsDestroyed() {
 			quick.Hide()
-			quickPage = quick.Page()
+			quick.SetOpacity(1)
 		}
 		win := s.window.Load()
 		if win == nil || win.IsDestroyed() {
@@ -201,9 +254,6 @@ func (s *Services) OpenMainWindow(page, query, scope string) {
 		showWindow(win)
 		mainPage = win.Page()
 	})
-	if quickPage != nil {
-		evalAsync(quickPage, `window.dispatchEvent(new CustomEvent('envdock:quick-hide'))`, "quick hide event")
-	}
 	if mainPage != nil && page != "" {
 		payload, err := json.Marshal(struct {
 			Page  string `json:"page"`

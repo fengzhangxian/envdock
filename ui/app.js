@@ -14,6 +14,7 @@ const stateByPage = Object.create(null);
 let current;
 let globalBusy = false;
 let appearanceVisited = false;
+let feedbackTimer = null;
 
 function setConnection(state) {
   if (connection.dataset.state === state) return;
@@ -39,10 +40,29 @@ function notify(message = '', severity = false) {
   // 并发操作中，后到的成功提示不应盖掉仍在等待用户注意的失败详情；
   // 用户发起下一次操作时的空通知会清除它。
   if (message && state === 'success' && feedback.dataset.state === 'error' && !feedback.hidden) return;
-  feedback.hidden = !message;
+  clearTimeout(feedbackTimer);
+  feedbackTimer = null;
+  if (!message) {
+    feedback.hidden = true;
+    feedback.replaceChildren();
+    return;
+  }
   feedback.dataset.state = state;
   feedback.setAttribute('role', state === 'error' ? 'alert' : 'status');
-  feedback.textContent = message;
+  const close = h('button', {
+    type: 'button',
+    className: 'toast-close-btn',
+    'aria-label': '关闭提示',
+    onClick: () => notify(),
+  }, '✕');
+  feedback.replaceChildren(h('span', { className: 'toast-text' }, message), close);
+  feedback.hidden = false;
+  if (state === 'success') {
+    feedbackTimer = setTimeout(() => {
+      feedback.hidden = true;
+      feedbackTimer = null;
+    }, 3200);
+  }
 }
 
 function selection(sets, name, items, key = 'id') {
@@ -134,9 +154,17 @@ function makeContext(session) {
       catch (error) { if (current?.page === session.page) notify(error?.message || '操作未完成。', true); return null; }
     },
     remove({ title, description, action, payload, after }) {
-      prompt({ title, fields: h('p', {}, description), danger: true, label: '删除', onSubmit: async () => {
-        await this.task(async () => { await call(action, payload); after?.(); }, { reload: true, success: '已删除。' });
-      } });
+      prompt({
+        title,
+        subtitle: '请核对删除对象，操作执行后不可撤销。',
+        fields: h('p', {}, description),
+        danger: true,
+        size: 'confirm',
+        label: '确认删除',
+        onSubmit: async () => {
+          await this.task(async () => { await call(action, payload); after?.(); }, { reload: true, success: '已删除。' });
+        },
+      });
     },
   };
 }
@@ -203,6 +231,7 @@ window.addEventListener('envdock:navigate', (event) => {
     st.query = query;
     st.group = '';
     st.tag = '';
+    st.favoritePage = 0;
   } else {
     st.query = query;
   }

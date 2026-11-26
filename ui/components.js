@@ -19,9 +19,9 @@ export function button(label, onClick, className = '', ariaLabel = label) {
 
 const icons = {
   edit: '', trash: '', refresh: '', eye: '', eyeOff: '',
-  open: '', play: '', stop: '', copy: '',
-  link: '',
-  chevronLeft: '', chevronRight: '', image: '', search: '',
+  open: '', play: '', stop: '', copy: '', clone: '',
+  link: '', up: '', down: '',
+  chevronLeft: '', chevronRight: '', search: '',
 };
 
 function iconGlyph(icon) {
@@ -48,46 +48,198 @@ export function panel(title, body, actions) {
 export const empty = (title, body, action) => h('div', { className: 'state' },
   h('h2', {}, title), h('p', {}, body), action);
 export const actions = (...children) => h('div', { className: 'actions' }, children);
-export const code = (value) => h('code', {}, value || '未填写');
+export const sharedFaviconCache = new Map();
 let fieldCount = 0;
 
+function labelNode(label, required) {
+  if (!required) return label;
+  return h('span', { className: 'field-label-text' }, label, h('span', { className: 'field-required', 'aria-hidden': 'true' }, '*'));
+}
+
 export function field(name, label, options = {}) {
-  const { value, choices, help, full, multiline, sizeHint, ...attrs } = options;
+  const { value, choices, help, full, multiline, sizeHint, mono, compact, ...attrs } = options;
   let input;
   if (choices) {
     input = h('select', { name, ...attrs }, choices.map(([key, text]) => h('option', { value: key }, text)));
   } else {
-    input = h(multiline ? 'textarea' : 'input', { name, ...attrs });
+    const extraCls = [mono && 'mono', compact && 'textarea-compact'].filter(Boolean).join(' ');
+    input = h(multiline ? 'textarea' : 'input', { name, ...(extraCls ? { className: extraCls } : {}), ...attrs });
   }
   if (value != null) input.value = value;
   const helpId = help ? `field-help-${++fieldCount}` : null;
   if (helpId) input.setAttribute('aria-describedby', helpId);
   const size = sizeHint || (input.type === 'number' ? 'short' : choices ? 'medium' : '');
   return h('div', { className: ['field', full && 'full', size && `field-${size}`].filter(Boolean).join(' ') },
-    h('label', {}, label, input), help && h('small', { id: helpId }, help));
+    h('label', {}, labelNode(label, attrs.required), input), help && h('small', { id: helpId }, help));
 }
 
 export function check(name, label, checked = false, value = 'on') {
   return h('label', { className: 'check' }, h('input', { type: 'checkbox', name, checked, value }), label);
 }
 
+export function toggleRow(name, title, description, checked = false, value = 'on') {
+  const input = h('input', { type: 'checkbox', name, checked, value, className: 'toggle-input' });
+  return h('label', { className: 'toggle-row full' },
+    h('span', { className: 'toggle-copy' },
+      h('strong', {}, title),
+      description && h('small', { className: 'muted' }, description),
+    ),
+    h('span', { className: 'toggle-switch' }, input, h('span', { className: 'toggle-track', 'aria-hidden': 'true' })),
+  );
+}
+
+export function passwordField(name, label, options = {}) {
+  const { value, help, full, required, minLength, maxLength, autocomplete = 'new-password', placeholder } = options;
+  const input = h('input', { type: 'password', name, required, minLength, maxLength, autocomplete, placeholder });
+  if (value != null) input.value = value;
+  const helpId = help ? `field-help-${++fieldCount}` : null;
+  if (helpId) input.setAttribute('aria-describedby', helpId);
+  const toggle = iconButton('eye', `显示${label}`, () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    setButtonIcon(toggle, show ? 'eyeOff' : 'eye', show ? `隐藏${label}` : `显示${label}`);
+  }, 'input-suffix-btn');
+  return h('div', { className: ['field', full && 'full'].filter(Boolean).join(' ') },
+    h('label', {}, labelNode(label, required), h('div', { className: 'input-with-suffix' }, input, toggle)),
+    help && h('small', { id: helpId }, help));
+}
+
+export function formSection(title, subtitle, ...children) {
+  return h('section', { className: 'dialog-section' },
+    (title || subtitle) && h('header', { className: 'dialog-section-head' },
+      title && h('h3', {}, title),
+      subtitle && h('small', { className: 'muted' }, subtitle),
+    ),
+    ...children,
+  );
+}
+
+export function segmentedField(name, label, { value, choices = [], full = true } = {}) {
+  const hidden = h('input', { type: 'hidden', name, value: value ?? choices[0]?.[0] ?? '' });
+  const btns = [];
+  const select = (nextVal) => {
+    if (hidden.value === nextVal) return;
+    hidden.value = nextVal;
+    for (const [val, btn] of btns) btn.setAttribute('aria-pressed', String(val === nextVal));
+    wrapper.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const group = h('div', { className: 'segmented-control', role: 'group', 'aria-label': label },
+    choices.map(([val, text]) => {
+      const btn = h('button', {
+        type: 'button',
+        className: 'segmented-btn',
+        'aria-pressed': String(val === hidden.value),
+        onClick: () => select(val),
+      }, text);
+      btns.push([val, btn]);
+      return btn;
+    }),
+  );
+  const wrapper = h('div', { className: ['field', full && 'full'].filter(Boolean).join(' ') },
+    h('span', { className: 'field-group-label' }, label),
+    hidden,
+    group,
+  );
+  wrapper.getValue = () => hidden.value;
+  return wrapper;
+}
+
+export function radioCardGroup(name, label, { value, choices = [], full = true } = {}) {
+  return h('div', { className: ['field', full && 'full'].filter(Boolean).join(' ') },
+    h('span', { className: 'field-group-label' }, label),
+    h('div', { className: 'radio-card-list', role: 'radiogroup', 'aria-label': label },
+      choices.map(([val, title, desc]) => h('label', { className: 'radio-card' },
+        h('input', { type: 'radio', name, value: val, checked: val === value }),
+        h('span', { className: 'radio-card-copy' },
+          h('strong', {}, title),
+          desc && h('small', { className: 'muted' }, desc),
+        ),
+      )),
+    ),
+  );
+}
+
 let comboCount = 0;
-export function comboField(name, label, { value, options = [], help, required, full, placeholder, sizeHint = 'medium' } = {}) {
+export function comboField(name, label, { value, options = [], presets = [], help, required, full, placeholder, sizeHint = 'medium' } = {}) {
   const id = `combo-${++comboCount}`;
   const input = h('input', { name, required, placeholder, autocomplete: 'off' });
   input.setAttribute('list', id);
   if (value != null) input.value = value;
   const helpId = help ? `field-help-${++fieldCount}` : null;
   if (helpId) input.setAttribute('aria-describedby', helpId);
+
+  const quickList = [...new Set(presets.filter(Boolean))];
+  const pillButtons = [];
+  const syncPills = () => {
+    const cur = input.value.trim().toLowerCase();
+    for (const [val, btn] of pillButtons) {
+      btn.classList.toggle('is-active', cur === val.toLowerCase());
+    }
+  };
+  let pillsNode = null;
+  if (quickList.length) {
+    pillsNode = h('div', { className: 'quick-pills', role: 'group', 'aria-label': `${label}快捷选项` },
+      quickList.map((val) => {
+        const btn = h('button', {
+          type: 'button',
+          className: 'quick-pill',
+          onClick: () => {
+            input.value = val;
+            syncPills();
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          },
+        }, val);
+        pillButtons.push([val, btn]);
+        return btn;
+      }),
+    );
+    input.addEventListener('input', syncPills);
+    syncPills();
+  }
+
   return h('div', { className: ['field', full && 'full', sizeHint && `field-${sizeHint}`].filter(Boolean).join(' ') },
-    h('label', {}, label, input), h('datalist', { id }, options.map((option) => h('option', { value: option }))),
+    h('label', {}, labelNode(label, required), input),
+    h('datalist', { id }, options.map((option) => h('option', { value: option }))),
+    pillsNode,
     help && h('small', { id: helpId }, help));
+}
+
+export function secretFieldCard(label, value, onCopy) {
+  const copyBtn = button('复制', async () => {
+    const ok = await onCopy();
+    if (ok === false) return;
+    const orig = copyBtn.textContent;
+    copyBtn.textContent = '✓ 已复制';
+    copyBtn.classList.add('copied');
+    setTimeout(() => {
+      if (!copyBtn.isConnected) return;
+      copyBtn.textContent = orig;
+      copyBtn.classList.remove('copied');
+    }, 1400);
+  }, 'secret-copy-btn');
+  return h('div', { className: 'secret-card' },
+    h('div', { className: 'secret-card-head' }, h('small', { className: 'muted' }, label), copyBtn),
+    h('code', { className: 'credential-value' }, value),
+  );
 }
 
 export function search(label, value, onInput) {
   return h('label', { className: 'search-control' }, iconGlyph('search'),
     h('input', { type: 'search', 'aria-label': label, placeholder: label, value,
       onInput: (event) => onInput(event.target.value), autocomplete: 'off' }));
+}
+
+export function filterStatus(onReset) {
+  const count = h('small', { className: 'filter-count muted' });
+  const resetBtn = button('重置', onReset, 'filter-reset-btn', '重置筛选条件');
+  const node = h('div', { className: 'filter-status', hidden: true }, count, resetBtn);
+  return {
+    node,
+    update(matched, total, active) {
+      node.hidden = !active;
+      if (active) count.textContent = `匹配 ${matched} / ${total}`;
+    },
+  };
 }
 
 // sortBy returns a sorted copy; accessors map a column key to its value.
@@ -190,6 +342,8 @@ export function makeDialog() {
   const error = byId('dialog-error');
   const submit = byId('dialog-submit');
   const cancel = byId('dialog-cancel');
+  const closeBtn = byId('dialog-close');
+  const subtitleEl = byId('dialog-subtitle');
   let run;
   let busy = false;
   let previous;
@@ -202,7 +356,7 @@ export function makeDialog() {
     for (const property of ['inset', 'margin', 'left', 'top', 'width', 'height']) dialog.style.removeProperty(property);
   };
   const beginDrag = (event, mode) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || (mode === 'move' && event.target.closest('button'))) return;
     const rect = dialog.getBoundingClientRect();
     drag = { mode, x: event.clientX, y: event.clientY, rect };
     dialog.style.inset = 'auto';
@@ -231,12 +385,13 @@ export function makeDialog() {
   };
   const endDrag = () => { drag = undefined; };
   header.addEventListener('pointerdown', (event) => beginDrag(event, 'move'));
-  header.addEventListener('dblclick', resetPlacement);
+  header.addEventListener('dblclick', (event) => { if (!event.target.closest('button')) resetPlacement(); });
   resize.addEventListener('pointerdown', (event) => beginDrag(event, 'resize'));
   window.addEventListener('pointermove', moveDrag);
   window.addEventListener('pointerup', endDrag);
   window.addEventListener('pointercancel', endDrag);
   cancel.addEventListener('click', () => dialog.close());
+  closeBtn?.addEventListener('click', () => { if (!busy) dialog.close(); });
   dialog.addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
   dialog.addEventListener('close', () => {
     resetPlacement();
@@ -252,6 +407,7 @@ export function makeDialog() {
     const values = new FormData(form);
     busy = true;
     submit.disabled = cancel.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
     form.setAttribute('aria-busy', 'true');
     try {
       await run(values);
@@ -264,18 +420,24 @@ export function makeDialog() {
       form.setAttribute('aria-busy', 'false');
       busy = false;
       submit.disabled = cancel.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
     }
   });
-  return ({ title, fields, label = '保存', onSubmit, danger = false, size = '' }) => {
+  return ({ title, subtitle = '', fields, label = '保存', onSubmit, danger = false, size = '' }) => {
     if (dialog.open) return;
     previous = document.activeElement;
-    dialog.dataset.size = size;
+    dialog.dataset.size = size || (danger ? 'confirm' : 'compact');
+    dialog.dataset.tone = danger ? 'danger' : '';
     byId('dialog-title').textContent = title;
+    if (subtitleEl) {
+      subtitleEl.textContent = subtitle;
+      subtitleEl.hidden = !subtitle;
+    }
     body.replaceChildren(fields);
     error.hidden = true;
     error.textContent = '';
     submit.textContent = label;
-    submit.className = danger ? 'danger' : 'primary';
+    submit.className = danger ? 'danger-solid' : 'primary';
     submit.hidden = !onSubmit;
     cancel.textContent = onSubmit ? '取消' : '关闭';
     run = onSubmit;
@@ -301,7 +463,93 @@ export const textMatches = (value, fields) => {
   if (!query) return true;
   return fields.some((field) => matchesQuery(String(field ?? ''), query));
 };
-export const safeThumbnail = (value) => typeof value === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[a-z\d+/]+={0,2}$/i.test(value) ? value : '';
+
+export const safeFavicon = (value) => typeof value === 'string' && /^data:image\/(?:png|jpeg|webp|gif|x-icon|vnd\.microsoft\.icon);base64,[a-z\d+/]+={0,2}$/i.test(value) ? value : '';
+export const isWebAddress = (value) => /^https?:\/\//i.test(String(value || '').trim());
+
+export function siteHostInfo(rawURL) {
+  try {
+    const u = new URL(rawURL);
+    const host = u.hostname.replace(/^www\./i, '');
+    const rest = (u.pathname === '/' ? '' : u.pathname) + u.search + u.hash;
+    return { host, display: host + rest };
+  } catch {
+    return { host: '', display: String(rawURL || '') };
+  }
+}
+
+export function siteAvatarSpec(name, seed, twoChar = false) {
+  const src = String(name || seed || '?').trim();
+  const chars = [...src];
+  const glyph = twoChar && chars.length >= 2 && /^[a-z0-9]{2}$/i.test(chars[0] + chars[1])
+    ? (chars[0] + chars[1]).toUpperCase()
+    : (chars[0] || '?').toUpperCase();
+  let hash = 0;
+  const key = String(seed || src).toLowerCase();
+  for (let i = 0; i < key.length; i++) {
+    hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+  }
+  return { glyph, tone: Math.abs(hash) % 6 };
+}
+
+export function cardBatchBar({ selection, visibleIds, commands, selectAllLabel = '全选当前页', onToggleAll }) {
+  const selectAll = h('input', { type: 'checkbox', 'aria-label': selectAllLabel });
+  const label = h('small', { role: 'status', className: 'muted' });
+  const buttons = commands.map(([name, run, style]) => button(name, () => run(selection.keys()), style));
+  const actionGroup = actions(...buttons);
+  const node = h('div', { className: 'toolbar card-batch-bar' },
+    h('div', { className: 'favorite-batch-left' },
+      h('label', { className: 'favorite-select-all' }, selectAll, selectAllLabel),
+      label,
+    ),
+    actionGroup,
+  );
+  const update = () => {
+    const totalSelected = selection.keys().length;
+    const onPage = visibleIds.filter((id) => selection.has(id)).length;
+    selectAll.checked = visibleIds.length > 0 && onPage === visibleIds.length;
+    selectAll.indeterminate = onPage > 0 && onPage < visibleIds.length;
+    label.textContent = totalSelected > 0 ? `已选 ${totalSelected} 项` : '';
+    node.classList.toggle('has-selection', totalSelected > 0);
+    actionGroup.hidden = totalSelected === 0;
+    for (const item of buttons) item.disabled = totalSelected === 0;
+  };
+  selectAll.addEventListener('change', () => {
+    onToggleAll(selectAll.checked);
+    update();
+  });
+  update();
+  return { node, update };
+}
+
+export function loadTwoPhaseFavicons({ ctx, action, cache, entries, isStale }) {
+  const missing = entries.filter((entry) => entry.cacheKey && !cache.has(entry.cacheKey));
+  if (!missing.length) return;
+  const byId = new Map(missing.map((entry) => [entry.id, entry]));
+  const ids = missing.map((entry) => entry.id);
+  const applyMap = (iconsObj) => {
+    if (!iconsObj || typeof iconsObj !== 'object') return;
+    for (const [id, raw] of Object.entries(iconsObj)) {
+      const safe = safeFavicon(raw);
+      const entry = byId.get(id);
+      if (!safe || !entry) continue;
+      cache.set(entry.cacheKey, safe);
+      entry.applyFavicon(safe);
+    }
+  };
+  void ctx.call(action, { ids, fetchRemote: false })
+    .then((res) => {
+      if (isStale() || !ctx.active()) return;
+      applyMap(res?.icons);
+      const stillMissing = missing.filter((entry) => !cache.has(entry.cacheKey)).map((entry) => entry.id);
+      if (!stillMissing.length) return;
+      return ctx.call(action, { ids: stillMissing, fetchRemote: true }).then((remoteRes) => {
+        if (isStale() || !ctx.active()) return;
+        applyMap(remoteRes?.icons);
+      });
+    })
+    .catch(() => {});
+}
 
 export function pageSlice(items, index, size = 50) {
   const last = Math.max(0, Math.ceil(items.length / size) - 1);

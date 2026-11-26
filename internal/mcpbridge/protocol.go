@@ -153,10 +153,52 @@ func idKey(raw json.RawMessage) (string, bool) {
 
 func isObject(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '{' }
 
+// Caller describes the peer process and MCP client identity for an active session.
+type Caller struct {
+	ClientName    string
+	ClientVersion string
+	ProcessName   string
+	ProcessPID    uint32
+	ParentChain   string
+}
+
+type callerContextKey struct{}
+
+// WithCaller returns a copy of ctx carrying the MCP caller identity.
+func WithCaller(ctx context.Context, caller Caller) context.Context {
+	return context.WithValue(ctx, callerContextKey{}, caller)
+}
+
+// CallerFromContext extracts the MCP caller identity attached to ctx, if any.
+func CallerFromContext(ctx context.Context) Caller {
+	if ctx == nil {
+		return Caller{}
+	}
+	caller, _ := ctx.Value(callerContextKey{}).(Caller)
+	return caller
+}
+
+func sanitizeMeta(raw string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // session reads requests independently of invocations so disconnects and
 // cancellation notifications reach the handler while it is still running.
 type session struct {
 	server *server
+	peer   Caller
 	write  func([]byte) error
 	stop   context.CancelFunc
 	output sync.Mutex
@@ -171,13 +213,17 @@ type readerFunc func([]byte) (int, error)
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func (s *server) run(ctx context.Context, read func(context.Context, []byte) (int, error), send func(context.Context, []byte) error) bool {
+	return s.runWithPeer(ctx, Caller{}, read, send)
+}
+
+func (s *server) runWithPeer(ctx context.Context, peer Caller, read func(context.Context, []byte) (int, error), send func(context.Context, []byte) error) bool {
 	ctx, stop := context.WithCancel(ctx)
 	write := func(p []byte) error {
 		deadline, cancel := context.WithTimeout(ctx, writeTimeout)
 		defer cancel()
 		return send(deadline, p)
 	}
-	session := &session{server: s, write: write, stop: stop, calls: make(map[string]context.CancelFunc)}
+	session := &session{server: s, peer: peer, write: write, stop: stop, calls: make(map[string]context.CancelFunc)}
 	defer session.wg.Wait()
 	defer stop()
 	readCtx, initDone := context.WithTimeout(ctx, initTimeout)
@@ -280,11 +326,19 @@ func (s *session) initialize(req request) {
 		s.fail(req.ID, -32600, "MCP session already initialized")
 		return
 	}
-	var params struct{ ProtocolVersion string }
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		ClientInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"clientInfo"`
+	}
 	if json.Unmarshal(req.Params, &params) != nil || params.ProtocolVersion == "" {
 		s.fail(req.ID, -32602, "protocolVersion is required")
 		return
 	}
+	s.peer.ClientName = sanitizeMeta(params.ClientInfo.Name, 64)
+	s.peer.ClientVersion = sanitizeMeta(params.ClientInfo.Version, 32)
 	version := params.ProtocolVersion
 	switch version {
 	case latestVersion, "2025-06-18", "2024-11-05":
@@ -357,7 +411,7 @@ func (s *session) invoke(parent context.Context, key string, req request) {
 		s.fail(req.ID, -32000, "tool dispatcher busy")
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(WithCaller(parent, s.peer), timeout)
 	s.calls[key] = cancel
 	s.mu.Unlock()
 

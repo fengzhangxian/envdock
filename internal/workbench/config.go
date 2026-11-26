@@ -184,7 +184,7 @@ func (s *Service) config(ctx context.Context, action string, raw json.RawMessage
 			return v, nil
 		}
 		if action == "config.open" {
-			if v.Type != "web" {
+			if !strings.EqualFold(v.Type, "web") {
 				return nil, errors.New("此条目不是 Web 站点")
 			}
 			return done, openURL(v.Address)
@@ -206,7 +206,7 @@ func (s *Service) config(ctx context.Context, action string, raw json.RawMessage
 				return nil, e
 			}
 		}
-		if v.Type == "web" {
+		if strings.EqualFold(v.Type, "web") {
 			if e = validURL(v.Address); e != nil {
 				return nil, e
 			}

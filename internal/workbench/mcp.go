@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,17 @@ import (
 	"envdock/internal/mcpbridge"
 	"envdock/internal/store"
 )
+
+func sliceLen(v any) int {
+	if v == nil {
+		return -1
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Slice {
+		return rv.Len()
+	}
+	return -1
+}
 
 type operation struct {
 	action, description string
@@ -79,6 +92,38 @@ func (s *Service) Tools() []mcpbridge.Tool {
 	return out
 }
 
+func safeAuditReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "操作超时"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "操作已取消"
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return "目标条目不存在"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "已禁止 AI") || strings.Contains(msg, "未授权"):
+		return "未授权 AI 访问"
+	case strings.Contains(msg, "系统") && (strings.Contains(msg, "禁止") || strings.Contains(msg, "只读") || strings.Contains(msg, "不允许")):
+		return "系统环境变量禁止 AI 修改"
+	case strings.Contains(msg, "不存在") || strings.Contains(msg, "未找到"):
+		return "目标条目不存在"
+	case strings.Contains(msg, "重复") || strings.Contains(msg, "冲突"):
+		return "记录存在冲突"
+	case strings.Contains(msg, "无效") || strings.Contains(msg, "缺失") || strings.Contains(msg, "超过") || strings.Contains(msg, "格式") || strings.Contains(msg, "不能为空"):
+		return "参数校验失败"
+	case strings.Contains(msg, "未开放") || strings.Contains(msg, "没有此操作"):
+		return "工具或操作未开放"
+	default:
+		return "执行失败"
+	}
+}
+
 func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage) (any, error) {
 	start := time.Now()
 	status := "OK"
@@ -100,6 +145,27 @@ func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage)
 	}
 	args, _ := decode[map[string]json.RawMessage](raw)
 	details := map[string]string{"durationMs": strconv.FormatInt(time.Since(start).Milliseconds(), 10)}
+	if caller := mcpbridge.CallerFromContext(ctx); caller.ProcessName != "" || caller.ClientName != "" || caller.ProcessPID != 0 {
+		if caller.ProcessName != "" {
+			details["callerProcess"] = caller.ProcessName
+		}
+		if caller.ProcessPID != 0 {
+			details["callerPid"] = strconv.FormatUint(uint64(caller.ProcessPID), 10)
+		}
+		if caller.ParentChain != "" {
+			details["callerChain"] = caller.ParentChain
+		}
+		if caller.ClientName != "" {
+			if caller.ClientVersion != "" {
+				details["callerClient"] = caller.ClientName + " " + caller.ClientVersion
+			} else {
+				details["callerClient"] = caller.ClientName
+			}
+		}
+	}
+	if reason := safeAuditReason(e); reason != "" {
+		details["reason"] = reason
+	}
 	var target string
 	if v := args["id"]; len(v) > 0 {
 		var id string
@@ -134,9 +200,31 @@ func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage)
 			details[field] = "[已脱敏]"
 		}
 	}
+	for _, field := range []string{"query", "environment", "type", "name"} {
+		if v := args[field]; len(v) > 0 {
+			var sVal string
+			if json.Unmarshal(v, &sVal) == nil {
+				sVal = strings.TrimSpace(sVal)
+				if sVal != "" && len(sVal) <= 120 {
+					details[field] = sVal
+				}
+			}
+		}
+	}
 	switch out := val.(type) {
 	case Config:
-		details["summary"] = "环境配置条目"
+		if target == "" && isGeneratedID(out.ID) {
+			target = out.ID
+		}
+		if out.Name != "" {
+			if out.Environment != "" {
+				details["summary"] = fmt.Sprintf("%s（%s）", out.Name, out.Environment)
+			} else {
+				details["summary"] = out.Name
+			}
+		} else {
+			details["summary"] = "环境配置条目"
+		}
 	case map[string]any:
 		if results, ok := out["results"].([]outcome); ok {
 			n := 0
@@ -149,6 +237,10 @@ func (s *Service) MCPCall(ctx context.Context, name string, raw json.RawMessage)
 			details["failedCount"] = strconv.Itoa(n)
 			if n > 0 {
 				status = "部分失败"
+			}
+		} else if itemsVal, ok := out["items"]; ok {
+			if count := sliceLen(itemsVal); count >= 0 {
+				details["resultCount"] = strconv.Itoa(count)
 			}
 		}
 	}
@@ -175,12 +267,38 @@ func isGeneratedID(id string) bool {
 	return true
 }
 
+func mcpStdioConfigJSON() (string, error) {
+	command, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	entry := map[string]any{"command": command, "args": []string{"mcp"}}
+	if dir := os.Getenv("ENVDOCK_DATA_DIR"); dir != "" {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", err
+		}
+		entry["env"] = map[string]string{"ENVDOCK_DATA_DIR": abs}
+	}
+	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{"envdock": entry}}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func (s *Service) mcpSettings(ctx context.Context, action string, raw json.RawMessage) (any, error) {
 	if s.mcpFailed.Load() {
 		return nil, errors.New("MCP 后台服务未能启动，请退出工作台后重新打开")
 	}
 	if action == "mcp.list" {
-		return wrapItems([]map[string]string{{"id": "stdio", "name": "本地 stdio", "description": "工作台在托盘运行时可用；仅配置给受信任的本地 AI 客户端。"}}), nil
+		snippet, _ := mcpStdioConfigJSON()
+		return wrapItems([]map[string]string{{
+			"id":          "stdio",
+			"name":        "本地 stdio",
+			"description": "工作台在托盘运行时可用；仅配置给受信任的本地 AI 客户端。",
+			"snippet":     snippet,
+		}}), nil
 	}
 	p, e := decode[selection](raw)
 	if e != nil {
@@ -189,21 +307,9 @@ func (s *Service) mcpSettings(ctx context.Context, action string, raw json.RawMe
 	if p.ID != "stdio" {
 		return nil, errors.New("请选择 MCP 配置类型")
 	}
-	command, e := os.Executable()
+	snippet, e := mcpStdioConfigJSON()
 	if e != nil {
 		return nil, e
 	}
-	entry := map[string]any{"command": command, "args": []string{"mcp"}}
-	if dir := os.Getenv("ENVDOCK_DATA_DIR"); dir != "" {
-		abs, err := filepath.Abs(dir)
-		if err != nil {
-			return nil, err
-		}
-		entry["env"] = map[string]string{"ENVDOCK_DATA_DIR": abs}
-	}
-	b, e := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{"envdock": entry}}, "", "  ")
-	if e != nil {
-		return nil, e
-	}
-	return done, s.platform.WriteClipboard(ctx, string(b))
+	return done, s.platform.WriteClipboard(ctx, snippet)
 }

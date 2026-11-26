@@ -35,7 +35,11 @@ func TestCorruptSettingsKeepsRetentionFromDefaults(t *testing.T) {
 }
 
 func TestSettingsSaveTheme(t *testing.T) {
-	for _, theme := range []string{"system", "light", "dark", "midnight", "forest", "violet", "sand"} {
+	for _, theme := range []string{
+		"system", "light", "dark", "midnight", "forest", "violet", "sand",
+		"obsidian", "nord", "tokyo", "rosepine", "ember", "ocean",
+		"mint", "sakura", "slate", "lavender",
+	} {
 		t.Run(theme, func(t *testing.T) {
 			s, _ := setup(t)
 			patch := map[string]any{"patch": map[string]string{"theme": theme}}

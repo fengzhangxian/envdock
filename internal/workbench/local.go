@@ -2,7 +2,6 @@ package workbench
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,22 +107,12 @@ func (s *Service) favorite(ctx context.Context, action string, raw json.RawMessa
 		if e != nil {
 			return nil, e
 		}
-		type card struct {
-			Favorite
-			Thumbnail string `json:"thumbnail,omitempty"`
-		}
-		out := make([]card, 0, len(items))
-		s.snapshotsMu.Lock()
-		defer s.snapshotsMu.Unlock()
+		out := make([]Favorite, 0, len(items))
 		for _, v := range items {
 			if !match(p.Query, v.Name, v.URL, v.Group, v.Description, strings.Join(v.Tags, " ")) {
 				continue
 			}
-			c := card{Favorite: v}
-			if shot := s.snapshots[v.ID]; shot.url == v.URL {
-				c.Thumbnail = shot.data
-			}
-			out = append(out, c)
+			out = append(out, v)
 		}
 		return wrapItems(out), nil
 	case "favorite.save":
@@ -167,18 +156,13 @@ func (s *Service) favorite(ctx context.Context, action string, raw json.RawMessa
 			return nil, e
 		}
 		s.markSyncedFavoritesDeleted(deletedURLs)
-		s.snapshotsMu.Lock()
-		for _, id := range p.IDs {
-			delete(s.snapshots, id)
-		}
-		s.snapshotsMu.Unlock()
 		return done, nil
 	case "favorite.clearCache":
-		s.snapshotsMu.Lock()
-		clear(s.snapshots)
-		s.snapshotsMu.Unlock()
+		s.clearFaviconCache()
 		return done, nil
-	case "favorite.open", "favorite.capture":
+	case "favorite.favicons":
+		return s.favoriteFavicons(ctx, raw)
+	case "favorite.open":
 		v, e := get[Favorite](ctx, s.store, "favorite", p.ID)
 		if e != nil {
 			return nil, e
@@ -186,27 +170,7 @@ func (s *Service) favorite(ctx context.Context, action string, raw json.RawMessa
 		if e = validURL(v.URL); e != nil {
 			return nil, e
 		}
-		if action == "favorite.open" {
-			return done, openURL(v.URL)
-		}
-		b, e := s.platform.CapturePNG(ctx, v.URL)
-		if e != nil {
-			return nil, e
-		}
-		if len(b) == 0 || len(b) > 1<<20 {
-			return nil, errors.New("截图为空或超过 1 MB")
-		}
-		data := "data:image/png;base64," + base64.StdEncoding.EncodeToString(b)
-		s.snapshotsMu.Lock()
-		if len(s.snapshots) >= 8 {
-			for id := range s.snapshots {
-				delete(s.snapshots, id)
-				break
-			}
-		}
-		s.snapshots[p.ID] = snapshot{v.URL, data}
-		s.snapshotsMu.Unlock()
-		return map[string]string{"thumbnail": data}, nil
+		return done, openURL(v.URL)
 	}
 	return nil, errors.New("未知收藏操作")
 }

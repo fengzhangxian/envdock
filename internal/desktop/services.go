@@ -22,15 +22,18 @@ var errNotRunning = errors.New("desktop: application window is not available")
 // Services provides the native capabilities used by the business layer. The
 // zero value is usable once passed to Run and the main window is ready.
 type Services struct {
-	window         atomic.Pointer[mygo.Window]
-	quickWindow    atomic.Pointer[mygo.Window]
-	trayBehavior   atomic.Uint32
-	dialogBusy     atomic.Bool
-	captureBusy    atomic.Bool
-	quickShownAt   atomic.Int64
-	quickHotkeyErr atomic.Value // string
-	hotkey         string       // only accessed on MyGo's UI thread
-	quickHotkey    string       // only accessed on MyGo's UI thread
+	window          atomic.Pointer[mygo.Window]
+	quickWindow     atomic.Pointer[mygo.Window]
+	trayBehavior    atomic.Uint32
+	dialogBusy      atomic.Bool
+	quickShownAt    atomic.Int64
+	quickSessionGen atomic.Uint64
+	quickHideGen    atomic.Uint64
+	quickHiding     atomic.Bool
+	quickHotkeyErr  atomic.Value // string
+	quickResizeSeq  uint64       // only accessed on MyGo's UI thread
+	hotkey          string       // only accessed on MyGo's UI thread
+	quickHotkey     string       // only accessed on MyGo's UI thread
 }
 
 func NewServices() *Services { return &Services{} }

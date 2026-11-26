@@ -36,6 +36,8 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 		return s.quickSnapshot(ctx)
 	case "quick.middlewareStatus":
 		return s.listMiddleware(ctx)
+	case "quick.favicons":
+		return s.quickFavicons(ctx, raw)
 	case "quick.recordUse":
 		p, err := decode[struct {
 			Key string `json:"key"`
@@ -64,12 +66,24 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 	case "quick.copy":
 		return s.quickCopy(ctx, raw)
 	case "quick.hide":
-		s.platform.HideQuickSearch()
+		var p struct {
+			Gen uint64 `json:"gen"`
+		}
+		if len(raw) > 0 {
+			if decoded, err := decode[struct {
+				Gen uint64 `json:"gen"`
+			}](raw); err == nil {
+				p = decoded
+			}
+		}
+		s.platform.HideQuickSearch(p.Gen)
 		return done, nil
 	case "quick.resize":
 		p, err := decode[struct {
-			Width  int `json:"width"`
-			Height int `json:"height"`
+			Width  int    `json:"width"`
+			Height int    `json:"height"`
+			Seq    uint64 `json:"seq"`
+			Gen    uint64 `json:"gen"`
 		}](raw)
 		if err != nil {
 			return nil, err
@@ -77,8 +91,8 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 		if p.Width < 320 || p.Width > 1400 || p.Height < 48 || p.Height > 1000 {
 			return nil, errors.New("快速搜索窗口尺寸超出允许范围")
 		}
-		s.platform.ResizeQuickSearch(p.Width, p.Height)
-		return done, nil
+		applied := s.platform.ResizeQuickSearch(p.Width, p.Height, p.Seq, p.Gen)
+		return map[string]any{"ok": true, "applied": applied}, nil
 	case "quick.openMain":
 		p, err := decode[struct {
 			Page  string `json:"page"`
@@ -225,6 +239,7 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		"envSystem":              envSystem,
 		"settings":               settings,
 		"usage":                  usage,
+		"faviconEpoch":           s.faviconEpoch.Load(),
 		"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError(),
 	}, nil
 }

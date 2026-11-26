@@ -23,7 +23,131 @@ const (
 	busyConnectWait = 250 * time.Millisecond
 )
 
-var waitNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("WaitNamedPipeW")
+var (
+	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
+	waitNamedPipe               = kernel32.NewProc("WaitNamedPipeW")
+	getNamedPipeClientProcessID = kernel32.NewProc("GetNamedPipeClientProcessId")
+)
+
+type procEntry struct {
+	name string
+	ppid uint32
+}
+
+func isSystemAnchorProcess(lower string) bool {
+	switch lower {
+	case "", "explorer.exe", "services.exe", "svchost.exe", "wininit.exe",
+		"winlogon.exe", "smss.exe", "csrss.exe", "lsass.exe", "system",
+		"system idle process", "userinit.exe", "sihost.exe", "taskhostw.exe",
+		"runtimebroker.exe", "wmiprvse.exe", "dllhost.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransparentWrapperProcess(lower string) bool {
+	switch lower {
+	case "envdock.exe", "cmd.exe", "conhost.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveCallerFromTable(clientPID uint32, procs map[uint32]procEntry) Caller {
+	if clientPID == 0 {
+		return Caller{}
+	}
+	type hop struct {
+		pid   uint32
+		name  string
+		lower string
+	}
+	var chain []hop
+	visited := make(map[uint32]bool, 8)
+	cur := clientPID
+	for len(chain) < 8 && cur != 0 && !visited[cur] {
+		visited[cur] = true
+		info, ok := procs[cur]
+		if !ok {
+			break
+		}
+		name := sanitizeMeta(info.name, 64)
+		lower := strings.ToLower(name)
+		if len(chain) > 0 && isSystemAnchorProcess(lower) {
+			break
+		}
+		chain = append(chain, hop{pid: cur, name: name, lower: lower})
+		cur = info.ppid
+	}
+	if len(chain) == 0 {
+		return Caller{ProcessPID: clientPID}
+	}
+	primaryIdx := 0
+	for i, h := range chain {
+		if !isTransparentWrapperProcess(h.lower) {
+			primaryIdx = i
+			break
+		}
+	}
+	primary := chain[primaryIdx]
+	var meaningful []string
+	for i := len(chain) - 1; i >= primaryIdx; i-- {
+		if isTransparentWrapperProcess(chain[i].lower) || isSystemAnchorProcess(chain[i].lower) {
+			continue
+		}
+		if len(meaningful) > 0 && strings.EqualFold(meaningful[len(meaningful)-1], chain[i].name) {
+			continue
+		}
+		meaningful = append(meaningful, chain[i].name)
+	}
+	if len(meaningful) > 3 {
+		meaningful = meaningful[len(meaningful)-3:]
+	}
+	parentChain := ""
+	if len(meaningful) >= 2 {
+		parentChain = sanitizeMeta(strings.Join(meaningful, " → "), 120)
+	}
+	return Caller{
+		ProcessName: primary.name,
+		ProcessPID:  primary.pid,
+		ParentChain: parentChain,
+	}
+}
+
+func snapshotProcesses() map[uint32]procEntry {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return nil
+	}
+	procs := make(map[uint32]procEntry, 256)
+	for {
+		procs[pe.ProcessID] = procEntry{
+			name: windows.UTF16ToString(pe.ExeFile[:]),
+			ppid: pe.ParentProcessID,
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return procs
+}
+
+func inspectPipeCaller(h windows.Handle) Caller {
+	var pid uint32
+	ok, _, _ := getNamedPipeClientProcessID.Call(uintptr(h), uintptr(unsafe.Pointer(&pid)))
+	if ok == 0 || pid == 0 {
+		return Caller{}
+	}
+	return resolveCallerFromTable(pid, snapshotProcesses())
+}
 
 func userSID() (*windows.SID, error) {
 	token, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -141,7 +265,8 @@ func (s *server) servePipe(ctx context.Context, h windows.Handle) error {
 			// A client opened and closed before ConnectNamedPipe ran.
 		case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
 			p := pipe{h}
-			if s.run(ctx, p.read, p.write) {
+			peer := inspectPipeCaller(h)
+			if s.runWithPeer(ctx, peer, p.read, p.write) {
 				// DisconnectNamedPipe discards unread output. On orderly EOF,
 				// wait until the proxy consumes the EOF marker and closes.
 				wait, cancel := context.WithTimeout(ctx, writeTimeout)

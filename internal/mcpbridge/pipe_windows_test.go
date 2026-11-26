@@ -136,6 +136,53 @@ func TestMCPStdioThroughNamedPipe(t *testing.T) {
 	}
 }
 
+func TestMCPCallerIdentity(t *testing.T) {
+	t.Parallel()
+	t.Run("named pipe peer and clientInfo", func(t *testing.T) {
+		gotCaller := make(chan Caller, 1)
+		endpoint, _, _ := testServe(t, []Tool{{Name: "whoami"}}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+			gotCaller <- CallerFromContext(ctx)
+			return map[string]any{"ok": true}, nil
+		})
+		input := `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var out bytes.Buffer
+		if err := Proxy(ctx, endpoint, strings.NewReader(input), &out); err != nil {
+			t.Fatal(err)
+		}
+		caller := <-gotCaller
+		if caller.ClientName != "claude-code" || caller.ClientVersion != "2.1.0" {
+			t.Fatalf("clientInfo = %q %q, want claude-code 2.1.0", caller.ClientName, caller.ClientVersion)
+		}
+		if caller.ProcessPID != uint32(os.Getpid()) {
+			t.Fatalf("ProcessPID = %d, want %d", caller.ProcessPID, os.Getpid())
+		}
+		if caller.ProcessName == "" {
+			t.Fatalf("ProcessName is empty")
+		}
+	})
+
+	t.Run("resolveCallerFromTable skips wrappers and system anchors", func(t *testing.T) {
+		procs := map[uint32]procEntry{
+			100: {name: "explorer.exe", ppid: 4},
+			200: {name: "antigravity.exe", ppid: 100},
+			300: {name: "magpie.exe", ppid: 200},
+			400: {name: "cmd.exe", ppid: 300},
+			500: {name: "EnvDock.exe", ppid: 400},
+		}
+		got := resolveCallerFromTable(500, procs)
+		if got.ProcessName != "magpie.exe" || got.ProcessPID != 300 {
+			t.Fatalf("primary = %q (%d), want magpie.exe (300)", got.ProcessName, got.ProcessPID)
+		}
+		if got.ParentChain != "antigravity.exe → magpie.exe" {
+			t.Fatalf("ParentChain = %q, want antigravity.exe → magpie.exe", got.ParentChain)
+		}
+	})
+}
+
 func TestShutdownAndCancellation(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"notification", "proxy exit", "workbench exit"} {

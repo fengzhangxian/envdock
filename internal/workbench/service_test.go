@@ -97,9 +97,6 @@ func (p *fakePlatform) OpenFile(context.Context) (string, error)         { retur
 func (p *fakePlatform) OpenFileWithFilters(context.Context, string, string, []string) (string, error) {
 	return p.path, nil
 }
-func (p *fakePlatform) CapturePNG(context.Context, string) ([]byte, error) {
-	return []byte("preview fixture"), nil
-}
 func (p *fakePlatform) SetHotkey(_ context.Context, h string) error {
 	if p.hotkeyErr != nil {
 		return p.hotkeyErr
@@ -129,8 +126,11 @@ func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH string) error
 }
 func (p *fakePlatform) QuickSearchHotkeyError() string            { return p.quickHotkeyErrText }
 func (p *fakePlatform) SetTrayBehavior(bool, bool)                {}
-func (p *fakePlatform) HideQuickSearch()                          { p.quickHidden = true }
-func (p *fakePlatform) ResizeQuickSearch(w, h int)                { p.quickW, p.quickH = w, h }
+func (p *fakePlatform) HideQuickSearch(uint64) { p.quickHidden = true }
+func (p *fakePlatform) ResizeQuickSearch(w, h int, _, _ uint64) bool {
+	p.quickW, p.quickH = w, h
+	return true
+}
 func (p *fakePlatform) OpenMainWindow(page, q, scope string)      { p.openedPage, p.openedQ, p.openedScope = page, q, scope }
 func (p *fakePlatform) NotifyQuickSearchSettingsChanged()         { p.settingsNotified++ }
 
@@ -384,11 +384,6 @@ func TestSettingsFavoritesAndBackup(t *testing.T) {
 		"password": "backup-secret",
 		"fields":   []map[string]any{{"name": "appSecret", "value": "s3", "secret": true}, {"name": "tenant", "value": "t1"}},
 	}).(Config)
-	id := map[string]string{"id": v.ID}
-	d := must(t, s, false, "favorite.capture", id).(map[string]string)
-	if !strings.HasPrefix(d["thumbnail"], "data:image/png;base64,") {
-		t.Fatal(d)
-	}
 	must(t, s, false, "favorite.clearCache", map[string]any{})
 	p.path = filepath.Join(t.TempDir(), "backup.envdock")
 	password := map[string]string{"password": "testing-only-backup"}

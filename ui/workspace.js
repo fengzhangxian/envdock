@@ -1,6 +1,7 @@
 import {
-  actions, batchBar, button, check, checked, code, comboField, empty, field, formGrid, h, mutationId,
-  iconButton, pageSlice, pagination, panel, requiredText, safeThumbnail, search, sortBy, table, textMatches, textOf, tokens, valueOf,
+  actions, button, cardBatchBar, check, checked, comboField, empty, field, filterStatus, formGrid, formSection, h, mutationId,
+  iconButton, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
+  sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
 
 function listSort(state, refresh) {
@@ -12,37 +13,131 @@ function listSort(state, refresh) {
 }
 
 function editFavorite(ctx, { groups, tags }, item) {
-  const fields = formGrid(field('name', '名称', { required: true, value: item?.name }),
-    comboField('group', '分组', { value: item?.group, options: groups }),
-    field('url', '网页地址', { type: 'url', required: true, full: true, value: item?.url, placeholder: 'https://example.com' }),
-    comboField('tags', '标签', { full: true, value: item?.tags?.join(', '), options: tags, help: '用逗号分隔多个标签。' }),
-    field('description', '说明', { full: true, multiline: true, value: item?.description }));
-  ctx.prompt({ title: item ? '编辑收藏' : '新增收藏', fields, size: 'form', onSubmit: async (form) => {
-    const url = new URL(requiredText(form, 'url', '网页地址'));
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含凭据的 HTTP 或 HTTPS 网页地址。');
-    const payload = { ...mutationId(item), url: url.href, name: requiredText(form, 'name', '名称'),
-      group: textOf(form, 'group'), tags: tokens(valueOf(form, 'tags')), description: valueOf(form, 'description') };
-    await ctx.task(() => ctx.call('favorite.save', payload), { reload: true, success: '收藏已保存。' });
-  } });
+  const fields = h('div', { className: 'dialog-sections' },
+    formSection('网址信息', '自动匹配网站图标，支持快捷搜索直达', formGrid(
+      field('name', '名称', { required: true, full: true, value: item?.name, placeholder: '例如 云效控制台' }),
+      field('url', '网页地址', { type: 'url', required: true, full: true, mono: true, value: item?.url, placeholder: 'https://example.com' }),
+    )),
+    formSection('整理与备注', '用于卡片分组、筛选和关键词搜索', formGrid(
+      comboField('group', '分组', { value: item?.group, options: groups, presets: groups.slice(0, 6), placeholder: '选择或输入分组' }),
+      comboField('tags', '标签', { value: item?.tags?.join(', '), options: tags, placeholder: '多个标签用逗号分隔' }),
+      field('description', '说明', { full: true, multiline: true, compact: true, value: item?.description, placeholder: '可选备注' }),
+    )),
+  );
+  ctx.prompt({
+    title: item ? '编辑收藏' : '新增收藏',
+    subtitle: '保存常用站点，支持拼音检索与快捷打开。',
+    fields,
+    size: 'form',
+    onSubmit: async (form) => {
+      const url = new URL(requiredText(form, 'url', '网页地址'));
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('请输入不含凭据的 HTTP 或 HTTPS 网页地址。');
+      const payload = { ...mutationId(item), url: url.href, name: requiredText(form, 'name', '名称'),
+        group: textOf(form, 'group'), tags: tokens(valueOf(form, 'tags')), description: valueOf(form, 'description') };
+      await ctx.task(() => ctx.call('favorite.save', payload), { reload: true, success: '收藏已保存。' });
+    },
+  });
 }
 
-function favoriteRow(ctx, item, capturePreview, edit) {
-  const preview = (src) => src ? h('img', { className: 'thumbnail', src, alt: `${item.name}网页截图`, loading: 'lazy', decoding: 'async', width: 88, height: 50 }) : '无截图';
-  const thumb = h('div', {}, preview(safeThumbnail(capturePreview.get(item.id) || item.thumbnail)));
-  const capture = () => ctx.prompt({ title: '截取网页', label: '截图', fields: h('p', {}, '应用会访问此收藏的网页生成预览。'),
-    onSubmit: async () => {
-      await ctx.task(async () => {
-        const { thumbnail } = await ctx.call('favorite.capture', { id: item.id });
-        const src = safeThumbnail(thumbnail);
-        if (!src) throw new Error('宿主未返回可显示的网页截图。');
-        capturePreview.set(item.id, src);
-        thumb.replaceChildren(preview(src));
-      }, { success: '截图已更新。' });
-    } });
-  return { key: item.id, label: item.name, cells: [h('div', {}, item.name, h('div', { className: 'muted' }, code(item.url)), item.description && h('small', {}, item.description)),
-    item.group || '未分组', h('div', { className: 'tags' }, (item.tags || []).map((tag) => h('small', { className: 'tag' }, tag))), thumb],
-  controls: [iconButton('open', `打开 ${item.name}`, () => ctx.run(() => ctx.call('favorite.open', { id: item.id }))),
-    iconButton('image', `截取 ${item.name}`, capture), iconButton('edit', `编辑 ${item.name}`, () => edit(item))] };
+const FAVORITE_PAGE_SIZE = 48;
+
+function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChange) {
+  const id = String(item.id);
+  const cacheKey = `${id}|${item.url}`;
+  const { host, display } = siteHostInfo(item.url);
+  const { glyph, tone } = siteAvatarSpec(item.name, host);
+
+  const glowEl = h('div', { className: 'favorite-card-glow', 'aria-hidden': 'true' });
+  const avatarEl = h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph);
+  const applyFavicon = (raw) => {
+    const src = safeFavicon(raw);
+    if (!src) return;
+    const iconImg = h('img', {
+      className: 'favorite-card-favicon',
+      src,
+      alt: '',
+      decoding: 'async',
+      onError: () => {
+        avatarEl.classList.remove('has-icon');
+        avatarEl.replaceChildren(glyph);
+        glowEl.replaceChildren();
+      },
+    });
+    avatarEl.classList.add('has-icon');
+    avatarEl.replaceChildren(iconImg);
+    glowEl.replaceChildren(h('img', { className: 'favorite-card-glow-img', src, alt: '', decoding: 'async' }));
+  };
+  if (faviconCache.has(cacheKey)) {
+    applyFavicon(faviconCache.get(cacheKey));
+  }
+
+  const openFavorite = () => ctx.run(() => ctx.call('favorite.open', { id: item.id }));
+
+  const checkbox = h('input', {
+    type: 'checkbox',
+    className: 'favorite-card-checkbox',
+    checked: selection.has(id),
+    'aria-label': `选择 ${item.name}`,
+    onClick: (event) => { event.stopPropagation(); },
+    onChange: (event) => {
+      selection.set(id, event.target.checked);
+      card.classList.toggle('is-selected', event.target.checked);
+      onSelectionChange();
+    },
+  });
+
+  const stopAnd = (fn) => (event) => {
+    event.stopPropagation();
+    return fn(event);
+  };
+
+  const openBtn = iconButton('open', `打开 ${item.name}`, stopAnd(openFavorite));
+  const editBtn = iconButton('edit', `编辑 ${item.name}`, stopAnd(() => edit(item)));
+
+  const allTags = item.tags || [];
+  const visibleTags = allTags.slice(0, 3);
+  const extraTags = allTags.slice(3);
+
+  const card = h('article', {
+    className: selection.has(id) ? 'favorite-card is-selected' : 'favorite-card',
+    tabindex: '0',
+    role: 'group',
+    'aria-label': item.name,
+    onClick: (event) => {
+      if (event.target.closest('button, input, label, a')) return;
+      void openFavorite();
+    },
+    onKeydown: (event) => {
+      if (event.target !== card) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        void openFavorite();
+      }
+    },
+  },
+    glowEl,
+    h('div', { className: 'favorite-card-body' },
+      h('div', { className: 'favorite-card-head' },
+        avatarEl,
+        h('div', { className: 'favorite-card-titles' },
+          h('h3', { className: 'favorite-card-title', title: item.name }, item.name),
+          h('div', { className: 'favorite-card-url mono', title: item.url }, display),
+        ),
+        checkbox,
+      ),
+      item.description && h('p', { className: 'favorite-card-desc', title: item.description }, item.description),
+      h('div', { className: 'favorite-card-foot' },
+        h('div', { className: 'favorite-card-meta' },
+          h('span', { className: 'favorite-card-group' }, item.group || '未分组'),
+          ...visibleTags.map((tag) => h('small', { className: 'tag' }, tag)),
+          extraTags.length ? h('small', { className: 'favorite-card-group', title: allTags.join('、') }, `+${extraTags.length}`) : null,
+        ),
+        h('div', { className: 'favorite-card-actions' }, openBtn, editBtn),
+      ),
+    ),
+  );
+
+  return { id, cacheKey, card, checkbox, applyFavicon };
 }
 
 function formatFavoriteImportSummary(result) {
@@ -317,8 +412,9 @@ function importFavoritesDialog(ctx) {
 
   ctx.prompt({
     title: '导入网页收藏',
+    subtitle: '支持本机 Chrome / Edge / Brave 书签与 Infinity 新标签页，先预览勾选再入库。',
     label: '导入所选',
-    size: 'wide',
+    size: 'import',
     fields: h('div', { className: 'import-dialog-root' }, fileActions, previewArea),
     onSubmit: async () => {
       if (!preview || !preview.items?.length) throw new Error('请先选择并加载要导入的书签或 Infinity 备份。');
@@ -355,7 +451,7 @@ async function favoriteSyncDialog(ctx) {
     return;
   }
 
-  const enabledBox = check('favoriteSyncEnabled', '启用定时单向同步（增量新增、自动去重，不修改或删除已有收藏）', status.enabled);
+  const enabledRow = toggleRow('favoriteSyncEnabled', '启用定时单向同步', '按周期自动读取新增网址并去重入库；手动删除的条目会记入忽略列表，不会反复复活。', status.enabled);
   const chromeBmBox = check('favoriteSyncChromeBookmarks', 'Chrome 书签', status.chromeBookmarks);
   const chromeInfBox = check('favoriteSyncChromeInfinity', 'Chrome Infinity 新标签页', status.chromeInfinity);
 
@@ -374,7 +470,7 @@ async function favoriteSyncDialog(ctx) {
   const intervalField = field('favoriteSyncIntervalMinutes', '同步频率', {
     choices: intervals,
     value: currentInterval,
-    help: '仅单向从 Chrome 读取新网址增量入库；你在 EnvDock 手动删除的已同步网址会被记入忽略列表，不会反复复活。',
+    full: true,
   });
 
   const statusBox = h('div', { className: 'sync-status-card' });
@@ -383,7 +479,10 @@ async function favoriteSyncDialog(ctx) {
       ? `上次同步：${formatSyncTime(st.lastSyncAt)} · 本次扫描 ${st.lastTotal} 条（新增 ${st.lastAdded}，跳过重复/已忽略 ${st.lastSkipped}）`
       : '尚未执行过自动同步。';
     statusBox.replaceChildren(...[
-      h('p', {}, h('strong', {}, st.enabled ? `状态：已开启（每 ${st.intervalMinutes} 分钟）` : '状态：未开启')),
+      h('div', { className: 'secret-card-head' },
+        h('strong', {}, '当前状态'),
+        h('span', { className: st.enabled ? 'audit-badge audit-badge-ok' : 'tag' }, st.enabled ? `已开启 · 每 ${st.intervalMinutes} 分钟` : '未开启'),
+      ),
       h('p', { className: 'muted' }, summary),
       st.ignoredCount > 0 && h('p', { className: 'muted' }, `已忽略 ${st.ignoredCount} 条你在 EnvDock 手动删除过的网址。`),
       st.lastError && h('p', { className: 'feedback', 'data-state': 'error', role: 'alert' }, `上次同步异常：${st.lastError}`),
@@ -438,12 +537,15 @@ async function favoriteSyncDialog(ctx) {
 
   ctx.prompt({
     title: '定时单向同步（Chrome）',
+    subtitle: '只读增量同步 Chrome 书签与 Infinity，绝不修改或删除已有收藏。',
     label: '保存设置',
-    size: 'form',
-    fields: h('div', { className: 'sync-dialog-root' },
-      enabledBox,
-      h('fieldset', {}, h('legend', {}, '同步来源（只读单向同步）'), h('div', { className: 'sync-source-checks' }, chromeBmBox, chromeInfBox)),
-      intervalField,
+    size: 'compact',
+    fields: h('div', { className: 'dialog-sections' },
+      enabledRow,
+      formSection('同步来源与频率', '至少勾选一个数据源',
+        h('div', { className: 'sync-source-checks' }, chromeBmBox, chromeInfBox),
+        intervalField,
+      ),
       statusBox,
       h('div', { className: 'actions' }, syncNowBtn, resetIgnoredBtn),
     ),
@@ -470,7 +572,8 @@ async function favoriteView(ctx) {
     ctx.list('favorite.list'),
     ctx.call('favorite.syncStatus').catch(() => ({ enabled: false })),
   ]);
-  const previews = new Map();
+  const faviconCache = sharedFaviconCache;
+  let renderSeq = 0;
   const unique = (values) => [...new Set(values.filter(Boolean))].sort((left, right) => left.localeCompare(right, 'zh-CN'));
   const groups = unique(items.map((item) => item.group));
   const tags = unique(items.flatMap((item) => item.tags || []));
@@ -478,140 +581,377 @@ async function favoriteView(ctx) {
   const add = () => edit();
   const selection = ctx.select('favorites', items);
   const content = h('div', { className: 'list-stack' });
-  const remove = (ids) => ctx.remove({ title: '删除收藏', description: `删除所选 ${ids.length} 条收藏及其截图。`,
+  const remove = (ids) => ctx.remove({ title: '删除收藏', description: `删除所选 ${ids.length} 条收藏。`,
     action: 'favorite.delete', payload: { ids }, after: selection.clear });
   const clearFilters = () => {
-    Object.assign(ctx.state, { query: '', group: '', tag: '' });
+    Object.assign(ctx.state, { query: '', group: '', tag: '', favoriteSort: '', favoritePage: 0 });
     selection.clear();
     for (const control of toolbar.querySelectorAll('input, select')) control.value = '';
-    update();
+    update(0);
     searchControl.querySelector('input').focus();
   };
-  const columns = [{ label: '名称 / 地址', key: 'name' }, { label: '分组', key: 'group' },
-    { label: '标签', key: 'tags' }, { label: '截图', key: 'thumbnail' }, { label: '操作' }];
   const accessors = {
     name: (item) => item.name,
-    group: (item) => item.group,
-    tags: (item) => item.tags?.join(', '),
-    thumbnail: (item) => Number(Boolean(safeThumbnail(previews.get(item.id) || item.thumbnail))),
+    group: (item) => item.group || '未分组',
   };
-  const update = (index = 0) => {
-    const { query = '', group, tag } = ctx.state;
+  const sortChoices = [
+    ['', '默认顺序'],
+    ['name:asc', '名称 A→Z'],
+    ['name:desc', '名称 Z→A'],
+    ['group:asc', '按分组'],
+  ];
+  const update = (index = ctx.state.favoritePage || 0) => {
+    const { query = '', group, tag, favoriteSort = '' } = ctx.state;
+    const activeFilter = Boolean(query.trim() || group || tag || favoriteSort);
     const filtered = items.filter((item) => (!group || item.group === group) && (!tag || item.tags?.includes(tag)) &&
       textMatches(query, [item.name, item.url, item.group, item.description, ...(item.tags || [])]));
+    favFilterStatus.update(filtered.length, items.length, activeFilter);
     selection.retain(filtered);
-    const sort = listSort(ctx.state, update);
-    const sorted = sortBy(filtered, sort.key, sort.direction, accessors);
-    const page = pageSlice(sorted, index);
-    const bar = items.length ? batchBar(selection, [['删除', remove, 'danger']]) : null;
-    const list = page.rows.length ? table({ title: '收藏列表', columns, sort,
-      rows: page.rows.map((item) => favoriteRow(ctx, item, previews, edit)), selection, buttons: bar }) :
-      items.length ? empty('没有匹配的项目', '清除搜索词或筛选条件以查看全部收藏。', button('清除筛选', clearFilters)) :
-        empty('没有收藏', '添加常用网页，按分组或标签整理；截图只在你主动请求时生成。', button('新增收藏', add, 'primary'));
-    content.replaceChildren(...[bar?.node, list, page.last && pagination(page, sorted.length, update)].filter(Boolean));
+    const [sortKey, sortDir] = favoriteSort ? favoriteSort.split(':') : ['', ''];
+    const sorted = sortKey ? sortBy(filtered, sortKey, sortDir || 'asc', accessors) : filtered;
+    const page = pageSlice(sorted, index, FAVORITE_PAGE_SIZE);
+    ctx.state.favoritePage = page.current;
+
+    let bar = null;
+    let bodyNode;
+    if (page.rows.length) {
+      const visibleIds = page.rows.map((item) => String(item.id));
+      let cardEntries = [];
+      bar = cardBatchBar({
+        selection,
+        visibleIds,
+        commands: [['删除', remove, 'danger']],
+        selectAllLabel: '全选当前页',
+        onToggleAll: (checkedState) => {
+          for (const entry of cardEntries) {
+            selection.set(entry.id, checkedState);
+            entry.checkbox.checked = checkedState;
+            entry.card.classList.toggle('is-selected', checkedState);
+          }
+        },
+      });
+      cardEntries = page.rows.map((item) => favoriteCard(ctx, item, faviconCache, edit, selection, () => bar.update()));
+      bar.update();
+
+      const seq = ++renderSeq;
+      loadTwoPhaseFavicons({
+        ctx,
+        action: 'favorite.favicons',
+        cache: faviconCache,
+        entries: cardEntries,
+        isStale: () => seq !== renderSeq,
+      });
+
+      bodyNode = h('div', { className: 'favorite-grid-scroll', tabindex: '0', role: 'region', 'aria-label': '网页收藏卡片列表' },
+        h('div', { className: 'favorite-grid' }, cardEntries.map((entry) => entry.card)),
+      );
+    } else {
+      bodyNode = items.length
+        ? empty('没有匹配的项目', '清除搜索词或筛选条件以查看全部收藏。', button('清除筛选', clearFilters))
+        : empty('没有收藏', '添加常用网页，按分组或标签整理，自动匹配网站图标。', button('新增收藏', add, 'primary'));
+    }
+    content.replaceChildren(...[bar?.node, bodyNode, page.last && pagination(page, sorted.length, update)].filter(Boolean));
   };
   const filter = (key, label, options) => {
     if (ctx.state[key] && !options.includes(ctx.state[key])) ctx.state[key] = '';
-    const select = h('select', { onChange: (event) => { ctx.state[key] = event.target.value; selection.clear(); update(); } },
+    const select = h('select', { onChange: (event) => { ctx.state[key] = event.target.value; ctx.state.favoritePage = 0; selection.clear(); update(0); } },
       h('option', { value: '' }, '全部'), options.map((name) => h('option', { value: name }, name)));
     select.value = ctx.state[key] || '';
     return h('label', {}, label, select);
   };
-  const searchControl = search('搜索', ctx.state.query || '', (value) => { ctx.state.query = value; selection.clear(); update(); });
+  const sortSelect = h('select', {
+    onChange: (event) => { ctx.state.favoriteSort = event.target.value; ctx.state.favoritePage = 0; update(0); },
+  }, sortChoices.map(([val, label]) => h('option', { value: val }, label)));
+  sortSelect.value = ctx.state.favoriteSort || '';
+  const searchControl = search('搜索', ctx.state.query || '', (value) => { ctx.state.query = value; ctx.state.favoritePage = 0; selection.clear(); update(0); });
+  const favFilterStatus = filterStatus(clearFilters);
   const toolbar = h('div', { className: 'toolbar' }, searchControl,
-    actions(filter('group', '分组', groups), filter('tag', '标签', tags)));
-  update();
-  const clear = () => ctx.prompt({ title: '清空截图缓存', label: '清空', danger: true,
-    fields: h('p', {}, '删除所有已生成的网页截图，不移除收藏。'),
-    onSubmit: () => ctx.task(() => ctx.call('favorite.clearCache'), { reload: true, success: '截图缓存已清空。' }) });
+    actions(filter('group', '分组', groups), filter('tag', '标签', tags), h('label', {}, '排序', sortSelect), favFilterStatus.node));
+  update(ctx.state.favoritePage || 0);
+  const clear = () => ctx.prompt({
+    title: '清空图标缓存',
+    subtitle: '仅清理本地缓存文件，不影响已保存的网页收藏。',
+    label: '清空缓存',
+    danger: true,
+    size: 'confirm',
+    fields: h('p', {}, '清空已缓存的网站 Favicon 图标，下次浏览收藏或配置时会自动重新拉取。'),
+    onSubmit: () => ctx.task(async () => {
+      await ctx.call('favorite.clearCache');
+      faviconCache.clear();
+    }, { reload: true, success: '图标缓存已清空。' }),
+  });
   const syncLabel = syncStatus?.enabled ? `定时同步（${syncStatus.intervalMinutes}m）` : '定时同步';
   return {
     actions: [
-      button('清空截图缓存', clear),
+      button('清空图标缓存', clear),
       button(syncLabel, () => { void favoriteSyncDialog(ctx); }),
       button('导入', () => importFavoritesDialog(ctx)),
       button('新增收藏', add, 'primary'),
     ],
-    sections: [panel('收藏列表', h('div', { className: 'list-stack' }, toolbar, content))],
+    sections: [panel('网页收藏', h('div', { className: 'list-stack' }, toolbar, content))],
   };
 }
 
 async function mcpView(ctx) {
   const items = await ctx.list('mcp.list');
-  const body = h('div', { className: 'list-stack' });
-  const columns = [{ label: '客户端', key: 'name' }, { label: '说明', key: 'description' }, { label: '操作' }];
-  const accessors = { name: (item) => item.name, description: (item) => item.description };
-  const update = (index = 0) => {
-    const sort = listSort(ctx.state, update);
-    const sorted = sortBy(items, sort.key, sort.direction, accessors);
-    const page = pageSlice(sorted, index);
-    body.replaceChildren(table({ title: '客户端配置', columns, sort, rows: page.rows.map((item) => ({
-      key: item.id, label: item.name, cells: [item.name, item.description || '未填写'], controls: [iconButton('copy', `复制 ${item.name} 的配置`,
-        () => ctx.run(() => ctx.call('mcp.copy', { id: item.id }), { success: 'MCP 配置已复制。' }))],
-    })) }), ...(page.last ? [pagination(page, sorted.length, update)] : []));
+  const cards = items.map((item) => h('article', { className: 'feature-card' },
+    h('div', { className: 'feature-card-head' },
+      h('div', {},
+        h('h3', {}, item.name),
+        h('p', { className: 'muted' }, item.description || '通过本地命名管道与已提权工作台通信。'),
+      ),
+      h('div', { className: 'actions' },
+        h('span', { className: 'audit-badge audit-badge-ok' }, '本地服务就绪'),
+        button('复制 MCP 配置', () => ctx.run(() => ctx.call('mcp.copy', { id: item.id }), { success: 'MCP 配置已复制到剪贴板。' }), 'primary'),
+      ),
+    ),
+    item.snippet && h('pre', { className: 'mcp-snippet' }, item.snippet),
+    h('small', { className: 'muted' }, '仅粘贴到受信任的本机 AI 客户端（如 Claude Code、Codex、Antigravity 等）；工作台退出托盘后连接自动关闭。'),
+  ));
+  return {
+    sections: [panel('客户端接入', cards.length
+      ? h('div', { className: 'mcp-card-grid' }, cards)
+      : empty('没有可用的 MCP 配置', '本地应用提供配置后，可复制到受信任的本机客户端。'))],
   };
-  if (items.length) update();
-  return { sections: [panel('客户端配置', items.length ? body : empty('没有可用的 MCP 配置', '本地应用提供配置后，可复制到受信任的本机客户端。'))] };
 }
 
 const AUDIT_LIMIT = 50;
-const formatDetails = (details) => typeof details === 'string' ? details : details &&
-  Object.entries(details).map(([key, value]) => `${key}：${value}`).join('；');
-const auditTime = (value) => {
+
+const AUDIT_ACTIONS = {
+  config_list: { label: '查询环境配置列表', category: 'config', categoryLabel: '配置' },
+  config_get: { label: '读取环境配置详情', category: 'config', categoryLabel: '配置' },
+  config_save: { label: '保存环境配置', category: 'config', categoryLabel: '配置' },
+  config_delete: { label: '删除环境配置', category: 'config', categoryLabel: '配置' },
+  config_batch: { label: '批量修改配置环境', category: 'config', categoryLabel: '配置' },
+  middleware_list: { label: '查询中间件列表', category: 'middleware', categoryLabel: '中间件' },
+  middleware_detect: { label: '扫描本机中间件', category: 'middleware', categoryLabel: '中间件' },
+  middleware_control: { label: '控制中间件启停', category: 'middleware', categoryLabel: '中间件' },
+  middleware_delete: { label: '移除中间件登记', category: 'middleware', categoryLabel: '中间件' },
+  scene_list: { label: '查询场景列表', category: 'scene', categoryLabel: '场景' },
+  scene_run: { label: '执行场景启停', category: 'scene', categoryLabel: '场景' },
+  env_list: { label: '查询环境变量', category: 'env', categoryLabel: '环境变量' },
+  env_save: { label: '保存环境变量', category: 'env', categoryLabel: '环境变量' },
+  env_delete: { label: '删除环境变量', category: 'env', categoryLabel: '环境变量' },
+};
+
+function auditActionMeta(action) {
+  return AUDIT_ACTIONS[action] || { label: action || '未知操作', category: 'other', categoryLabel: '其他' };
+}
+
+function auditDurationText(msRaw) {
+  const ms = Number(msRaw);
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`;
+}
+
+function auditTargetText(item) {
+  if (item.targetName) return item.targetName;
+  const d = item.details && typeof item.details === 'object' ? item.details : null;
+  if (d?.name) return d.name;
+  if (d?.summary && d.summary !== '环境配置条目') return d.summary;
+  if (item.target) return `已删除条目 (${String(item.target).slice(0, 8)}…)`;
+  if (d?.environment) return `环境：${d.environment}`;
+  if (d?.scope === 'system') return '系统环境变量';
+  if (d?.scope === 'user') return '当前用户环境变量';
+  if (item.action?.endsWith('_list') || item.action === 'middleware_detect') return '全部';
+  return '—';
+}
+
+function auditResultMeta(result) {
+  if (result === 'OK' || result === '成功') return { label: '成功', state: 'ok' };
+  if (result === '部分失败') return { label: '部分失败', state: 'warn' };
+  return { label: result || '失败', state: 'err' };
+}
+
+function auditCallerMeta(item) {
+  const d = item.details && typeof item.details === 'object' ? item.details : null;
+  const proc = d?.callerProcess || '';
+  const pid = d?.callerPid || '';
+  const chain = d?.callerChain || '';
+  const client = d?.callerClient || '';
+  if (!proc && !client && !pid) {
+    return { primary: '—', secondary: '', tooltip: '历史记录（升级前未采集调用进程）', searchText: '', empty: true };
+  }
+  const primary = proc || client || `PID ${pid}`;
+  let secondary = '';
+  if (chain) {
+    secondary = chain;
+  } else if (client && proc) {
+    const procBase = proc.replace(/\.exe$/i, '').toLowerCase();
+    if (!client.toLowerCase().startsWith(procBase)) secondary = client;
+  }
+  const tipParts = [];
+  if (proc) tipParts.push(pid ? `进程：${proc} (PID ${pid})` : `进程：${proc}`);
+  else if (pid) tipParts.push(`PID：${pid}`);
+  if (chain) tipParts.push(`调用链：${chain}`);
+  if (client) tipParts.push(`MCP 客户端：${client}`);
+  return {
+    primary,
+    secondary,
+    tooltip: tipParts.join(' · '),
+    searchText: [proc, pid, chain, client].filter(Boolean).join(' '),
+    empty: false,
+  };
+}
+
+function formatDetails(details) {
+  if (!details) return '';
+  if (typeof details === 'string') return details;
+  const parts = [];
+  if (details.reason) parts.push(`原因：${details.reason}`);
+  if (details.operation) parts.push(details.operation === 'start' ? '动作：启动' : details.operation === 'stop' ? '动作：停止' : `动作：${details.operation}`);
+  if (details.scope) parts.push(details.scope === 'system' ? '范围：系统变量' : details.scope === 'user' ? '范围：用户变量' : `范围：${details.scope}`);
+  if (details.environment) parts.push(`环境：${details.environment}`);
+  if (details.type) parts.push(`类型：${details.type}`);
+  if (details.query) parts.push(`关键词：${details.query}`);
+  if (details.idsCount) parts.push(`涉及 ${details.idsCount} 项`);
+  if (details.namesCount) parts.push(`涉及 ${details.namesCount} 个变量`);
+  if (details.fieldsCount) parts.push(`含 ${details.fieldsCount} 个自定义字段`);
+  if (details.resultCount) parts.push(`返回 ${details.resultCount} 条`);
+  if (Number(details.failedCount) > 0) parts.push(`失败 ${details.failedCount} 项`);
+  if (details.password) parts.push('密码已脱敏');
+  if (details.value) parts.push('变量值已脱敏');
+  if (details.summary && details.summary !== '环境配置条目') parts.push(details.summary);
+  const dur = auditDurationText(details.durationMs);
+  if (dur) parts.push(`耗时 ${dur}`);
+  const known = new Set([
+    'reason', 'operation', 'scope', 'environment', 'type', 'query', 'name',
+    'idsCount', 'namesCount', 'fieldsCount', 'resultCount', 'failedCount',
+    'password', 'value', 'summary', 'durationMs',
+    'callerProcess', 'callerPid', 'callerChain', 'callerClient',
+  ]);
+  for (const [k, v] of Object.entries(details)) {
+    if (!known.has(k) && v != null && v !== '') parts.push(`${k}：${v}`);
+  }
+  return parts.join(' · ');
+}
+
+const auditTimeFull = (value) => {
   if (!value) return '未知';
   const date = new Date(value);
   return Number.isNaN(date.valueOf()) ? String(value) : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(date);
 };
 
+const auditTimeRelative = (value) => {
+  const full = auditTimeFull(value);
+  const ts = Date.parse(value);
+  if (!Number.isFinite(ts)) return { label: full, full };
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return { label: '刚刚', full };
+  if (diffSec < 3600) return { label: `${Math.floor(diffSec / 60)} 分钟前`, full };
+  if (diffSec < 86400) return { label: `${Math.floor(diffSec / 3600)} 小时前`, full };
+  return { label: full, full };
+};
+
 async function auditView(ctx) {
-  const offset = ctx.state.auditOffset;
-  const { items, hasMore } = await ctx.call('audit.list', { limit: AUDIT_LIMIT, offset });
+  const offset = ctx.state.auditOffset || 0;
+  const category = ctx.state.auditCategory || '';
+  const resultFilter = ctx.state.auditResult || '';
+  const hideReadOnly = Boolean(ctx.state.auditHideReadOnly);
+  const { items, hasMore, total = items?.length || 0 } = await ctx.call('audit.list', {
+    limit: AUDIT_LIMIT,
+    offset,
+    category,
+    result: resultFilter,
+    hideReadOnly,
+  });
   if (!Array.isArray(items)) throw new Error('本地接口未返回有效审计记录。');
-  // 记录被保留策略清理后，较深的页码会变成空页；直接回到第一页。
+  // 记录被保留策略清理或筛选变窄后，较深的页码会变成空页；直接回到第一页。
   if (offset > 0 && !items.length) {
     ctx.state.auditOffset = 0;
     return auditView(ctx);
   }
   const content = h('div', { className: 'list-stack' });
-  const columns = [{ label: '时间', key: 'time' }, { label: '操作', key: 'action' }, { label: '对象', key: 'target' },
-    { label: '结果', key: 'result' }, { label: '详情', key: 'details' }];
+  const columns = [{ label: '时间', key: 'time' }, { label: '调用方', key: 'caller' }, { label: '操作', key: 'action' },
+    { label: '涉及对象', key: 'target' }, { label: '结果', key: 'result' }, { label: '详情', key: 'details' }];
   const accessors = {
     time: (item) => Date.parse(item.time) || 0,
-    action: (item) => item.action,
-    target: (item) => item.target,
-    result: (item) => item.result,
+    caller: (item) => auditCallerMeta(item).primary,
+    action: (item) => auditActionMeta(item).label,
+    target: (item) => auditTargetText(item),
+    result: (item) => auditResultMeta(item).label,
     details: (item) => formatDetails(item.details),
   };
   const go = (next) => { ctx.state.auditOffset = next; void ctx.reload(); };
   const update = () => {
     const query = ctx.state.query || '';
-    const filtered = items.filter(({ action, target, result, details }) => textMatches(query, [action, target, result, formatDetails(details)]));
-    const sort = listSort(ctx.state, () => {
-      if (offset === 0) update();
-      else go(0);
+    const filtered = items.filter((item) => {
+      const meta = auditActionMeta(item.action);
+      const resMeta = auditResultMeta(item.result);
+      const callerMeta = auditCallerMeta(item);
+      return textMatches(query, [meta.label, meta.categoryLabel, item.action, callerMeta.searchText, auditTargetText(item), item.target, resMeta.label, item.result, formatDetails(item.details)]);
     });
+    const sort = listSort(ctx.state, () => update());
     const sorted = sortBy(filtered, sort.key, sort.direction, accessors);
     content.replaceChildren(sorted.length ? table({ title: '操作记录', columns, sort,
-      rows: sorted.map((item) => ({ key: item.id, label: item.action, cells: [auditTime(item.time), item.action, item.target, item.result, formatDetails(item.details) || '无'] })),
-    }) : empty(query.trim() ? '此页没有匹配的记录' : '没有审计记录', query.trim() ? '清除搜索词，或浏览其他页。' : '操作日志会在产生记录后显示在这里。'));
+      rows: sorted.map((item) => {
+        const meta = auditActionMeta(item.action);
+        const resMeta = auditResultMeta(item.result);
+        const callerMeta = auditCallerMeta(item);
+        const targetLabel = auditTargetText(item);
+        const timeInfo = auditTimeRelative(item.time);
+        const timeCell = h('span', { title: timeInfo.full }, timeInfo.label);
+        const callerCell = callerMeta.empty
+          ? h('span', { className: 'muted', title: callerMeta.tooltip }, '—')
+          : h('div', { className: 'audit-caller-cell', title: callerMeta.tooltip },
+              h('div', { className: 'audit-caller-proc' }, h('span', { className: 'audit-caller-badge mono' }, callerMeta.primary)),
+              callerMeta.secondary && h('span', { className: 'audit-caller-sub mono' }, callerMeta.secondary),
+            );
+        const actionCell = h('div', { className: 'audit-action-cell', title: item.action },
+          h('small', { className: 'tag' }, meta.categoryLabel),
+          h('span', {}, meta.label),
+        );
+        const targetCell = h('span', { className: targetLabel === '—' || targetLabel === '全部' ? 'muted' : '', title: item.target || targetLabel }, targetLabel);
+        const resultCell = h('span', { className: `audit-badge audit-badge-${resMeta.state}` }, resMeta.label);
+        const detailText = formatDetails(item.details) || '—';
+        return { key: item.id, label: meta.label, cells: [timeCell, callerCell, actionCell, targetCell, resultCell, h('span', { className: 'muted' }, detailText)] };
+      }),
+    }) : empty(query.trim() || category || resultFilter || hideReadOnly ? '没有匹配的记录' : '没有审计记录',
+      query.trim() || category || resultFilter || hideReadOnly ? '尝试放宽搜索词或筛选条件。' : 'AI 客户端通过 MCP 调用 EnvDock 时，操作记录会自动显示在这里。'));
   };
+  const catSelect = h('select', { 'aria-label': '操作分类', onChange: (e) => { ctx.state.auditCategory = e.target.value; ctx.state.auditOffset = 0; void ctx.reload(); } },
+    [['', '全部分类'], ['config', '环境配置'], ['middleware', '中间件'], ['scene', '场景'], ['env', '环境变量']].map(([v, l]) => h('option', { value: v }, l)));
+  catSelect.value = category;
+  const resSelect = h('select', { 'aria-label': '执行结果', onChange: (e) => { ctx.state.auditResult = e.target.value; ctx.state.auditOffset = 0; void ctx.reload(); } },
+    [['', '全部结果'], ['ok', '仅成功'], ['err', '仅失败/部分失败']].map(([v, l]) => h('option', { value: v }, l)));
+  resSelect.value = resultFilter;
+  const hideReadOnlyBox = h('input', {
+    type: 'checkbox',
+    checked: hideReadOnly,
+    onChange: (e) => { ctx.state.auditHideReadOnly = e.target.checked; ctx.state.auditOffset = 0; void ctx.reload(); },
+  });
   update();
+  const totalPages = Math.max(1, Math.ceil(total / AUDIT_LIMIT));
+  const currentPage = Math.floor(offset / AUDIT_LIMIT) + 1;
   const previous = button('上一页', () => go(Math.max(0, offset - AUDIT_LIMIT)));
   previous.disabled = offset === 0;
   const next = button('下一页', () => go(offset + AUDIT_LIMIT));
   next.disabled = !hasMore;
-  const clear = button('清空日志', () => ctx.prompt({ title: '清空审计日志', label: '清空', danger: true,
-    fields: h('p', {}, '将删除所有审计记录，不只是当前页。'), onSubmit: () => ctx.task(async () => {
+  const clear = button('清空日志', () => ctx.prompt({
+    title: '清空审计日志',
+    subtitle: '此操作不可撤销，请先按需导出留存。',
+    label: '清空日志',
+    danger: true,
+    size: 'confirm',
+    fields: h('p', {}, '将永久删除全部审计记录，不只是当前页或当前筛选结果。'),
+    onSubmit: () => ctx.task(async () => {
       await ctx.call('audit.clear');
       ctx.state.auditOffset = 0;
     }, { reload: true, success: '审计日志已清空。' }),
   }), 'danger');
-  clear.disabled = !items.length && offset === 0;
+  clear.disabled = total === 0 && offset === 0 && !category && !resultFilter && !hideReadOnly;
   const exportAll = button('导出全部日志', () => ctx.run(() => ctx.call('audit.export'), { success: '审计日志已导出。' }));
   exportAll.title = '导出全部保留的日志，不受当前页或筛选条件限制。';
   return { actions: [exportAll, clear],
-    sections: [panel('操作记录', h('div', { className: 'list-stack' }, h('div', { className: 'toolbar' }, search('筛选此页', ctx.state.query || '', (value) => { ctx.state.query = value; update(); })),
-      content, h('footer', { className: 'panel-footer' }, h('small', {}, `第 ${offset / AUDIT_LIMIT + 1} 页，每页最多 ${AUDIT_LIMIT} 条`), actions(previous, next))))] };
+    sections: [panel('MCP 调用记录', h('div', { className: 'list-stack' },
+      h('div', { className: 'toolbar' },
+        search('搜索调用进程、操作、对象或详情', ctx.state.query || '', (value) => { ctx.state.query = value; update(); }),
+        actions(
+          h('label', { className: 'audit-toggle' }, hideReadOnlyBox, '隐藏只读查询'),
+          h('label', {}, '分类', catSelect),
+          h('label', {}, '结果', resSelect),
+        )),
+      content, h('footer', { className: 'panel-footer' }, h('small', {}, `第 ${currentPage} / ${totalPages} 页，共 ${total} 条`), actions(previous, next))))] };
 }
 
 function formatImportSummary(result) {
@@ -630,49 +970,98 @@ function backupView(ctx) {
   const open = (operation) => {
     const exporting = operation === 'export';
     const label = exporting ? '导出备份' : '导入备份';
-    ctx.prompt({ title: label, label, fields: formGrid(
-      field('password', exporting ? '备份密码' : '解锁密码', {
-        type: 'password', required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
-        help: exporting ? '至少 8 个字符，用于加密保护备份。' : '使用导出备份时设置的密码。',
-      }),
-      exporting && field('confirmPassword', '确认密码', {
-        type: 'password', required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
-        help: '请再次输入相同密码，避免输错导致后续无法解锁。',
-      }),
-      !exporting && field('mode', '遇到重复记录时', {
-        value: 'skip', full: true,
-        choices: [
-          ['skip', '跳过已存在（推荐：保留本机已有项，仅导入新记录）'],
-          ['overwrite', '覆盖已存在（用备份替换本机同 ID 记录）'],
-          ['strict', '遇冲突中止（任一 ID 重复则整批不写入）'],
-        ],
-        help: '按记录 ID 判定重复（界面设置固定为同一 ID）。',
-      }),
-      !exporting && h('p', { className: 'muted full' }, h('strong', {}, '只导入来源可信的备份。'),
-        '导入前会校验完整备份文件；如发生校验或写入错误，整批事务会回滚。'),
-    ),
-    onSubmit: (form) => ctx.task(async () => {
-      const password = valueOf(form, 'password');
-      if (exporting && password !== valueOf(form, 'confirmPassword')) {
-        throw new Error('两次输入的备份密码不一致。');
-      }
-      const payload = exporting ? { password } : { password, mode: valueOf(form, 'mode') || 'skip' };
-      const result = await ctx.call(`backup.${operation}`, payload);
-      if (!exporting && !result.cancelled) {
-        const settings = await ctx.call('settings.get').catch(() => null);
-        if (settings) applyAppearance(settings);
-      }
-      return result;
-    }, { success: exporting ? '备份已导出。' : formatImportSummary }) });
+    ctx.prompt({
+      title: label,
+      subtitle: exporting ? '生成密码保护的离线 .envdock 文件，不上传云端。' : '输入导出时的解锁密码，按所选策略以原子事务恢复。',
+      label,
+      size: 'compact',
+      fields: h('div', { className: 'dialog-sections' },
+        passwordField('password', exporting ? '备份密码' : '解锁密码', {
+          required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
+          placeholder: exporting ? '至少 8 个字符' : '输入备份解锁密码',
+          help: exporting ? '至少 8 个字符，用于加密保护备份文件。' : '使用导出该备份文件时设置的密码。',
+        }),
+        exporting && passwordField('confirmPassword', '确认密码', {
+          required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
+          placeholder: '再次输入备份密码',
+          help: '避免输错密码导致后续无法解锁恢复。',
+        }),
+        !exporting && radioCardGroup('mode', '遇到重复记录时', {
+          value: 'skip',
+          choices: [
+            ['skip', '跳过已存在（推荐）', '保留本机已有项，仅导入备份中的新记录'],
+            ['overwrite', '覆盖已存在', '用备份中的记录替换本机同 ID 记录'],
+            ['strict', '遇冲突中止', '任一记录 ID 重复则整批中止，不写入本机'],
+          ],
+        }),
+        !exporting && h('p', { className: 'muted' }, h('strong', {}, '只导入来源可信的备份。'),
+          '导入前会校验完整备份文件；如发生校验或写入错误，整批事务自动回滚。'),
+      ),
+      onSubmit: (form) => ctx.task(async () => {
+        const password = valueOf(form, 'password');
+        if (exporting && password !== valueOf(form, 'confirmPassword')) {
+          throw new Error('两次输入的备份密码不一致。');
+        }
+        const payload = exporting ? { password } : { password, mode: valueOf(form, 'mode') || 'skip' };
+        const result = await ctx.call(`backup.${operation}`, payload);
+        if (!exporting && !result.cancelled) {
+          const settings = await ctx.call('settings.get').catch(() => null);
+          if (settings) applyAppearance(settings);
+        }
+        return result;
+      }, { success: exporting ? '备份已导出。' : formatImportSummary }),
+    });
   };
-  return { sections: [panel('迁移与恢复', h('div', { className: 'section-body' },
-    h('p', { className: 'muted' }, '使用密码保护本地备份。文件由系统对话框选择并写入，不会上传。'),
-    h('div', { className: 'actions backup-actions' }, button('导出备份', () => open('export'), 'primary'), button('导入备份', () => open('import')))))] };
+  return {
+    sections: [panel('迁移与恢复', h('div', { className: 'backup-card-grid' },
+      h('article', { className: 'feature-card' },
+        h('div', { className: 'feature-card-head' }, h('h3', {}, '导出加密备份'), h('small', { className: 'tag' }, '离线文件')),
+        h('p', { className: 'muted' }, '将环境配置（含加密凭据）、已登记中间件、场景、网页收藏及桌面外观设置打包为密码保护的 `.envdock` 文件，不上传云端。'),
+        h('div', { className: 'actions' }, button('导出备份', () => open('export'), 'primary')),
+      ),
+      h('article', { className: 'feature-card' },
+        h('div', { className: 'feature-card-head' }, h('h3', {}, '从备份恢复'), h('small', { className: 'tag' }, '原子事务')),
+        h('p', { className: 'muted' }, '支持「跳过已存在」「覆盖已存在」「遇冲突中止」三种重复记录策略；如校验或写入出错，整批事务自动回滚。'),
+        h('div', { className: 'actions' }, button('导入备份', () => open('import'))),
+      ),
+    ))],
+  };
 }
 
 const fonts = [['system', '系统默认'], ['mono', '等宽'], ['Segoe UI', 'Segoe UI'], ['Microsoft YaHei UI', '微软雅黑 UI'], ['Cascadia Mono', 'Cascadia Mono']];
-const themes = [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色'], ['midnight', '午夜蓝'],
-  ['forest', '松林绿'], ['violet', '暮紫'], ['sand', '暖砂']];
+const themeGroups = [
+  {
+    label: '自动',
+    items: [['system', '跟随系统']],
+  },
+  {
+    label: '浅色主题',
+    items: [
+      ['light', '晴空浅色'],
+      ['sand', '暖砂'],
+      ['mint', '薄荷清茶'],
+      ['sakura', '樱雾粉'],
+      ['slate', '雾岩灰'],
+      ['lavender', '鸢尾浅紫'],
+    ],
+  },
+  {
+    label: '深色主题',
+    items: [
+      ['dark', '极夜深色'],
+      ['midnight', '午夜蓝'],
+      ['forest', '松林绿'],
+      ['violet', '暮紫'],
+      ['obsidian', '黑曜石'],
+      ['nord', '北欧冰蓝'],
+      ['tokyo', '东京夜色'],
+      ['rosepine', '玫瑰松'],
+      ['ember', '琥珀余烬'],
+      ['ocean', '深海青'],
+    ],
+  },
+];
+const themes = themeGroups.flatMap((group) => group.items);
 const themeId = (value) => themes.some(([id]) => id === value) ? value : 'system';
 const glassLevel = (value) => Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
 
@@ -711,9 +1100,13 @@ function glassSlider(name, label, value) {
 
 function paletteFields(settings) {
   const selected = themeId(settings.theme);
-  const themeOptions = h('fieldset', { className: 'theme-options full' }, h('legend', {}, '主题'), themes.map(([id, label]) =>
-    h('label', { className: 'theme-option' }, h('input', { type: 'radio', name: 'theme', value: id, checked: id === selected }),
-      h('span', { className: 'theme-swatch', 'data-theme': id, 'aria-hidden': 'true' }), label)));
+  const themeOptions = h('fieldset', { className: 'theme-options full' }, h('legend', {}, '主题（共 17 套，实时预览）'),
+    themeGroups.map((group) => h('div', { className: 'theme-group' },
+      h('span', { className: 'theme-group-title' }, group.label),
+      h('div', { className: 'theme-group-grid' }, group.items.map(([id, label]) =>
+        h('label', { className: 'theme-option' }, h('input', { type: 'radio', name: 'theme', value: id, checked: id === selected }),
+          h('span', { className: 'theme-swatch', 'data-theme': id, 'aria-hidden': 'true' }), label))),
+    )));
   return [themeOptions, h('fieldset', { className: 'glass-options' }, h('legend', {}, '侧栏毛玻璃'),
     glassSlider('glassTransparency', '透明度', settings.glassTransparency ?? settings.glass),
     glassSlider('glass', '模糊强度', settings.glass))];
@@ -743,7 +1136,7 @@ function formatRecordedShortcut(event) {
   return { mods, key };
 }
 
-function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', help = '', runtimeError = '', conflictInputName = '' } = {}) {
+function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', help = '', runtimeError = '', conflictInputName = '', conflictLabel = '另一组快捷键' } = {}) {
   const hiddenInput = h('input', { type: 'hidden', name, value: initialValue || '' });
   const display = h('span', { className: 'hotkey-value mono' }, initialValue || '已禁用');
   const tip = h('small', { className: 'muted' }, '点击后按组合键');
@@ -755,6 +1148,7 @@ function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', hel
     display.textContent = val || '已禁用';
     status.textContent = message || help;
     status.className = isError ? 'hotkey-hint error' : 'hotkey-hint muted';
+    hiddenInput.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
   const stopRecording = () => {
@@ -792,7 +1186,7 @@ function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', hel
       const form = recorder.closest('form');
       const other = conflictInputName && form?.elements.namedItem(conflictInputName)?.value?.trim();
       if (other && other.toLowerCase() === combo.toLowerCase()) {
-        status.textContent = `不能与主窗口快捷键（${other}）重复，请换一组快捷键。`;
+        status.textContent = `不能与${conflictLabel}（${other}）重复，请换一组快捷键。`;
         status.className = 'hotkey-hint error';
         return;
       }
@@ -823,14 +1217,23 @@ function settingsFields(settings, runtime = {}) {
   const group = (title, ...fields) => panel(title, h('div', { className: 'section-body setting-grid' }, fields));
   return [group('外观', ...paletteFields(settings), field('font', '字体', { choices: fontChoices, value: settings.font || 'system' }),
     numbers('fontSize', '字号（px）', 11, 28), numbers('lineHeight', '行高', 1.1, 2.2, 'any')),
-  group('启动与托盘', h('div', { className: 'autostart-setting' }, check('autostart', '开机启动', settings.autostart), h('small', {}, '登录 Windows 后自动打开 EnvDock。')), check('minimizeToTray', '最小化到托盘', settings.minimizeToTray),
-    check('closeToTray', '关闭窗口时保留在托盘', settings.closeToTray),
-    field('hotkey', '打开主窗口快捷键', { value: settings.hotkey, help: '留空时不注册主窗口快捷键。', sizeHint: 'medium' }),
+  group('启动与托盘',
+    h('div', { className: 'settings-toggles full' },
+      toggleRow('autostart', '开机启动', '登录 Windows 后自动打开 EnvDock。', settings.autostart),
+      toggleRow('minimizeToTray', '最小化到托盘', '最小化主窗口时隐藏到系统托盘，保持后台快速搜索可用。', settings.minimizeToTray),
+      toggleRow('closeToTray', '关闭窗口时保留在托盘', '点击关闭按钮时退居托盘而不退出服务与 MCP 通道。', settings.closeToTray),
+    ),
+    hotkeyRecorderField('hotkey', '打开主窗口快捷键', settings.hotkey, {
+      help: '留空或禁用时不注册主窗口快捷键。',
+      conflictInputName: 'quickSearchHotkey',
+      conflictLabel: '快速搜索快捷键',
+    }),
     hotkeyRecorderField('quickSearchHotkey', '快速搜索工具条快捷键', settings.quickSearchHotkey, {
       defaultValue: 'Alt+Space',
       help: '默认 Alt+Space；如与 Listary 等软件冲突，点击上方录制框按新组合键即可替换。',
       runtimeError: runtime.quickSearchHotkeyError || '',
       conflictInputName: 'hotkey',
+      conflictLabel: '主窗口快捷键',
     })),
   group('审计保留', numbers('auditRetentionDays', '保留天数', 1, 3650), numbers('auditMaxEntries', '最多保留条数', 10, 500000))];
 }
@@ -841,9 +1244,42 @@ async function settingsView(ctx) {
     ctx.call('settings.runtime').catch(() => ({})),
   ]);
   if (ctx.active()) applyAppearance(settings);
-  const form = h('form', { autocomplete: 'off' }, settingsFields(settings, runtime),
-    h('div', { className: 'actions settings-footer' }, h('button', { type: 'submit', className: 'primary' }, '保存设置')));
+  const allKeys = ['theme', 'glass', 'glassTransparency', 'font', 'hotkey', 'quickSearchHotkey', 'fontSize', 'lineHeight',
+    'auditRetentionDays', 'auditMaxEntries', 'autostart', 'minimizeToTray', 'closeToTray'];
   const paletteInputs = ['theme', 'glass', 'glassTransparency'];
+  const statusText = h('span', { className: 'settings-save-status muted' }, '所有设置均已保存');
+  const discardBtn = button('放弃修改', () => {
+    applyAppearance(settings);
+    void ctx.reload();
+  });
+  discardBtn.hidden = true;
+  const submitBtn = h('button', { type: 'submit', className: 'primary' }, '保存设置');
+  const saveBar = h('div', { className: 'settings-save-bar' },
+    statusText,
+    h('div', { className: 'actions' }, discardBtn, submitBtn),
+  );
+  const form = h('form', { autocomplete: 'off' }, settingsFields(settings, runtime), saveBar);
+  const collectPatch = () => {
+    const data = new FormData(form);
+    return Object.fromEntries(allKeys.map((key) => {
+      const input = form.elements.namedItem(key);
+      if (input.type === 'checkbox') return [key, checked(data, key)];
+      const value = 'valueAsNumber' in input && (input.type === 'number' || input.type === 'range') ? input.valueAsNumber : valueOf(data, key);
+      return [key, value];
+    }));
+  };
+  const syncDirty = () => {
+    const patch = collectPatch();
+    const dirty = allKeys.some((key) => {
+      const a = patch[key];
+      const b = settings[key];
+      if (typeof a === 'number' && typeof b === 'number') return !Number.isFinite(a) || Math.abs(a - b) > 1e-6;
+      return String(a ?? '') !== String(b ?? '');
+    });
+    saveBar.classList.toggle('is-dirty', dirty);
+    discardBtn.hidden = !dirty;
+    statusText.textContent = dirty ? '有未保存的设置修改，切离本页前请记得保存' : '所有设置均已保存';
+  };
   const preview = () => {
     const inputs = form.elements;
     applyPalette({ theme: inputs.namedItem('theme').value, glass: inputs.namedItem('glass').valueAsNumber,
@@ -851,29 +1287,29 @@ async function settingsView(ctx) {
   };
   form.addEventListener('input', ({ target }) => {
     if (paletteInputs.includes(target.name)) preview();
+    syncDirty();
+  });
+  form.addEventListener('change', ({ target }) => {
+    if (paletteInputs.includes(target.name)) preview();
+    syncDirty();
   });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    const data = new FormData(form);
-    const patch = Object.fromEntries([...paletteInputs, 'font', 'hotkey', 'quickSearchHotkey', 'fontSize', 'lineHeight', 'auditRetentionDays', 'auditMaxEntries',
-      'autostart', 'minimizeToTray', 'closeToTray'].map((key) => {
-      const input = form.elements.namedItem(key);
-      if (input.type === 'checkbox') return [key, checked(data, key)];
-      const value = 'valueAsNumber' in input && (input.type === 'number' || input.type === 'range') ? input.valueAsNumber : valueOf(data, key);
-      return [key, value];
-    }));
+    const patch = collectPatch();
     void ctx.run(async () => {
       settings = await ctx.call('settings.save', { patch });
       applyAppearance(settings);
+      syncDirty();
       return settings;
     }, { reload: true, success: '设置已保存。' });
   });
+  syncDirty();
   return { sections: [form], restoreAppearance: () => applyPalette(settings) };
 }
 
 export const workspacePages = {
-  favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，按需截取预览。', render: favoriteView },
-  mcp: { list: true, title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
+  favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，支持卡片浏览、自动图标、导入与定时同步。', render: favoriteView },
+  mcp: { title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
   audit: { list: true, title: '审计日志', description: '查看、筛选和导出 MCP 调用记录；保留期限在设置中调整。', render: auditView },
   backup: { title: '备份', description: '导出受密码保护的备份，或从备份文件恢复。', render: backupView },
   settings: { title: '设置', description: '调整外观、Windows 托盘行为和审计保留规则。', render: settingsView },

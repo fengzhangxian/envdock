@@ -58,32 +58,73 @@ func (s *Store) Audit(ctx context.Context, entry Entry) error {
 const auditSelectSQL = `SELECT id, at, action, kind, target_id, result, details
 	FROM audit_log WHERE at >= (` + auditCutoffSQL + `) ORDER BY at DESC, id DESC`
 
-// Logs returns newest entries first, using ID to break timestamp ties.
-// A zero limit requests the default page size.
-func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
+// AuditFilter narrows retained audit logs directly in SQLite.
+type AuditFilter struct {
+	Category     string
+	Result       string
+	HideReadOnly bool
+}
+
+// LogsFiltered returns retained entries matching filter, newest first, along with
+// the total matching count across all pages.
+func (s *Store) LogsFiltered(ctx context.Context, limit, offset int, filter AuditFilter) ([]Entry, int, error) {
 	if limit < 0 || offset < 0 {
-		return nil, errors.New("log limit and offset cannot be negative")
+		return nil, 0, errors.New("log limit and offset cannot be negative")
 	}
 	if limit == 0 {
 		limit = defaultLogPage
 	}
-	rows, err := s.db.QueryContext(ctx, auditSelectSQL+` LIMIT ? OFFSET ?`, time.Now().UnixMilli(), auditDayMillis, limit, offset)
+	where := `WHERE at >= (` + auditCutoffSQL + `)`
+	args := []any{time.Now().UnixMilli(), auditDayMillis}
+	switch filter.Category {
+	case "config":
+		where += ` AND action LIKE 'config\_%' ESCAPE '\'`
+	case "middleware":
+		where += ` AND action LIKE 'middleware\_%' ESCAPE '\'`
+	case "scene":
+		where += ` AND action LIKE 'scene\_%' ESCAPE '\'`
+	case "env":
+		where += ` AND action LIKE 'env\_%' ESCAPE '\'`
+	}
+	switch filter.Result {
+	case "ok":
+		where += ` AND result IN ('OK', '成功')`
+	case "err":
+		where += ` AND result NOT IN ('OK', '成功')`
+	}
+	if filter.HideReadOnly {
+		where += ` AND action NOT IN ('config_list', 'middleware_list', 'middleware_detect', 'scene_list', 'env_list')`
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	pageArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, at, action, kind, target_id, result, details FROM audit_log `+where+` ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	entries := make([]Entry, 0)
 	for rows.Next() {
 		entry, err := scanAuditEntry(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		entries = append(entries, entry)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return entries, nil
+	return entries, total, nil
+}
+
+// Logs returns newest entries first, using ID to break timestamp ties.
+// A zero limit requests the default page size.
+func (s *Store) Logs(ctx context.Context, limit, offset int) ([]Entry, error) {
+	entries, _, err := s.LogsFiltered(ctx, limit, offset, AuditFilter{})
+	return entries, err
 }
 
 // ExportAudit writes the retained entries as JSONL in Logs order, from a single
