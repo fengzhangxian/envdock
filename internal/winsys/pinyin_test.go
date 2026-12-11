@@ -168,3 +168,134 @@ func TestEverythingLivePinyinQueryIfRunning(t *testing.T) {
 		t.Logf("live Everything %q -> total=%d items=%d in %v", q, res.Total, len(res.Items), elapsed.Round(time.Millisecond))
 	}
 }
+
+func TestScoreEnglishFuzzyAndQueryBuilder(t *testing.T) {
+	// 1. Positive English fuzzy queries with >= 3 consecutive matched characters.
+	positives := []struct {
+		name  string
+		query string
+	}{
+		{"quicksearch.js", "quickjs"},
+		{"quicksearch.js", "quick"},
+		{"EnvDock-v0.3.4-windows-amd64-setup.exe", "envsetup"},
+		{"EnvDock-v0.3.4-windows-amd64-setup.exe", "edsetup"},
+		{"EnvDock.exe", "dockexe"},
+		{"env-dock.exe", "envdock"},
+		{"README.md", "readmd"},
+		{"README.md", "readme"},
+		{"config.json", "confjson"},
+		{"package.json", "packjson"},
+		{"package.json", "pjson"},
+		{"docker-compose.yml", "dockcomp"},
+		{"shellhook_windows.go", "shhook"},
+		{"shellhook_windows.go", "shellwin"},
+		{"OrderController.java", "ordcont"},
+		{"build-windows.ps1", "buildwin"},
+		{"EnvDock-v0.3.4-windows-amd64-setup.exe", "env setup"},
+	}
+	for _, tc := range positives {
+		sc, ok := ScoreEnglishFuzzy(tc.name, tc.query)
+		if !ok || sc < 22 {
+			t.Errorf("ScoreEnglishFuzzy(%q, %q) = (%d, %v), want matched", tc.name, tc.query, sc, ok)
+		}
+	}
+
+	// 2. Ranking sanity: exact > dual >=3 run > word-start broken run.
+	scExact, _ := ScoreEnglishFuzzy("build-windows.ps1", "build-windows")
+	scDualRun, _ := ScoreEnglishFuzzy("build-windows.ps1", "buildwin")
+	scWordBroken, _ := ScoreEnglishFuzzy("BUILD_WITH_INSTALL_RPATH.rst", "buildwin")
+	if !(scExact > scDualRun && scDualRun > scWordBroken) {
+		t.Errorf("ranking order wrong: exact=%d dualRun=%d wordBroken=%d", scExact, scDualRun, scWordBroken)
+	}
+
+	// 3. Strict >= 3 consecutive letter gate & non-boundary singleton rejection.
+	negatives := []struct {
+		name  string
+		query string
+	}{
+		{"xxexxxdxxxoxxxk.log", "edok"},
+		{"everforest-dark-sB-x3p7T.js", "evdk"},
+		{"queued-message-list-WjZ6b09s.js", "qsjs"},
+		{"build_mingw.cmake.in", "buildwin"},
+		{"DownloadClickExceptionHandler.java", "dockexe"},
+		{"scrollbar_handle_holo_dark.9.png", "shhook"},
+		{"config.json", "cfg"},
+		{"package.json", "pkg"},
+	}
+	for _, tc := range negatives {
+		if sc, ok := ScoreEnglishFuzzy(tc.name, tc.query); ok {
+			t.Errorf("expected ScoreEnglishFuzzy(%q, %q) to be rejected (<3 consecutive or noisy), got score=%d", tc.name, tc.query, sc)
+		}
+	}
+
+	// 4. Everything English fuzzy query builder.
+	fq3, ok := BuildEverythingEnglishFuzzyQuery("buildwin", FileSearchRules{ExcludeNoise: true}, EnglishFuzzyAnchor3)
+	if !ok || !strings.Contains(fq3, "bui*l*d*w*i*n*") {
+		t.Fatalf("BuildEverythingEnglishFuzzyQuery(buildwin, Anchor3) = (%q, %v)", fq3, ok)
+	}
+	fq1, ok := BuildEverythingEnglishFuzzyQuery("pjson", FileSearchRules{ExcludeNoise: true}, EnglishFuzzyAnchor1)
+	if !ok || !strings.Contains(fq1, "p*j*s*o*n*") || strings.Contains(fq1, "*p*j*s*o*n*") {
+		t.Fatalf("BuildEverythingEnglishFuzzyQuery(pjson, Anchor1) = (%q, %v)", fq1, ok)
+	}
+	fq0, ok := BuildEverythingEnglishFuzzyQuery("dockexe", FileSearchRules{ExcludeNoise: true}, EnglishFuzzyUnanchored)
+	if !ok || !strings.Contains(fq0, "*doc*k*e*x*e*") {
+		t.Fatalf("BuildEverythingEnglishFuzzyQuery(dockexe, Unanchored) = (%q, %v)", fq0, ok)
+	}
+	// <= 3 char tokens stay exact-only (no wildcard fuzzy query).
+	for _, shortQ := range []string{"a", "ab", "cfg", "pkg"} {
+		if _, ok := BuildEverythingEnglishFuzzyQuery(shortQ, FileSearchRules{}, EnglishFuzzyAnchor3); ok {
+			t.Fatalf("expected short token %q to stay exact-only", shortQ)
+		}
+	}
+	if _, ok := BuildEverythingEnglishFuzzyQuery("周报", FileSearchRules{}, EnglishFuzzyAnchor3); ok {
+		t.Fatal("expected Chinese query to skip English fuzzy builder")
+	}
+}
+
+func TestEverythingLiveEnglishFuzzyQueryIfRunning(t *testing.T) {
+	st := DetectEverything("")
+	if !st.Available {
+		t.Skip("Everything not running on test machine")
+	}
+	rules := FileSearchRules{
+		PriorityDirs: DefaultPriorityDirs(),
+		ExcludeNoise: true,
+	}
+	cases := []struct {
+		query      string
+		wantSubstr string
+	}{
+		{"quickjs", "quicksearch.js"},
+		{"envsetup", "EnvDock"},
+		{"edsetup", "EnvDock"},
+		{"shhook", "shellhook"},
+		{"buildwin", "build-windows"},
+		{"readmd", "README.md"},
+		{"pjson", "package.json"},
+		{"dockexe", "EnvDock"},
+	}
+	for _, tc := range cases {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		t0 := time.Now()
+		res, err := QueryEverythingWithRules(ctx, tc.query, 0, 25, "", rules)
+		elapsed := time.Since(t0)
+		cancel()
+		if err != nil {
+			t.Fatalf("QueryEverythingWithRules(%q) failed after %v: %v", tc.query, elapsed, err)
+		}
+		found := false
+		top3 := make([]string, 0, 3)
+		for i, it := range res.Items {
+			if i < 3 {
+				top3 = append(top3, it.Name)
+			}
+			if strings.Contains(strings.ToLower(it.Name), strings.ToLower(tc.wantSubstr)) {
+				found = true
+			}
+		}
+		t.Logf("live English fuzzy %-10q -> total=%-4d items=%-2d time=%-6v top3=%v", tc.query, res.Total, len(res.Items), elapsed.Round(time.Millisecond), top3)
+		if !found {
+			t.Errorf("live English fuzzy %q did not find expected %q in top %d items: %v", tc.query, tc.wantSubstr, len(res.Items), top3)
+		}
+	}
+}

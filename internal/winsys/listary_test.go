@@ -821,3 +821,132 @@ func TestLiveDialogDockGeometryAndAutoSync(t *testing.T) {
 	}
 	t.Logf("Dialog destroy -> ShellEventDialogInactive -> OK")
 }
+
+func TestIsDoubleCtrlHotkey(t *testing.T) {
+	for _, yes := range []string{"Double+Ctrl", "double+ctrl", "Ctrl+Ctrl", "Control+Control", "双击 Ctrl", "双击ctrl"} {
+		if !IsDoubleCtrlHotkey(yes) {
+			t.Fatalf("IsDoubleCtrlHotkey(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{"", "Alt+Space", "Ctrl+C", "Ctrl+Alt+D"} {
+		if IsDoubleCtrlHotkey(no) {
+			t.Fatalf("IsDoubleCtrlHotkey(%q) = true, want false", no)
+		}
+	}
+}
+
+func TestDoubleCtrlDetector(t *testing.T) {
+	t.Run("clean left ctrl double tap fires on second keyup", func(t *testing.T) {
+		var d doubleCtrlDetector
+		if d.onKey(true, vkLControl, 1000, false) {
+			t.Fatal("unexpected fire on first down")
+		}
+		if d.onKey(false, vkLControl, 1070, false) {
+			t.Fatal("unexpected fire on first up")
+		}
+		if d.onKey(true, vkLControl, 1220, false) {
+			t.Fatal("unexpected fire on second down")
+		}
+		if !d.onKey(false, vkLControl, 1290, false) {
+			t.Fatal("expected double-ctrl fire on second up")
+		}
+		// Immediate third tap within cooldown must NOT fire again.
+		if d.onKey(true, vkLControl, 1380, false) || d.onKey(false, vkLControl, 1440, false) {
+			t.Fatal("triple-tap within cooldown should not double-fire")
+		}
+	})
+
+	t.Run("clean right ctrl double tap fires", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkRControl, 500, false)
+		d.onKey(false, vkRControl, 560, false)
+		d.onKey(true, vkRControl, 700, false)
+		if !d.onKey(false, vkRControl, 760, false) {
+			t.Fatal("expected right ctrl double tap to fire")
+		}
+	})
+
+	t.Run("fast Ctrl+C then Ctrl+V never fires", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 100, false)
+		d.onKey(true, 'C', 120, false)
+		d.onKey(false, 'C', 140, false)
+		d.onKey(false, vkLControl, 160, false)
+		d.onKey(true, vkLControl, 220, false)
+		d.onKey(true, 'V', 240, false)
+		d.onKey(false, 'V', 260, false)
+		if d.onKey(false, vkLControl, 280, false) {
+			t.Fatal("Ctrl+C followed by Ctrl+V must not trigger double-ctrl")
+		}
+	})
+
+	t.Run("intervening letter cancels first tap", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 100, false)
+		d.onKey(false, vkLControl, 150, false)
+		d.onKey(true, 'A', 200, false)
+		d.onKey(false, 'A', 220, false)
+		d.onKey(true, vkLControl, 260, false)
+		if d.onKey(false, vkLControl, 310, false) {
+			t.Fatal("Ctrl, A, Ctrl must not trigger double-ctrl")
+		}
+	})
+
+	t.Run("long hold with key auto-repeat never fires", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 100, false)
+		d.onKey(true, vkLControl, 350, false) // auto-repeat
+		d.onKey(true, vkLControl, 500, false) // auto-repeat
+		d.onKey(false, vkLControl, 550, false)
+		d.onKey(true, vkLControl, 620, false)
+		if d.onKey(false, vkLControl, 680, false) {
+			t.Fatal("long hold followed by tap must not trigger double-ctrl")
+		}
+	})
+
+	t.Run("slow gap resets and third tap completes pair", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 100, false)
+		d.onKey(false, vkLControl, 150, false)
+		// Gap 500ms > 380ms: starts a fresh tap 1
+		d.onKey(true, vkLControl, 650, false)
+		if d.onKey(false, vkLControl, 700, false) {
+			t.Fatal("gap > 380ms should not fire")
+		}
+		// Next tap within 150ms completes the pair
+		d.onKey(true, vkLControl, 850, false)
+		if !d.onKey(false, vkLControl, 910, false) {
+			t.Fatal("expected fire after fresh pair")
+		}
+	})
+
+	t.Run("simultaneous L+R ctrl and otherDown (AltGr/Ctrl+Click) never fire", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 100, false)
+		d.onKey(true, vkRControl, 120, false)
+		d.onKey(false, vkRControl, 140, false)
+		d.onKey(false, vkLControl, 160, false)
+		d.onKey(true, vkLControl, 220, false)
+		if d.onKey(false, vkLControl, 260, false) {
+			t.Fatal("simultaneous L+R ctrl must not count as tap 1")
+		}
+
+		d.reset()
+		d.onKey(true, vkLControl, 1000, true) // Alt/Shift/Mouse held
+		d.onKey(false, vkLControl, 1050, false)
+		d.onKey(true, vkLControl, 1150, false)
+		if d.onKey(false, vkLControl, 1200, false) {
+			t.Fatal("tainted ctrl tap with otherDown must not trigger")
+		}
+	})
+
+	t.Run("uint32 tick wraparound fires cleanly", func(t *testing.T) {
+		var d doubleCtrlDetector
+		d.onKey(true, vkLControl, 0xFFFFFF90, false)
+		d.onKey(false, vkLControl, 0xFFFFFFC0, false)
+		d.onKey(true, vkLControl, 0x00000030, false)
+		if !d.onKey(false, vkLControl, 0x00000070, false) {
+			t.Fatal("expected double-ctrl across uint32 wraparound to fire")
+		}
+	})
+}

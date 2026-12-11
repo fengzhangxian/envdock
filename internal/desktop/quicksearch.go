@@ -265,6 +265,16 @@ func (s *Services) showQuickSearchOnMain() {
 
 func (s *Services) handleShellEvent(ev winsys.ShellEvent) {
 	switch ev.Kind {
+	case winsys.ShellEventDoubleCtrlQuick:
+		mygo.RunOnMain(func() {
+			s.toggleQuickSearchOnMain()
+		})
+	case winsys.ShellEventDoubleCtrlMain:
+		mygo.RunOnMain(func() {
+			if win := s.window.Load(); win != nil && !win.IsDestroyed() {
+				showWindow(win)
+			}
+		})
 	case winsys.ShellEventExplorerType:
 		// If the user types 2-3 letters quickly before quickWindow finishes
 		// taking focus, buffer chars while ExplorerFolderForHWND is still in

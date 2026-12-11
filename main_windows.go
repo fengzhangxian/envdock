@@ -154,6 +154,7 @@ func run(args []string) error {
 	e = desktop.Run(ui, desktop.Options{
 		InitialHotkey:               settings.Hotkey,
 		InitialQuickSearchHotkey:    settings.QuickSearchHotkey,
+		InitialQuickSearchHotkey2:   settings.QuickSearchHotkey2,
 		Services:                    platform,
 		MinimizeToTray:              settings.MinimizeToTray,
 		CloseToTray:                 settings.CloseToTray,

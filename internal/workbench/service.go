@@ -23,7 +23,8 @@ type Platform interface {
 	PickFolder(ctx context.Context, title string) (string, error)
 	SetHotkey(context.Context, string) error
 	SetQuickSearchHotkey(context.Context, string) error
-	SetHotkeys(ctx context.Context, mainHotkey, quickHotkey string) error
+	SetHotkeys(ctx context.Context, mainHotkey, quickHotkey, quickHotkey2 string) error
+	SetHotkeyRecording(bool)
 	QuickSearchHotkeyError() string
 	SetTrayBehavior(bool, bool)
 	SetShellAssistantOptions(quickSwitchEnabled, explorerTypeEnabled bool)
@@ -188,6 +189,15 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 			"everythingStatus":       winsys.DetectEverything(cfg.EverythingInstance),
 			"appCount":               s.cachedAppCount(),
 		}, nil
+	case "settings.hotkeyRecording":
+		p, err := decode[struct {
+			Active bool `json:"active"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		s.platform.SetHotkeyRecording(p.Active)
+		return done, nil
 	case "settings.save":
 		return s.saveSettings(ctx, raw)
 	case "mcp.list", "mcp.copy":

@@ -85,6 +85,7 @@ function normalizeFuzzyQuery(text) {
 const isASCIIAlphaNum = (ch) => /^[a-z0-9]$/i.test(ch);
 const isUpperASCII = (ch) => ch >= 'A' && ch <= 'Z';
 const isLowerASCII = (ch) => ch >= 'a' && ch <= 'z';
+const isDigitASCII = (ch) => ch >= '0' && ch <= '9';
 
 const MAX_PINYIN_CACHE_ENTRIES = 2000;
 const MAX_PINYIN_CACHE_TEXT_LEN = 256;
@@ -107,16 +108,19 @@ function formsOf(text) {
   const initialMap = [];
   const units = [];
   let hasPolyphone = false;
+  let hasHanzi = false;
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
     const prev = i > 0 ? chars[i - 1] : '';
+    const next = i + 1 < chars.length ? chars[i + 1] : '';
     const lowCh = ch.toLocaleLowerCase();
     for (let k = 0; k < lowCh.length; k++) plainMap.push(i);
     plain += lowCh;
 
     const readings = byChar.get(ch);
     if (readings && readings.length) {
+      hasHanzi = true;
       if (readings.length > 1) hasPolyphone = true;
       const primary = readings[0];
       const fzPrimary = normalizeFuzzySyllable(primary);
@@ -157,6 +161,8 @@ function formsOf(text) {
           i === 0
           || !isASCIIAlphaNum(prev)
           || (isUpperASCII(ch) && isLowerASCII(prev))
+          || (isUpperASCII(ch) && isUpperASCII(prev) && isLowerASCII(next))
+          || (isDigitASCII(ch) !== isDigitASCII(prev))
         );
         units.push({
           idx: i,
@@ -181,6 +187,7 @@ function formsOf(text) {
     initialMap,
     units,
     hasPolyphone,
+    hasHanzi,
   };
   if (canCache) {
     if (cache.size >= MAX_PINYIN_CACHE_ENTRIES) {
@@ -383,6 +390,149 @@ function matchSubsequenceFuzzy(forms, query, useFuzzy) {
   return best;
 }
 
+// matchEnglishFuzzy performs optimal O(m*n) subsequence DP matching for English
+// filenames and identifiers, requiring at least 3 consecutive matched characters
+// (e.g. "buildwin" -> "build-windows.ps1", "quickjs" -> "quicksearch.js",
+// "readmd" -> "README.md", "edsetup" -> "EnvDock-v0.3.4-windows-amd64-setup.exe").
+function matchEnglishFuzzy(forms, token) {
+  const m = token.length;
+  const plain = forms.plain;
+  const n = plain.length;
+  if (m < 4 || m > 32 || n === 0 || n > 180) return null;
+  if (!hasSubsequenceLetters(plain, token)) return null;
+
+  const chars = forms.chars;
+  const wordStart = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const idx = forms.plainMap[i];
+    const ch = chars[idx] || '';
+    const prev = idx > 0 ? chars[idx - 1] : '';
+    const next = idx + 1 < chars.length ? chars[idx + 1] : '';
+    if (
+      isASCIIAlphaNum(ch) && (
+        idx === 0
+        || !isASCIIAlphaNum(prev)
+        || (isUpperASCII(ch) && isLowerASCII(prev))
+        || (isUpperASCII(ch) && isUpperASCII(prev) && isLowerASCII(next))
+        || (isDigitASCII(ch) !== isDigitASCII(prev))
+      )
+    ) {
+      wordStart[i] = 1;
+    }
+  }
+
+  const NEG_INF = -1000000;
+  const dp = new Int32Array(m * n).fill(NEG_INF);
+  const parent = new Int32Array(m * n).fill(-1);
+  const charBonus = (i) => 6 + (i === 0 ? 16 : (wordStart[i] ? 12 : 0));
+
+  for (let i = 0; i < n; i++) {
+    if (plain[i] === token[0]) {
+      dp[i] = charBonus(i) - Math.min(10, Math.floor(i / 3));
+    }
+  }
+
+  for (let t = 1; t < m; t++) {
+    const row = t * n;
+    const prevRow = (t - 1) * n;
+    let bestGapScore = NEG_INF;
+    let bestGapIdx = -1;
+    for (let i = t; i < n; i++) {
+      if (i >= 2 && dp[prevRow + i - 2] > bestGapScore) {
+        bestGapScore = dp[prevRow + i - 2];
+        bestGapIdx = i - 2;
+      }
+      if (plain[i] !== token[t]) continue;
+      const cb = charBonus(i);
+      let best = NEG_INF;
+      let bestPrev = -1;
+      const prevContig = dp[prevRow + i - 1];
+      if (prevContig > NEG_INF / 2) {
+        let cand = prevContig + cb + 12;
+        if (wordStart[i - 1] || (t >= 2 && parent[prevRow + i - 1] === i - 2)) cand += 4;
+        best = cand;
+        bestPrev = i - 1;
+      }
+      if (bestGapScore > NEG_INF / 2) {
+        const gap = i - bestGapIdx - 1;
+        const gapPen = 4 + (gap > 8 ? Math.min(6, Math.floor((gap - 8) / 2)) : 0);
+        const cand = bestGapScore + cb - gapPen;
+        if (cand > best) {
+          best = cand;
+          bestPrev = bestGapIdx;
+        }
+      }
+      dp[row + i] = best;
+      parent[row + i] = bestPrev;
+    }
+  }
+
+  const lastRow = (m - 1) * n;
+  let endIdx = -1;
+  let bestEnd = NEG_INF;
+  for (let i = m - 1; i < n; i++) {
+    if (dp[lastRow + i] > bestEnd) {
+      bestEnd = dp[lastRow + i];
+      endIdx = i;
+    }
+  }
+  if (endIdx < 0 || bestEnd <= NEG_INF / 2) return null;
+
+  const pos = new Array(m);
+  let cur = endIdx;
+  for (let t = m - 1; t >= 0; t--) {
+    if (cur < 0) return null;
+    pos[t] = cur;
+    cur = parent[t * n + cur];
+  }
+
+  const span = pos[m - 1] - pos[0] + 1;
+  let gaps = 0;
+  let consec = 0;
+  let boundaries = 0;
+  let maxRun = 1;
+  let curRun = 1;
+  let curRunStart = 0;
+  let runsGe3 = 0;
+  let singletons = 0;
+  let nonBoundarySingletons = 0;
+  const finishRun = () => {
+    if (curRun >= 3) runsGe3++;
+    else if (curRun === 1) {
+      singletons++;
+      if (!wordStart[pos[curRunStart]]) nonBoundarySingletons++;
+    }
+  };
+  for (let k = 0; k < m; k++) {
+    if (wordStart[pos[k]]) boundaries++;
+    if (k > 0) {
+      if (pos[k] === pos[k - 1] + 1) {
+        consec++;
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        finishRun();
+        gaps++;
+        curRun = 1;
+        curRunStart = k;
+      }
+    }
+  }
+  finishRun();
+
+  if (maxRun < 3) return null;
+  if (nonBoundarySingletons > 0 || singletons > 2) return null;
+  if (span > m * 7 + 14 && boundaries < 2) return null;
+
+  const startBonus = pos[0] === 0 ? 12 : (wordStart[pos[0]] ? 6 : -Math.min(8, Math.floor(pos[0] / 3)));
+  const score = Math.max(22, Math.min(68, 16 + startBonus + boundaries * 4 + consec * 3 + runsGe3 * 6 - singletons * 6 - gaps * 5 - Math.min(14, Math.floor((span - m) / 2))));
+  const ranges = mergeRanges(pos.map((p) => {
+    const ci = forms.plainMap[p];
+    return [ci, ci + 1];
+  }));
+  return { matched: true, score, ranges };
+}
+
 function matchSingleToken(forms, token) {
   const plainIdx = forms.plain.indexOf(token);
   if (plainIdx >= 0) {
@@ -394,47 +544,56 @@ function matchSingleToken(forms, token) {
   if (hasCJK(token)) {
     return { matched: false, score: 0, ranges: [] };
   }
-  const fullIdx = forms.full.indexOf(token);
-  if (fullIdx >= 0) {
-    const startChar = forms.fullMap[fullIdx];
-    const endChar = forms.fullMap[Math.min(forms.fullMap.length - 1, fullIdx + token.length - 1)] + 1;
-    return { matched: true, score: fullIdx === 0 ? 68 : 58, ranges: [[startChar, endChar]] };
-  }
-  const initIdx = forms.initials.indexOf(token);
-  if (initIdx >= 0) {
-    const startChar = forms.initialMap[initIdx];
-    const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, initIdx + token.length - 1)] + 1;
-    return { matched: true, score: initIdx === 0 ? 64 : 54, ranges: [[startChar, endChar]] };
-  }
-  // Contiguous syllable/mixed/polyphone match (e.g. "zhoub" -> "周报", "chongqi" -> "重启")
-  const mixedExact = matchSyllableContiguous(forms.units, token, false);
-  if (mixedExact) return mixedExact;
-
-  const fuzzyToken = normalizeFuzzyQuery(token);
-  if (fuzzyToken) {
-    const fzFullIdx = forms.fullFuzzy.indexOf(fuzzyToken);
-    if (fzFullIdx >= 0) {
-      const startChar = forms.fuzzyMap[fzFullIdx];
-      const endChar = forms.fuzzyMap[Math.min(forms.fuzzyMap.length - 1, fzFullIdx + fuzzyToken.length - 1)] + 1;
-      return { matched: true, score: 46, ranges: [[startChar, endChar]] };
+  if (forms.hasHanzi) {
+    const fullIdx = forms.full.indexOf(token);
+    if (fullIdx >= 0) {
+      const startChar = forms.fullMap[fullIdx];
+      const endChar = forms.fullMap[Math.min(forms.fullMap.length - 1, fullIdx + token.length - 1)] + 1;
+      return { matched: true, score: fullIdx === 0 ? 68 : 58, ranges: [[startChar, endChar]] };
     }
-    const fzInitIdx = forms.initialsFuzzy.indexOf(fuzzyToken);
-    if (fzInitIdx >= 0) {
-      const startChar = forms.initialMap[fzInitIdx];
-      const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, fzInitIdx + fuzzyToken.length - 1)] + 1;
-      return { matched: true, score: 42, ranges: [[startChar, endChar]] };
+    const initIdx = forms.initials.indexOf(token);
+    if (initIdx >= 0) {
+      const startChar = forms.initialMap[initIdx];
+      const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, initIdx + token.length - 1)] + 1;
+      return { matched: true, score: initIdx === 0 ? 64 : 54, ranges: [[startChar, endChar]] };
     }
-    const mixedFuzzy = matchSyllableContiguous(forms.units, fuzzyToken, true);
-    if (mixedFuzzy) return mixedFuzzy;
+    // Contiguous syllable/mixed/polyphone match (e.g. "zhoub" -> "周报", "chongqi" -> "重启")
+    const mixedExact = matchSyllableContiguous(forms.units, token, false);
+    if (mixedExact) return mixedExact;
+
+    const fuzzyToken = normalizeFuzzyQuery(token);
+    if (fuzzyToken) {
+      const fzFullIdx = forms.fullFuzzy.indexOf(fuzzyToken);
+      if (fzFullIdx >= 0) {
+        const startChar = forms.fuzzyMap[fzFullIdx];
+        const endChar = forms.fuzzyMap[Math.min(forms.fuzzyMap.length - 1, fzFullIdx + fuzzyToken.length - 1)] + 1;
+        return { matched: true, score: 46, ranges: [[startChar, endChar]] };
+      }
+      const fzInitIdx = forms.initialsFuzzy.indexOf(fuzzyToken);
+      if (fzInitIdx >= 0) {
+        const startChar = forms.initialMap[fzInitIdx];
+        const endChar = forms.initialMap[Math.min(forms.initialMap.length - 1, fzInitIdx + fuzzyToken.length - 1)] + 1;
+        return { matched: true, score: 42, ranges: [[startChar, endChar]] };
+      }
+      const mixedFuzzy = matchSyllableContiguous(forms.units, fuzzyToken, true);
+      if (mixedFuzzy) return mixedFuzzy;
+    }
+
+    // Non-contiguous subsequence fuzzy match for mixed/Hanzi strings (e.g. "wxkfgj" -> "微信开发者工具")
+    const subExact = matchSubsequenceFuzzy(forms, token, false);
+    if (subExact) return subExact;
+    if (fuzzyToken && fuzzyToken !== token) {
+      const subFuzzy = matchSubsequenceFuzzy(forms, fuzzyToken, true);
+      if (subFuzzy) return subFuzzy;
+    }
   }
 
-  // Non-contiguous subsequence fuzzy match (e.g. "wxkfgj" -> "微信开发者工具", "vsc" -> "Visual Studio Code")
-  const subExact = matchSubsequenceFuzzy(forms, token, false);
-  if (subExact) return subExact;
-  if (fuzzyToken && fuzzyToken !== token) {
-    const subFuzzy = matchSubsequenceFuzzy(forms, fuzzyToken, true);
-    if (subFuzzy) return subFuzzy;
-  }
+  // English / ASCII optimal subsequence fuzzy match (handles both pure English
+  // filenames like "qsjs" -> "quicksearch.js", "rdme" -> "README.md", "cfg" -> "config.json"
+  // and mixed filenames with English parts).
+  const engFuzzy = matchEnglishFuzzy(forms, token);
+  if (engFuzzy) return engFuzzy;
+
   return { matched: false, score: 0, ranges: [] };
 }
 

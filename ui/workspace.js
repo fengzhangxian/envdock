@@ -1136,35 +1136,108 @@ function formatRecordedShortcut(event) {
   return { mods, key };
 }
 
-function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', help = '', runtimeError = '', conflictInputName = '', conflictLabel = '另一组快捷键' } = {}) {
+function isDoubleCtrlValue(val) {
+  const s = String(val || '').trim().toLowerCase();
+  return s === 'double+ctrl' || s === 'double+control' || s === 'ctrl+ctrl' || s === 'control+control' || s === '双击 ctrl' || s === '双击ctrl';
+}
+
+function formatHotkeyDisplay(val, emptyText = '已禁用') {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return emptyText;
+  if (isDoubleCtrlValue(trimmed)) return '双击 Ctrl';
+  return trimmed;
+}
+
+function canonicalHotkeyJS(val) {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return '';
+  if (isDoubleCtrlValue(trimmed)) return 'double+ctrl';
+  const parts = trimmed.split('+').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (parts.length < 2) return trimmed.toLowerCase();
+  const mods = new Set();
+  let key = '';
+  for (const part of parts) {
+    if (part === 'ctrl' || part === 'control' || part === 'commandorcontrol' || part === 'cmdorctrl') mods.add('ctrl');
+    else if (part === 'alt' || part === 'option') mods.add('alt');
+    else if (part === 'shift') mods.add('shift');
+    else if (part === 'super' || part === 'meta' || part === 'win' || part === 'cmd' || part === 'command') mods.add('super');
+    else key = part;
+  }
+  return [...[...mods].sort(), key].join('+');
+}
+
+function hotkeyRecorderSlot(name, initialValue, {
+  slotLabel = '',
+  defaultValue = '',
+  emptyText = '已禁用',
+  conflictChecks = [],
+  onStatus = null,
+  ctx = null,
+} = {}) {
   const hiddenInput = h('input', { type: 'hidden', name, value: initialValue || '' });
-  const display = h('span', { className: 'hotkey-value mono' }, initialValue || '已禁用');
-  const tip = h('small', { className: 'muted' }, '点击后按组合键');
-  const status = h('small', { className: runtimeError ? 'hotkey-hint error' : 'hotkey-hint muted' }, runtimeError || help);
+  const display = h('span', { className: 'hotkey-value mono' }, formatHotkeyDisplay(initialValue, emptyText));
+  const idleTip = '点击录制（支持双击 Ctrl）';
+  const tip = h('small', { className: 'muted' }, idleTip);
   let recording = false;
+  let ctrlHeld = false;
+  let ctrlTainted = false;
+  let ctrlDownAt = 0;
+  let lastCtrlUpAt = 0;
+
+  const notifyRecording = (active) => {
+    if (ctx) void ctx.call('settings.hotkeyRecording', { active }).catch(() => {});
+  };
+
+  const resetCtrlTap = () => {
+    ctrlHeld = false;
+    ctrlTainted = false;
+    ctrlDownAt = 0;
+    lastCtrlUpAt = 0;
+  };
 
   const setValue = (val, message = '', isError = false) => {
     hiddenInput.value = val;
-    display.textContent = val || '已禁用';
-    status.textContent = message || help;
-    status.className = isError ? 'hotkey-hint error' : 'hotkey-hint muted';
+    display.textContent = formatHotkeyDisplay(val, emptyText);
+    if (onStatus) onStatus(message, isError);
     hiddenInput.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
   const stopRecording = () => {
+    const wasRecording = recording;
     recording = false;
+    resetCtrlTap();
     recorder.classList.remove('recording');
-    tip.textContent = '点击后按组合键';
+    tip.textContent = idleTip;
+    if (wasRecording) notifyRecording(false);
+  };
+
+  const checkConflict = (candidate) => {
+    const canon = canonicalHotkeyJS(candidate);
+    if (!canon) return null;
+    const form = recorder.closest('form');
+    for (const item of conflictChecks) {
+      const otherRaw = form?.elements.namedItem(item.name)?.value?.trim();
+      if (otherRaw && canonicalHotkeyJS(otherRaw) === canon) {
+        return { label: item.label, display: formatHotkeyDisplay(otherRaw, emptyText) };
+      }
+    }
+    return null;
   };
 
   const recorder = h('button', {
     type: 'button',
     className: 'hotkey-recorder-btn',
     onClick: () => {
-      recording = !recording;
-      recorder.classList.toggle('recording', recording);
-      tip.textContent = recording ? '请直接按下组合键…' : '点击后按组合键';
-      if (recording) recorder.focus();
+      if (recording) {
+        stopRecording();
+        return;
+      }
+      recording = true;
+      resetCtrlTap();
+      recorder.classList.add('recording');
+      tip.textContent = '按组合键或双击 Ctrl…';
+      notifyRecording(true);
+      recorder.focus();
     },
     onBlur: () => { if (recording) stopRecording(); },
     onKeydown: (event) => {
@@ -1175,36 +1248,118 @@ function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', hel
         stopRecording();
         return;
       }
+      if (event.key === 'Control') {
+        if (event.repeat) return;
+        if (event.altKey || event.shiftKey || event.metaKey) {
+          ctrlTainted = true;
+          lastCtrlUpAt = 0;
+          return;
+        }
+        const now = performance.now();
+        ctrlHeld = true;
+        ctrlTainted = false;
+        ctrlDownAt = now;
+        if (lastCtrlUpAt > 0 && now - lastCtrlUpAt <= 450) {
+          tip.textContent = '松开完成 双击 Ctrl';
+        } else {
+          tip.textContent = '再按一次 Ctrl 或加其他键…';
+        }
+        return;
+      }
+      ctrlTainted = true;
+      lastCtrlUpAt = 0;
       const { mods, key } = formatRecordedShortcut(event);
       if (!key) return;
       if (!mods.length) {
-        status.textContent = '快捷键必须包含至少一个修饰键（如 Alt / Ctrl / Shift）。';
-        status.className = 'hotkey-hint error';
+        if (onStatus) onStatus('快捷键必须包含修饰键（如 Alt / Ctrl / Shift），或双击 Ctrl。', true);
         return;
       }
       const combo = [...mods, key].join('+');
-      const form = recorder.closest('form');
-      const other = conflictInputName && form?.elements.namedItem(conflictInputName)?.value?.trim();
-      if (other && other.toLowerCase() === combo.toLowerCase()) {
-        status.textContent = `不能与${conflictLabel}（${other}）重复，请换一组快捷键。`;
-        status.className = 'hotkey-hint error';
+      const conflict = checkConflict(combo);
+      if (conflict) {
+        if (onStatus) onStatus(`不能与${conflict.label}（${conflict.display}）重复，请换一组快捷键。`, true);
         return;
       }
       stopRecording();
       setValue(combo, `已录制 ${combo}，点击下方「保存设置」生效。`);
     },
+    onKeyup: (event) => {
+      if (!recording || event.key !== 'Control') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!ctrlHeld) return;
+      const now = performance.now();
+      const heldMs = now - ctrlDownAt;
+      ctrlHeld = false;
+      if (ctrlTainted || heldMs > 380) {
+        ctrlTainted = false;
+        lastCtrlUpAt = 0;
+        tip.textContent = '按组合键或双击 Ctrl…';
+        return;
+      }
+      if (lastCtrlUpAt > 0 && now - lastCtrlUpAt <= 450) {
+        lastCtrlUpAt = 0;
+        const conflict = checkConflict('Double+Ctrl');
+        if (conflict) {
+          if (onStatus) onStatus(`不能与${conflict.label}（${conflict.display}）重复，请换一组快捷键。`, true);
+          tip.textContent = '按组合键或双击 Ctrl…';
+          return;
+        }
+        stopRecording();
+        setValue('Double+Ctrl', '已录制 双击 Ctrl，点击下方「保存设置」生效。');
+        return;
+      }
+      lastCtrlUpAt = now;
+      tip.textContent = '再按一次 Ctrl 确认双击';
+    },
   }, display, tip);
 
-  const controls = h('div', { className: 'hotkey-recorder-row' },
+  return h('div', { className: 'hotkey-recorder-row' },
+    hiddenInput,
+    slotLabel ? h('span', { className: 'hotkey-slot-label muted' }, slotLabel) : null,
     recorder,
-    defaultValue ? button('恢复默认', () => { stopRecording(); setValue(defaultValue, `已恢复默认 ${defaultValue}，点击「保存设置」生效。`); }) : null,
-    button('禁用', () => { stopRecording(); setValue('', '已禁用快捷键，点击「保存设置」生效。'); }),
+    defaultValue ? button('恢复默认', () => {
+      stopRecording();
+      const conflict = checkConflict(defaultValue);
+      if (conflict) {
+        if (onStatus) onStatus(`不能与${conflict.label}（${conflict.display}）重复，请先修改另一组快捷键。`, true);
+        return;
+      }
+      setValue(defaultValue, `已恢复默认 ${formatHotkeyDisplay(defaultValue)}，点击「保存设置」生效。`);
+    }) : null,
+    button(emptyText === '未设置' ? '清空' : '禁用', () => { stopRecording(); setValue('', `已清空${slotLabel || '快捷键'}，点击「保存设置」生效。`); }),
   );
+}
 
+function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', help = '', runtimeError = '', conflictChecks = [], ctx = null } = {}) {
+  const status = h('small', { className: runtimeError ? 'hotkey-hint error' : 'hotkey-hint muted' }, runtimeError || help);
+  const onStatus = (message, isError) => {
+    status.textContent = message || help;
+    status.className = isError ? 'hotkey-hint error' : 'hotkey-hint muted';
+  };
   return h('div', { className: 'field full hotkey-field' },
     h('label', {}, label),
-    hiddenInput,
-    controls,
+    hotkeyRecorderSlot(name, initialValue, { defaultValue, conflictChecks, onStatus, ctx }),
+    status,
+  );
+}
+
+function dualHotkeyRecorderField(label, slots, { help = '', runtimeError = '', ctx = null } = {}) {
+  const status = h('small', { className: runtimeError ? 'hotkey-hint error' : 'hotkey-hint muted' }, runtimeError || help);
+  const onStatus = (message, isError) => {
+    status.textContent = message || help;
+    status.className = isError ? 'hotkey-hint error' : 'hotkey-hint muted';
+  };
+  return h('div', { className: 'field full hotkey-field' },
+    h('label', {}, label),
+    h('div', { className: 'hotkey-slot-list' }, slots.map((slot) => hotkeyRecorderSlot(slot.name, slot.value, {
+      slotLabel: slot.slotLabel,
+      defaultValue: slot.defaultValue || '',
+      emptyText: slot.emptyText || '未设置',
+      conflictChecks: slot.conflictChecks || [],
+      onStatus,
+      ctx,
+    }))),
     status,
   );
 }
@@ -1341,15 +1496,38 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     ),
     hotkeyRecorderField('hotkey', '打开主窗口快捷键', settings.hotkey, {
       help: '留空或禁用时不注册主窗口快捷键。',
-      conflictInputName: 'quickSearchHotkey',
-      conflictLabel: '快速搜索快捷键',
+      conflictChecks: [
+        { name: 'quickSearchHotkey', label: '快速搜索快捷键 1' },
+        { name: 'quickSearchHotkey2', label: '快速搜索快捷键 2' },
+      ],
+      ctx,
     }),
-    hotkeyRecorderField('quickSearchHotkey', '快速搜索工具条快捷键', settings.quickSearchHotkey, {
-      defaultValue: 'Alt+Space',
-      help: '默认 Alt+Space；如与 Listary 等软件冲突，点击上方录制框按新组合键即可替换。',
+    dualHotkeyRecorderField('快速搜索工具条快捷键', [
+      {
+        name: 'quickSearchHotkey',
+        slotLabel: '快捷键 1',
+        value: settings.quickSearchHotkey,
+        defaultValue: 'Alt+Space',
+        emptyText: '未设置',
+        conflictChecks: [
+          { name: 'hotkey', label: '主窗口快捷键' },
+          { name: 'quickSearchHotkey2', label: '快速搜索快捷键 2' },
+        ],
+      },
+      {
+        name: 'quickSearchHotkey2',
+        slotLabel: '快捷键 2',
+        value: settings.quickSearchHotkey2,
+        emptyText: '未设置',
+        conflictChecks: [
+          { name: 'hotkey', label: '主窗口快捷键' },
+          { name: 'quickSearchHotkey', label: '快速搜索快捷键 1' },
+        ],
+      },
+    ], {
+      help: '支持同时启用两组快捷键，可录制组合键或双击 Ctrl。',
       runtimeError: runtime.quickSearchHotkeyError || '',
-      conflictInputName: 'hotkey',
-      conflictLabel: '主窗口快捷键',
+      ctx,
     })),
   group('快速搜索扩展',
     h('div', { className: 'settings-toggles full' },
@@ -1379,7 +1557,7 @@ async function settingsView(ctx) {
   ]);
   if (ctx.active()) applyAppearance(settings);
   const arrayKeys = new Set(['fileSearchPriorityDirs', 'fileSearchExcludeDirs']);
-  const allKeys = ['theme', 'glass', 'glassTransparency', 'font', 'hotkey', 'quickSearchHotkey', 'fontSize', 'lineHeight',
+  const allKeys = ['theme', 'glass', 'glassTransparency', 'font', 'hotkey', 'quickSearchHotkey', 'quickSearchHotkey2', 'fontSize', 'lineHeight',
     'auditRetentionDays', 'auditMaxEntries', 'autostart', 'minimizeToTray', 'closeToTray',
     'quickSearchAppsEnabled', 'quickSearchFilesEnabled', 'everythingInstance',
     'explorerTypeToSearchEnabled', 'quickSwitchEnabled', 'fileSearchExcludeNoise',

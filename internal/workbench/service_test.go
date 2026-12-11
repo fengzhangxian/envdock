@@ -78,17 +78,19 @@ func TestCallRecoversHandlerPanic(t *testing.T) {
 }
 
 type fakePlatform struct {
-	clipboard, path          string
-	hotkey, quickHotkey      string
-	hotkeyErr                error
-	quickHotkeyErr           error
-	quickHotkeyErrText       string
-	quickHidden              bool
-	quickW, quickH           int
-	openedPage, openedQ      string
-	openedScope              string
-	settingsNotified         int
-	setHotkeysCalls          int
+	clipboard, path               string
+	hotkey, quickHotkey           string
+	quickHotkey2                  string
+	hotkeyRecording               bool
+	hotkeyErr                     error
+	quickHotkeyErr                error
+	quickHotkeyErrText            string
+	quickHidden                   bool
+	quickW, quickH                int
+	openedPage, openedQ           string
+	openedScope                   string
+	settingsNotified              int
+	setHotkeysCalls               int
 }
 
 func (p *fakePlatform) WriteClipboard(_ context.Context, s string) error { p.clipboard = s; return nil }
@@ -114,7 +116,7 @@ func (p *fakePlatform) SetQuickSearchHotkey(_ context.Context, h string) error {
 	p.quickHotkey = h
 	return nil
 }
-func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH string) error {
+func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH, quickH2 string) error {
 	p.setHotkeysCalls++
 	if p.hotkeyErr != nil {
 		return p.hotkeyErr
@@ -124,9 +126,11 @@ func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH string) error
 	}
 	p.hotkey = mainH
 	p.quickHotkey = quickH
+	p.quickHotkey2 = quickH2
 	p.quickHotkeyErrText = ""
 	return nil
 }
+func (p *fakePlatform) SetHotkeyRecording(active bool) { p.hotkeyRecording = active }
 func (p *fakePlatform) QuickSearchHotkeyError() string            { return p.quickHotkeyErrText }
 func (p *fakePlatform) SetTrayBehavior(bool, bool)                {}
 func (p *fakePlatform) SetShellAssistantOptions(bool, bool)       {}

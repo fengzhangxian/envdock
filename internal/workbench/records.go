@@ -66,6 +66,7 @@ type Settings struct {
 	Autostart          bool    `json:"autostart"`
 	Hotkey             string  `json:"hotkey"`
 	QuickSearchHotkey  string  `json:"quickSearchHotkey"`
+	QuickSearchHotkey2 string  `json:"quickSearchHotkey2"`
 	MinimizeToTray     bool    `json:"minimizeToTray"`
 	CloseToTray        bool    `json:"closeToTray"`
 	AuditRetentionDays          int     `json:"auditRetentionDays"`

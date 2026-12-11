@@ -655,7 +655,7 @@ tbody tr:hover, tbody tr:focus-within { background: var(--hover); }
 .setting-grid > .field-short { flex-basis: 8rem; }
 .setting-grid > .field.field-wide { flex: 1 1 24rem; max-inline-size: 46rem; }
 .setting-grid > .field.full { flex: 1 1 100%; max-inline-size: 46rem; }
-.setting-grid > .field.hotkey-field { max-inline-size: 36rem; }
+.setting-grid > .field.hotkey-field { max-inline-size: 44rem; }
 .theme-options { display: grid; flex: 1 1 100%; gap: .75rem; }
 .theme-group { display: grid; gap: .42rem; }
 .theme-group-title { font-size: .8rem; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
@@ -906,7 +906,9 @@ dialog[data-size="confirm"] .dialog-resize { display: none; }
 .kv-rows { display: grid; gap: .5rem; }
 .kv-row { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(9rem, 1.7fr) auto auto; gap: .5rem; align-items: center; }
 .kv-row .check { min-height: auto; font-weight: 400; white-space: nowrap; }
-.hotkey-field { flex: 1 1 100%; max-inline-size: 36rem; }
+.hotkey-field { flex: 1 1 100%; max-inline-size: 44rem; }
+.hotkey-slot-list { display: grid; gap: .5rem; }
+.hotkey-slot-label { flex: 0 0 4.6rem; font-size: .85rem; }
 .hotkey-recorder-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .hotkey-recorder-btn { flex: 1 1 14rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 2.75rem; padding: .45rem .85rem; text-align: left; }
 .hotkey-recorder-btn.recording { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent); }

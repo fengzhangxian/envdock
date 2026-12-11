@@ -41,6 +41,7 @@ type Services struct {
 	quickResizeSeq       uint64       // only accessed on MyGo's UI thread
 	hotkey               string       // only accessed on MyGo's UI thread
 	quickHotkey          string       // only accessed on MyGo's UI thread
+	quickHotkey2         string       // only accessed on MyGo's UI thread
 	explorerOpenMu       sync.Mutex
 	explorerOpenHWND     uintptr
 	explorerOpenAt       time.Time
@@ -164,6 +165,14 @@ func (s *Services) SetShellAssistantOptions(quickSwitchEnabled, explorerTypeEnab
 	}
 }
 
+// SetHotkeyRecording temporarily suppresses global double-Ctrl firing while
+// the user is actively recording a shortcut in the Settings UI.
+func (s *Services) SetHotkeyRecording(active bool) {
+	if w := s.shellWatcher.Load(); w != nil {
+		w.SetHotkeyRecording(active)
+	}
+}
+
 // LastExplorerHWND returns the most recently focused File Explorer window HWND.
 func (s *Services) LastExplorerHWND() uintptr {
 	if w := s.shellWatcher.Load(); w != nil {
@@ -191,6 +200,128 @@ func (s *Services) beginDialog(ctx context.Context) (*mygo.Window, error) {
 	return win, nil
 }
 
+type hotkeyKind uint8
+
+const (
+	hotkeyKindMain hotkeyKind = iota + 1
+	hotkeyKindQuick
+)
+
+type osHotkeyEntry struct {
+	raw  string
+	kind hotkeyKind
+}
+
+func isOSHotkey(hk string) bool {
+	return hk != "" && !winsys.IsDoubleCtrlHotkey(hk)
+}
+
+func (s *Services) syncDoubleCtrlTargetOnMain() {
+	w := s.shellWatcher.Load()
+	if w == nil {
+		return
+	}
+	switch {
+	case winsys.IsDoubleCtrlHotkey(s.hotkey):
+		w.SetDoubleCtrlTarget(winsys.DoubleCtrlMain)
+	case winsys.IsDoubleCtrlHotkey(s.quickHotkey) || winsys.IsDoubleCtrlHotkey(s.quickHotkey2):
+		w.SetDoubleCtrlTarget(winsys.DoubleCtrlQuick)
+	default:
+		w.SetDoubleCtrlTarget(winsys.DoubleCtrlNone)
+	}
+}
+
+func (s *Services) clearAllHotkeysOnMain() {
+	for _, hk := range []string{s.hotkey, s.quickHotkey, s.quickHotkey2} {
+		if isOSHotkey(hk) {
+			mygo.GlobalShortcut.Unregister(hk)
+		}
+	}
+	s.hotkey = ""
+	s.quickHotkey = ""
+	s.quickHotkey2 = ""
+	s.syncDoubleCtrlTargetOnMain()
+}
+
+// applyHotkeysOnMain atomically reconciles main + dual quick-search shortcuts
+// (both OS-registered combinations and low-level Double+Ctrl) with full rollback.
+func (s *Services) applyHotkeysOnMain(mainHK, quick1HK, quick2HK string, win *mygo.Window) error {
+	mainHK = strings.TrimSpace(mainHK)
+	quick1HK = strings.TrimSpace(quick1HK)
+	quick2HK = strings.TrimSpace(quick2HK)
+
+	callbackFor := func(k hotkeyKind) func() {
+		if k == hotkeyKindMain {
+			return func() {
+				if win != nil && !win.IsDestroyed() {
+					showWindow(win)
+				}
+			}
+		}
+		return func() { s.toggleQuickSearchOnMain() }
+	}
+
+	buildMap := func(m, q1, q2 string) map[string]osHotkeyEntry {
+		out := make(map[string]osHotkeyEntry, 3)
+		if isOSHotkey(m) {
+			out[strings.ToLower(m)] = osHotkeyEntry{raw: m, kind: hotkeyKindMain}
+		}
+		if isOSHotkey(q1) {
+			out[strings.ToLower(q1)] = osHotkeyEntry{raw: q1, kind: hotkeyKindQuick}
+		}
+		if isOSHotkey(q2) {
+			out[strings.ToLower(q2)] = osHotkeyEntry{raw: q2, kind: hotkeyKindQuick}
+		}
+		return out
+	}
+
+	oldMap := buildMap(s.hotkey, s.quickHotkey, s.quickHotkey2)
+	newMap := buildMap(mainHK, quick1HK, quick2HK)
+
+	// Pre-unregister any OS key that is changing ownership between main and quick search.
+	var swapped []osHotkeyEntry
+	for k, oldItem := range oldMap {
+		if newItem, exists := newMap[k]; exists && newItem.kind != oldItem.kind {
+			mygo.GlobalShortcut.Unregister(oldItem.raw)
+			swapped = append(swapped, oldItem)
+		}
+	}
+
+	var registered []string
+	for k, newItem := range newMap {
+		oldItem, existed := oldMap[k]
+		if existed && oldItem.kind == newItem.kind {
+			continue
+		}
+		if err := mygo.GlobalShortcut.Register(newItem.raw, callbackFor(newItem.kind)); err != nil {
+			for _, reg := range registered {
+				mygo.GlobalShortcut.Unregister(reg)
+			}
+			for _, sw := range swapped {
+				_ = mygo.GlobalShortcut.Register(sw.raw, callbackFor(sw.kind))
+			}
+			if newItem.kind == hotkeyKindMain {
+				return fmt.Errorf("快捷键「%s」注册失败，可能已被其他程序占用：%w", newItem.raw, err)
+			}
+			return fmt.Errorf("快速搜索快捷键「%s」注册失败，可能已被其他程序占用（如 Listary / PowerToys / uTools），请在设置中更换", newItem.raw)
+		}
+		registered = append(registered, newItem.raw)
+	}
+
+	// Unregister old OS keys that are no longer needed.
+	for k, oldItem := range oldMap {
+		if _, keep := newMap[k]; !keep {
+			mygo.GlobalShortcut.Unregister(oldItem.raw)
+		}
+	}
+
+	s.hotkey = mainHK
+	s.quickHotkey = quick1HK
+	s.quickHotkey2 = quick2HK
+	s.syncDoubleCtrlTargetOnMain()
+	return nil
+}
+
 // SetHotkey registers the new shortcut before giving up the old registration.
 // An empty string disables the shortcut.
 func (s *Services) SetHotkey(ctx context.Context, hotkey string) error {
@@ -203,50 +334,32 @@ func (s *Services) SetHotkey(ctx context.Context, hotkey string) error {
 		var win *mygo.Window
 		win, err = s.liveWindow(ctx)
 		if err == nil {
-			err = s.replaceHotkey(hotkey, func() { showWindow(win) })
+			err = s.applyHotkeysOnMain(hotkey, s.quickHotkey, s.quickHotkey2, win)
 		}
 	})
 	return err
 }
 
-func (s *Services) replaceHotkey(hotkey string, show func()) error {
-	if hotkey == s.hotkey {
-		return nil
-	}
-	if hotkey != "" {
-		if err := mygo.GlobalShortcut.Register(hotkey, show); err != nil {
-			return fmt.Errorf("快捷键「%s」注册失败，可能已被其他程序占用：%w", hotkey, err)
-		}
-	}
-	if s.hotkey != "" {
-		mygo.GlobalShortcut.Unregister(s.hotkey)
-	}
-	s.hotkey = hotkey
-	return nil
-}
-
-// SetQuickSearchHotkey registers the global shortcut that toggles the quick
-// search bar. An empty string disables the shortcut. Only updates the startup
-// error banner when no quick search hotkey remains registered.
+// SetQuickSearchHotkey registers the primary global shortcut that toggles the quick
+// search bar, keeping the secondary slot untouched.
 func (s *Services) SetQuickSearchHotkey(ctx context.Context, hotkey string) error {
 	if _, err := s.liveWindow(ctx); err != nil {
 		return err
 	}
 	hotkey = strings.TrimSpace(hotkey)
 	err := errNotRunning
-	var activeAfter string
+	var hasActiveQuick bool
 	mygo.RunOnMain(func() {
-		if _, liveErr := s.liveWindow(ctx); liveErr != nil {
+		win, liveErr := s.liveWindow(ctx)
+		if liveErr != nil {
 			err = liveErr
 			return
 		}
-		err = s.replaceQuickHotkey(hotkey, func() { s.toggleQuickSearchOnMain() })
-		activeAfter = s.quickHotkey
+		err = s.applyHotkeysOnMain(s.hotkey, hotkey, s.quickHotkey2, win)
+		hasActiveQuick = s.quickHotkey != "" || s.quickHotkey2 != ""
 	})
 	if err != nil {
-		// 仅当目标热键非空且当前没有任何快速搜索热键实际生效（如启动时默认热键被占）才展示冲突提示，
-		// 避免用户试探一个被占用的新热键失败后污染仍正常工作的旧热键状态。
-		if activeAfter == "" && hotkey != "" {
+		if !hasActiveQuick && hotkey != "" {
 			s.quickHotkeyErr.Store(err.Error())
 		}
 	} else {
@@ -255,67 +368,62 @@ func (s *Services) SetQuickSearchHotkey(ctx context.Context, hotkey string) erro
 	return err
 }
 
-// SetHotkeys atomically updates both main and quick-search hotkeys on the UI
-// thread, allowing swapping shortcuts between the two without self-conflict.
-func (s *Services) SetHotkeys(ctx context.Context, mainHotkey, quickHotkey string) error {
+// SetQuickSearchHotkeys registers both quick-search hotkey slots at startup.
+// Each slot is attempted independently so a conflict on one slot does not block
+// the other slot (such as Double+Ctrl) from activating.
+func (s *Services) SetQuickSearchHotkeys(ctx context.Context, hotkey1, hotkey2 string) error {
 	if _, err := s.liveWindow(ctx); err != nil {
 		return err
 	}
-	mainHotkey = strings.TrimSpace(mainHotkey)
-	quickHotkey = strings.TrimSpace(quickHotkey)
+	hotkey1 = strings.TrimSpace(hotkey1)
+	hotkey2 = strings.TrimSpace(hotkey2)
 	err := errNotRunning
-	var activeQuickAfter string
 	mygo.RunOnMain(func() {
 		win, liveErr := s.liveWindow(ctx)
 		if liveErr != nil {
 			err = liveErr
 			return
 		}
-		oldMain := s.hotkey
-		oldQuick := s.quickHotkey
-		showMain := func() { showWindow(win) }
-		toggleQuick := func() { s.toggleQuickSearchOnMain() }
-
-		// 若一方的新热键恰好等于另一方即将释放的旧热键，先注销待释放者避免自冲突。
-		preReleasedMain := false
-		preReleasedQuick := false
-		if mainHotkey != "" && oldQuick != "" && strings.EqualFold(mainHotkey, oldQuick) && !strings.EqualFold(quickHotkey, oldQuick) {
-			mygo.GlobalShortcut.Unregister(oldQuick)
-			s.quickHotkey = ""
-			preReleasedQuick = true
+		var errs []error
+		if e := s.applyHotkeysOnMain(s.hotkey, hotkey1, s.quickHotkey2, win); e != nil {
+			errs = append(errs, e)
 		}
-		if quickHotkey != "" && oldMain != "" && strings.EqualFold(quickHotkey, oldMain) && !strings.EqualFold(mainHotkey, oldMain) {
-			mygo.GlobalShortcut.Unregister(oldMain)
-			s.hotkey = ""
-			preReleasedMain = true
+		if e := s.applyHotkeysOnMain(s.hotkey, s.quickHotkey, hotkey2, win); e != nil {
+			errs = append(errs, e)
 		}
+		err = errors.Join(errs...)
+	})
+	if err != nil {
+		s.quickHotkeyErr.Store(err.Error())
+	} else {
+		s.quickHotkeyErr.Store("")
+	}
+	return err
+}
 
-		if e := s.replaceHotkey(mainHotkey, showMain); e != nil {
-			if preReleasedQuick {
-				_ = s.replaceQuickHotkey(oldQuick, toggleQuick)
-			}
-			if preReleasedMain {
-				_ = s.replaceHotkey(oldMain, showMain)
-			}
-			err = e
-			activeQuickAfter = s.quickHotkey
+// SetHotkeys atomically updates main and both quick-search hotkeys on the UI
+// thread, allowing swapping shortcuts across slots without self-conflict.
+func (s *Services) SetHotkeys(ctx context.Context, mainHotkey, quickHotkey, quickHotkey2 string) error {
+	if _, err := s.liveWindow(ctx); err != nil {
+		return err
+	}
+	mainHotkey = strings.TrimSpace(mainHotkey)
+	quickHotkey = strings.TrimSpace(quickHotkey)
+	quickHotkey2 = strings.TrimSpace(quickHotkey2)
+	err := errNotRunning
+	var hasActiveQuick bool
+	mygo.RunOnMain(func() {
+		win, liveErr := s.liveWindow(ctx)
+		if liveErr != nil {
+			err = liveErr
 			return
 		}
-		if e := s.replaceQuickHotkey(quickHotkey, toggleQuick); e != nil {
-			_ = s.replaceHotkey(oldMain, showMain)
-			if preReleasedQuick {
-				_ = s.replaceQuickHotkey(oldQuick, toggleQuick)
-			}
-			err = e
-			activeQuickAfter = s.quickHotkey
-			return
-		}
-		err = nil
-		activeQuickAfter = s.quickHotkey
+		err = s.applyHotkeysOnMain(mainHotkey, quickHotkey, quickHotkey2, win)
+		hasActiveQuick = s.quickHotkey != "" || s.quickHotkey2 != ""
 	})
 	if err == nil {
 		s.quickHotkeyErr.Store("")
-	} else if activeQuickAfter == "" && quickHotkey != "" {
+	} else if !hasActiveQuick && (quickHotkey != "" || quickHotkey2 != "") {
 		s.quickHotkeyErr.Store(err.Error())
 	}
 	return err
@@ -326,20 +434,4 @@ func (s *Services) QuickSearchHotkeyError() string {
 		return v
 	}
 	return ""
-}
-
-func (s *Services) replaceQuickHotkey(hotkey string, toggle func()) error {
-	if hotkey == s.quickHotkey {
-		return nil
-	}
-	if hotkey != "" {
-		if err := mygo.GlobalShortcut.Register(hotkey, toggle); err != nil {
-			return fmt.Errorf("快速搜索快捷键「%s」注册失败，可能已被其他程序占用（如 Listary / PowerToys / uTools），请在设置中更换", hotkey)
-		}
-	}
-	if s.quickHotkey != "" {
-		mygo.GlobalShortcut.Unregister(s.quickHotkey)
-	}
-	s.quickHotkey = hotkey
-	return nil
 }

@@ -153,8 +153,9 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 	if len(p.Patch) == 0 || json.Unmarshal(p.Patch, &cfg) != nil {
 		return Settings{}, errors.New("设置格式不正确")
 	}
-	cfg.Hotkey = strings.TrimSpace(cfg.Hotkey)
-	cfg.QuickSearchHotkey = strings.TrimSpace(cfg.QuickSearchHotkey)
+	cfg.Hotkey = normalizeSavedHotkey(cfg.Hotkey)
+	cfg.QuickSearchHotkey = normalizeSavedHotkey(cfg.QuickSearchHotkey)
+	cfg.QuickSearchHotkey2 = normalizeSavedHotkey(cfg.QuickSearchHotkey2)
 	cfg.EverythingInstance = strings.TrimSpace(cfg.EverythingInstance)
 	var dirErr error
 	cfg.FileSearchPriorityDirs, dirErr = normalizeDirRuleList(cfg.FileSearchPriorityDirs)
@@ -168,16 +169,17 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 	if e = validateSettings(cfg); e != nil {
 		return Settings{}, e
 	}
-	hotkeysChanged := cfg.Hotkey != old.Hotkey || cfg.QuickSearchHotkey != old.QuickSearchHotkey || s.platform.QuickSearchHotkeyError() != ""
+	hotkeysChanged := cfg.Hotkey != old.Hotkey || cfg.QuickSearchHotkey != old.QuickSearchHotkey || cfg.QuickSearchHotkey2 != old.QuickSearchHotkey2 || s.platform.QuickSearchHotkeyError() != ""
 	if hotkeysChanged {
-		if e = s.platform.SetHotkeys(ctx, cfg.Hotkey, cfg.QuickSearchHotkey); e != nil {
+		s.platform.SetHotkeyRecording(false)
+		if e = s.platform.SetHotkeys(ctx, cfg.Hotkey, cfg.QuickSearchHotkey, cfg.QuickSearchHotkey2); e != nil {
 			return Settings{}, e
 		}
 	}
 	if cfg.Autostart != old.Autostart {
 		if e = winsys.SetAutostart(cfg.Autostart); e != nil {
 			if hotkeysChanged {
-				_ = s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey)
+				_ = s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey, old.QuickSearchHotkey2)
 			}
 			return Settings{}, e
 		}
@@ -187,7 +189,7 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 			e = errors.Join(e, winsys.SetAutostart(old.Autostart))
 		}
 		if hotkeysChanged {
-			e = errors.Join(e, s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey))
+			e = errors.Join(e, s.platform.SetHotkeys(context.WithoutCancel(ctx), old.Hotkey, old.QuickSearchHotkey, old.QuickSearchHotkey2))
 		}
 		return Settings{}, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
 	}
@@ -203,12 +205,27 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 	return cfg, nil
 }
 
+func normalizeSavedHotkey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if winsys.IsDoubleCtrlHotkey(trimmed) {
+		return "Double+Ctrl"
+	}
+	return trimmed
+}
+
 // canonicalHotkey normalizes modifier aliases and ordering (e.g. "Alt+Control+E"
-// -> "alt+ctrl+e") and verifies at least one modifier and one non-empty primary key.
+// -> "alt+ctrl+e", "Double+Ctrl" -> "double+ctrl") and verifies either
+// Double+Ctrl or at least one modifier and one non-empty primary key.
 func canonicalHotkey(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", true
+	}
+	if winsys.IsDoubleCtrlHotkey(trimmed) {
+		return "double+ctrl", true
 	}
 	parts := strings.Split(trimmed, "+")
 	if len(parts) < 2 {
@@ -256,15 +273,25 @@ func validateSettings(cfg Settings) error {
 	default:
 		return errors.New("主题无效")
 	}
-	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || (cfg.FavoriteSyncIntervalMinutes != 0 && (cfg.FavoriteSyncIntervalMinutes < 5 || cfg.FavoriteSyncIntervalMinutes > 1440)) || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) || !validateText(cfg.QuickSearchHotkey, 60, false) || !validateText(cfg.EverythingInstance, 64, false) || strings.ContainsAny(cfg.EverythingInstance, "\r\n") {
+	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || (cfg.FavoriteSyncIntervalMinutes != 0 && (cfg.FavoriteSyncIntervalMinutes < 5 || cfg.FavoriteSyncIntervalMinutes > 1440)) || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) || !validateText(cfg.QuickSearchHotkey, 60, false) || !validateText(cfg.QuickSearchHotkey2, 60, false) || !validateText(cfg.EverythingInstance, 64, false) || strings.ContainsAny(cfg.EverythingInstance, "\r\n") {
 		return errors.New("设置值超出允许范围")
 	}
 	quickCanon, quickOK := canonicalHotkey(cfg.QuickSearchHotkey)
 	if !quickOK {
-		return errors.New("快速搜索快捷键必须包含修饰键与主键（如 Alt+Space）")
+		return errors.New("快速搜索快捷键 1 必须包含修饰键与主键（如 Alt+Space），或使用双击 Ctrl")
+	}
+	quick2Canon, quick2OK := canonicalHotkey(cfg.QuickSearchHotkey2)
+	if !quick2OK {
+		return errors.New("快速搜索快捷键 2 必须包含修饰键与主键（如 Alt+Space），或使用双击 Ctrl")
 	}
 	mainCanon, mainOK := canonicalHotkey(cfg.Hotkey)
-	if mainOK && mainCanon != "" && quickCanon != "" && mainCanon == quickCanon {
+	if !mainOK {
+		return errors.New("主窗口快捷键必须包含修饰键与主键（如 Alt+E），或使用双击 Ctrl")
+	}
+	if quickCanon != "" && quick2Canon != "" && quickCanon == quick2Canon {
+		return errors.New("两组快速搜索快捷键不能重复")
+	}
+	if mainCanon != "" && ((quickCanon != "" && mainCanon == quickCanon) || (quick2Canon != "" && mainCanon == quick2Canon)) {
 		return errors.New("快速搜索快捷键不能与全局快捷键重复")
 	}
 	return nil
@@ -468,11 +495,12 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
 		s.platform.SetShellAssistantOptions(restored.QuickSwitchEnabled, restored.ExplorerTypeToSearchEnabled)
 		var hotkeyErr error
-		if restored.Hotkey != previous.Hotkey || restored.QuickSearchHotkey != previous.QuickSearchHotkey {
-			if e := s.platform.SetHotkeys(ctx, restored.Hotkey, restored.QuickSearchHotkey); e != nil {
+		if restored.Hotkey != previous.Hotkey || restored.QuickSearchHotkey != previous.QuickSearchHotkey || restored.QuickSearchHotkey2 != previous.QuickSearchHotkey2 {
+			if e := s.platform.SetHotkeys(ctx, restored.Hotkey, restored.QuickSearchHotkey, restored.QuickSearchHotkey2); e != nil {
 				// 注册失败时把热键退回原值，但仍继续同步外观与审计保留策略。
 				restored.Hotkey = previous.Hotkey
 				restored.QuickSearchHotkey = previous.QuickSearchHotkey
+				restored.QuickSearchHotkey2 = previous.QuickSearchHotkey2
 				if rollbackErr := put(ctx, s.store, "settings", "desktop", restored); rollbackErr != nil {
 					hotkeyErr = fmt.Errorf("备份已导入，但新热键无法注册且设置记录未能回滚；请重启工作台后在设置中重新保存热键：%w", errors.Join(e, rollbackErr))
 				} else {

@@ -10,6 +10,7 @@ import (
 
 // FileSearchRules controls Everything exclusion filtering and priority ranking.
 type FileSearchRules struct {
+	ScopeDir     string
 	PriorityDirs []string
 	ExcludeDirs  []string
 	ExcludeNoise bool
@@ -52,6 +53,16 @@ var demotedArtifactExts = map[string]int{
 // Everything path-exclusion clauses from rules without breaking advanced syntax.
 func BuildEverythingFilteredQuery(rawQuery string, rules FileSearchRules) string {
 	trimmed := strings.TrimSpace(rawQuery)
+	scope := normalizeRuleDir(rules.ScopeDir)
+	if scope != "" {
+		if !strings.HasSuffix(scope, `\`) {
+			scope += `\`
+		}
+		if trimmed == "" {
+			return `path:"` + scope + `"`
+		}
+		return `path:"` + scope + `" <` + ExpandEverythingPinyinQuery(trimmed) + `>`
+	}
 	if trimmed == "" {
 		return ""
 	}
@@ -60,10 +71,132 @@ func BuildEverythingFilteredQuery(rawQuery string, rules FileSearchRules) string
 	if strings.ContainsAny(trimmed, `\/|<>*"`) || strings.Contains(strings.ToLower(trimmed), "regex:") {
 		return expanded
 	}
-	lowRaw := strings.ToLower(trimmed)
+	return appendEverythingExclusions(expanded, trimmed, rules)
+}
 
-	var clauses []string
-	clauses = append(clauses, expanded)
+// EnglishFuzzyAnchorMode controls how tightly the first expanded English token
+// is anchored in Everything wildcard queries.
+type EnglishFuzzyAnchorMode int
+
+const (
+	// EnglishFuzzyUnanchored generates "*a*b*c*d*" (matches anywhere in filename).
+	EnglishFuzzyUnanchored EnglishFuzzyAnchorMode = iota
+	// EnglishFuzzyAnchor1 generates "a*b*c*d*" (anchors first letter of filename).
+	EnglishFuzzyAnchor1
+	// EnglishFuzzyAnchor3 generates "abc*d*" (anchors first 3 consecutive letters).
+	EnglishFuzzyAnchor3
+)
+
+// BuildEverythingEnglishFuzzyQuery constructs an Everything wildcard subsequence
+// query for pure-ASCII English fuzzy queries requiring >= 3 consecutive matched
+// characters (so single tokens < 4 chars stay exact-substring only).
+func BuildEverythingEnglishFuzzyQuery(rawQuery string, rules FileSearchRules, mode EnglishFuzzyAnchorMode) (string, bool) {
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.ContainsAny(trimmed, `\/|<>*"`) || strings.Contains(strings.ToLower(trimmed), "regex:") {
+		return "", false
+	}
+	if !isPureASCIIQuery(trimmed) {
+		return "", false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", false
+	}
+	scope := normalizeRuleDir(rules.ScopeDir)
+	// Require >= 4 chars for fuzzy expansion (a 3-char token with >=3 consecutive
+	// matched chars is already an exact contiguous substring).
+	minTokLen := 4
+
+	out := make([]string, 0, len(fields))
+	expanded := false
+	for _, tok := range fields {
+		if strings.ContainsRune(tok, ':') || strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, ".") {
+			out = append(out, tok)
+			continue
+		}
+		low := strings.ToLower(tok)
+		if len(fields) > 1 && commonFileExtWords[low] {
+			out = append(out, tok)
+			continue
+		}
+		if len(tok) >= minTokLen && len(tok) <= 24 && isEnglishFuzzyToken(tok) {
+			tokMode := EnglishFuzzyUnanchored
+			if !expanded {
+				tokMode = mode
+			}
+			out = append(out, wildcardSubsequence(low, tokMode))
+			expanded = true
+		} else {
+			out = append(out, tok)
+		}
+	}
+	if !expanded {
+		return "", false
+	}
+	joined := strings.Join(out, " ")
+	if scope != "" {
+		if !strings.HasSuffix(scope, `\`) {
+			scope += `\`
+		}
+		return `path:"` + scope + `" <` + joined + `>`, true
+	}
+	return appendEverythingExclusions(joined, trimmed, rules), true
+}
+
+func isEnglishFuzzyToken(tok string) bool {
+	hasLetter := false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func wildcardSubsequence(s string, mode EnglishFuzzyAnchorMode) string {
+	var b strings.Builder
+	b.Grow(len(s)*2 + 1)
+	if mode == EnglishFuzzyAnchor3 && len(s) >= 4 {
+		b.WriteString(s[:3])
+		b.WriteByte('*')
+		for i := 3; i < len(s); i++ {
+			b.WriteByte(s[i])
+			b.WriteByte('*')
+		}
+		return b.String()
+	}
+	if mode == EnglishFuzzyUnanchored {
+		b.WriteByte('*')
+		if len(s) >= 4 {
+			// Keep the first 3 chars contiguous ("*doc*k*e*x*e*") so Everything's
+			// literal filter prunes 99%+ of filenames before wildcard matching.
+			b.WriteString(s[:3])
+			b.WriteByte('*')
+			for i := 3; i < len(s); i++ {
+				b.WriteByte(s[i])
+				b.WriteByte('*')
+			}
+			return b.String()
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		b.WriteByte(s[i])
+		b.WriteByte('*')
+	}
+	return b.String()
+}
+
+func appendEverythingExclusions(baseQuery, rawTrimmed string, rules FileSearchRules) string {
+	lowRaw := strings.ToLower(rawTrimmed)
+	clauses := []string{baseQuery}
 
 	if rules.ExcludeNoise {
 		for _, nr := range defaultNoiseExclusions {
@@ -165,27 +298,40 @@ func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery 
 	pathLow := strings.ToLower(it.Path)
 	dirLow := strings.ToLower(it.Dir)
 
-	// 1. Filename match quality.
+	// 1. Filename match quality (exact > prefix > substring > English fuzzy > Pinyin).
 	if qLow != "" {
 		switch {
 		case nameLow == qLow || stemLow == qLow:
-			score += 48
+			score += 56
 		case strings.HasPrefix(nameLow, qLow):
-			score += 34
+			score += 42
 		case strings.Contains(nameLow, qLow):
-			score += 20
+			if idx := strings.Index(nameLow, qLow); idx > 0 && isASCIIWordStart(it.Name, idx) {
+				score += 34
+			} else {
+				score += 28
+			}
 		default:
 			matchedTokens := 0
 			for _, tok := range qTokens {
-				if tok != "" && strings.Contains(nameLow, tok) {
+				if tok != "" && !strings.ContainsRune(tok, ':') && !strings.HasPrefix(tok, "!") && strings.Contains(nameLow, tok) {
 					matchedTokens++
 				}
 			}
-			if matchedTokens > 0 {
+			if matchedTokens == len(qTokens) && matchedTokens > 0 {
+				score += 26
+			} else if asciiQuery {
+				if fzScore, ok := ScoreEnglishFuzzy(it.Name, qLow); ok {
+					// Map 22..68 fuzzy quality into 12..36 ranking boost.
+					score += 10 + (fzScore-20)*26/48
+				} else if matchedTokens > 0 {
+					score += matchedTokens * 10
+				} else if containsHanzi(it.Name) {
+					// Filename matched via Pinyin regex rather than incidental substring.
+					score += 20
+				}
+			} else if matchedTokens > 0 {
 				score += matchedTokens * 10
-			} else if asciiQuery && containsHanzi(it.Name) {
-				// Filename matched via Pinyin regex rather than incidental substring.
-				score += 18
 			}
 		}
 	}
@@ -275,4 +421,338 @@ func containsHanzi(s string) bool {
 		}
 	}
 	return false
+}
+
+// HasLiteralFileMatch reports whether filename contains every literal search
+// token of rawQuery as a contiguous case-insensitive substring.
+func HasLiteralFileMatch(name, rawQuery string) bool {
+	return hasLiteralFileMatchMode(name, rawQuery, false)
+}
+
+// HasStrongLiteralFileMatch reports whether filename contains every literal
+// search token at a word/prefix boundary (ignoring incidental mid-word hits
+// like "pjson" buried inside "AppJsonBodyReader.java").
+func HasStrongLiteralFileMatch(name, rawQuery string) bool {
+	return hasLiteralFileMatchMode(name, rawQuery, true)
+}
+
+func hasLiteralFileMatchMode(name, rawQuery string, requireBoundary bool) bool {
+	qLow := strings.ToLower(strings.TrimSpace(rawQuery))
+	if qLow == "" {
+		return false
+	}
+	nameLow := strings.ToLower(name)
+	matchTok := func(tok string) bool {
+		if !requireBoundary {
+			return strings.Contains(nameLow, tok)
+		}
+		for pos := 0; pos < len(nameLow); {
+			idx := strings.Index(nameLow[pos:], tok)
+			if idx < 0 {
+				return false
+			}
+			abs := pos + idx
+			if abs == 0 || isASCIIWordStart(name, abs) {
+				return true
+			}
+			pos = abs + 1
+		}
+		return false
+	}
+	if matchTok(qLow) {
+		return true
+	}
+	tokens := strings.Fields(qLow)
+	if len(tokens) <= 1 {
+		return false
+	}
+	checked := 0
+	for _, tok := range tokens {
+		if strings.ContainsRune(tok, ':') || strings.HasPrefix(tok, "!") {
+			continue
+		}
+		checked++
+		if !matchTok(tok) {
+			return false
+		}
+	}
+	return checked > 0
+}
+
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIIUpperByte(b byte) bool { return b >= 'A' && b <= 'Z' }
+func isASCIILowerByte(b byte) bool { return b >= 'a' && b <= 'z' }
+func isASCIIDigitByte(b byte) bool { return b >= '0' && b <= '9' }
+
+// isASCIIWordStart reports whether byte index i in s starts a word, camelCase
+// segment, acronym boundary (e.g. XMLParser -> P), or letter/digit transition.
+func isASCIIWordStart(s string, i int) bool {
+	if i < 0 || i >= len(s) {
+		return false
+	}
+	c := s[i]
+	if !isASCIIAlphaNumByte(c) {
+		return false
+	}
+	if i == 0 {
+		return true
+	}
+	prev := s[i-1]
+	if !isASCIIAlphaNumByte(prev) {
+		return true
+	}
+	if isASCIIUpperByte(c) && isASCIILowerByte(prev) {
+		return true
+	}
+	if isASCIIUpperByte(c) && isASCIIUpperByte(prev) && i+1 < len(s) && isASCIILowerByte(s[i+1]) {
+		return true
+	}
+	if isASCIIDigitByte(c) != isASCIIDigitByte(prev) {
+		return true
+	}
+	return false
+}
+
+// ScoreEnglishFuzzy scores an English filename against a pure-ASCII query using
+// optimal O(m*n) subsequence DP with word-boundary, camelCase, separator, and
+// consecutive-run weighting. Returns (score, true) when quality passes noise gating.
+func ScoreEnglishFuzzy(name, query string) (int, bool) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	if qLow == "" {
+		return 0, false
+	}
+	nameLow := strings.ToLower(name)
+	extLow := strings.ToLower(filepath.Ext(nameLow))
+	stemLow := strings.TrimSuffix(nameLow, extLow)
+
+	tokens := strings.Fields(qLow)
+	if len(tokens) == 0 {
+		return 0, false
+	}
+	total := 0
+	counted := 0
+	for _, tok := range tokens {
+		if strings.ContainsRune(tok, ':') || strings.HasPrefix(tok, "!") {
+			continue
+		}
+		sc, ok := scoreEnglishFuzzyToken(name, nameLow, stemLow, tok)
+		if !ok {
+			return 0, false
+		}
+		total += sc
+		counted++
+	}
+	if counted == 0 {
+		return 0, false
+	}
+	return total / counted, true
+}
+
+func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
+	if tok == "" {
+		return 0, false
+	}
+	if nameLow == tok || stemLow == tok {
+		return 100, true
+	}
+	if strings.HasPrefix(nameLow, tok) {
+		return 88, true
+	}
+	if idx := strings.Index(nameLow, tok); idx >= 0 {
+		if isASCIIWordStart(name, idx) {
+			return 78, true
+		}
+		return 70, true
+	}
+	m := len(tok)
+	n := len(nameLow)
+	// Non-contiguous English fuzzy matching requires >= 3 consecutive matched
+	// characters (so a token must be at least 4 chars; <= 3 chars is exact-only).
+	if m < 4 || m > 32 || n == 0 || n > 180 {
+		return 0, false
+	}
+	// Fast O(n) subsequence pre-check.
+	ti := 0
+	for i := 0; i < n && ti < m; i++ {
+		if nameLow[i] == tok[ti] {
+			ti++
+		}
+	}
+	if ti < m {
+		return 0, false
+	}
+
+	wordStart := make([]bool, n)
+	for i := 0; i < n; i++ {
+		wordStart[i] = isASCIIWordStart(name, i)
+	}
+
+	const negInf = -1 << 20
+	dp := make([]int, m*n)
+	parent := make([]int, m*n)
+	for i := range dp {
+		dp[i] = negInf
+		parent[i] = -1
+	}
+
+	charBonus := func(i int) int {
+		b := 6
+		if i == 0 {
+			b += 16
+		} else if wordStart[i] {
+			b += 12
+		}
+		return b
+	}
+
+	// Row 0.
+	for i := 0; i < n; i++ {
+		if nameLow[i] == tok[0] {
+			pen := i / 3
+			if pen > 10 {
+				pen = 10
+			}
+			dp[i] = charBonus(i) - pen
+		}
+	}
+
+	// Rows 1..m-1 in O(m*n).
+	for t := 1; t < m; t++ {
+		row := t * n
+		prevRow := (t - 1) * n
+		bestGapScore := negInf
+		bestGapIdx := -1
+		for i := t; i < n; i++ {
+			if i >= 2 && dp[prevRow+i-2] > bestGapScore {
+				bestGapScore = dp[prevRow+i-2]
+				bestGapIdx = i - 2
+			}
+			if nameLow[i] != tok[t] {
+				continue
+			}
+			cb := charBonus(i)
+			best := negInf
+			bestPrev := -1
+			if prev := dp[prevRow+i-1]; prev > negInf/2 {
+				cand := prev + cb + 12
+				if wordStart[i-1] || (t >= 2 && parent[prevRow+i-1] == i-2) {
+					cand += 4
+				}
+				best = cand
+				bestPrev = i - 1
+			}
+			if bestGapScore > negInf/2 {
+				gapPen := 4
+				if gap := i - bestGapIdx - 1; gap > 8 {
+					gapPen += min(6, (gap-8)/2)
+				}
+				cand := bestGapScore + cb - gapPen
+				if cand > best {
+					best = cand
+					bestPrev = bestGapIdx
+				}
+			}
+			dp[row+i] = best
+			parent[row+i] = bestPrev
+		}
+	}
+
+	lastRow := (m - 1) * n
+	endIdx := -1
+	bestEnd := negInf
+	for i := m - 1; i < n; i++ {
+		if dp[lastRow+i] > bestEnd {
+			bestEnd = dp[lastRow+i]
+			endIdx = i
+		}
+	}
+	if endIdx < 0 || bestEnd <= negInf/2 {
+		return 0, false
+	}
+
+	// Reconstruct matched positions to apply crisp quality & span gating.
+	pos := make([]int, m)
+	cur := endIdx
+	for t := m - 1; t >= 0; t-- {
+		if cur < 0 {
+			return 0, false
+		}
+		pos[t] = cur
+		cur = parent[t*n+cur]
+	}
+
+	span := pos[m-1] - pos[0] + 1
+	gaps := 0
+	consec := 0
+	boundaries := 0
+	maxRun := 1
+	curRun := 1
+	curRunStart := 0
+	runsGe3 := 0
+	singletons := 0
+	nonBoundarySingletons := 0
+	finishRun := func() {
+		if curRun >= 3 {
+			runsGe3++
+		} else if curRun == 1 {
+			singletons++
+			if !wordStart[pos[curRunStart]] {
+				nonBoundarySingletons++
+			}
+		}
+	}
+	for k := 0; k < m; k++ {
+		if wordStart[pos[k]] {
+			boundaries++
+		}
+		if k > 0 {
+			if pos[k] == pos[k-1]+1 {
+				consec++
+				curRun++
+				if curRun > maxRun {
+					maxRun = curRun
+				}
+			} else {
+				finishRun()
+				gaps++
+				curRun = 1
+				curRunStart = k
+			}
+		}
+	}
+	finishRun()
+
+	// Quality gate: English fuzzy matching requires at least one contiguous run
+	// of >= 3 consecutive matched characters, allows at most 2 isolated 1-char
+	// matches (which must sit on word/camelCase boundaries), and rejects loose noise.
+	if maxRun < 3 {
+		return 0, false
+	}
+	if nonBoundarySingletons > 0 || singletons > 2 {
+		return 0, false
+	}
+	if span > m*7+14 && boundaries < 2 {
+		return 0, false
+	}
+
+	startBonus := 0
+	switch {
+	case pos[0] == 0:
+		startBonus = 12
+	case wordStart[pos[0]]:
+		startBonus = 6
+	default:
+		startBonus = -min(8, pos[0]/3)
+	}
+	score := 16 + startBonus + boundaries*4 + consec*3 + runsGe3*6 - singletons*6 - gaps*5 - min(14, (span-m)/2)
+	if score < 22 {
+		score = 22
+	}
+	if score > 68 {
+		score = 68
+	}
+	return score, true
 }

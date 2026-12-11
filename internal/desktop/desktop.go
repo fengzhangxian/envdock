@@ -24,6 +24,7 @@ type Options struct {
 	Services                    *Services
 	InitialHotkey               string
 	InitialQuickSearchHotkey    string
+	InitialQuickSearchHotkey2   string
 	MinimizeToTray              bool
 	CloseToTray                 bool
 	QuickSwitchEnabled          bool
@@ -101,8 +102,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			w.Stop()
 		}
 		services.stopQuickEvalWorker()
-		_ = services.replaceHotkey("", nil)
-		_ = services.replaceQuickHotkey("", nil)
+		services.clearAllHotkeysOnMain()
 		if tray != nil {
 			tray.Destroy()
 		}
@@ -180,7 +180,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		if err := services.SetHotkey(context.Background(), options.InitialHotkey); err != nil {
 			log.Printf("EnvDock initial hotkey: %v", err)
 		}
-		if err := services.SetQuickSearchHotkey(context.Background(), options.InitialQuickSearchHotkey); err != nil {
+		if err := services.SetQuickSearchHotkeys(context.Background(), options.InitialQuickSearchHotkey, options.InitialQuickSearchHotkey2); err != nil {
 			log.Printf("EnvDock initial quick search hotkey: %v", err)
 		}
 		if err := win.Page().LoadURL(frontendURL); err != nil {

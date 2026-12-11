@@ -3,6 +3,7 @@ package winsys
 import (
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,7 +22,29 @@ const (
 	ShellEventDialogActive
 	ShellEventDialogMoved
 	ShellEventDialogInactive
+	ShellEventDoubleCtrlQuick
+	ShellEventDoubleCtrlMain
 )
+
+// DoubleCtrlTarget selects which EnvDock action is triggered by double-tapping Ctrl.
+type DoubleCtrlTarget int32
+
+const (
+	DoubleCtrlNone  DoubleCtrlTarget = 0
+	DoubleCtrlQuick DoubleCtrlTarget = 1
+	DoubleCtrlMain  DoubleCtrlTarget = 2
+)
+
+// IsDoubleCtrlHotkey reports whether raw represents the double-tap Ctrl shortcut.
+func IsDoubleCtrlHotkey(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "double+ctrl", "double+control", "ctrl+ctrl", "control+control", "双击 ctrl", "双击ctrl":
+		return true
+	default:
+		return false
+	}
+}
 
 // ShellEvent carries a lightweight trigger dispatched off the Win32 hook thread.
 type ShellEvent struct {
@@ -48,17 +71,144 @@ const (
 	eventObjectLocationChange = 0x800B
 	wineventOutOfContext      = 0x0000
 	whKeyboardLL              = 13
+	wmKeyUp                   = 0x0101
 	wmSysKeyDown              = 0x0104
+	wmSysKeyUp                = 0x0105
 	wmQuit                    = 0x0012
 	llkhfInjected             = 0x00000010
+	vkMButton                 = 0x04
 	vkMenu                    = 0x12 // Alt
 	vkLWin                    = 0x5B
 	vkRWin                    = 0x5C
 	vkF2                      = 0x71
+	vkLControl                = 0xA2
+	vkRControl                = 0xA3
 	guiInMoveSize             = 0x00000002
 	guiInMenuMode             = 0x00000004
 	guiPopupMenuMode          = 0x00000010
+	doubleCtrlMaxHoldMs       = uint32(300)
+	doubleCtrlMaxGapMs        = uint32(380)
+	doubleCtrlCooldownMs      = uint32(350)
 )
+
+type doubleCtrlDetector struct {
+	leftDown     bool
+	rightDown    bool
+	tainted      bool
+	inSecondTap  bool
+	hasFirstTap  bool
+	hasFired     bool
+	downTime     uint32
+	firstUpTime  uint32
+	lastFireTime uint32
+}
+
+func isCtrlVK(vk uint32) bool {
+	return vk == vkLControl || vk == vkRControl || vk == vkControl
+}
+
+func (d *doubleCtrlDetector) reset() {
+	*d = doubleCtrlDetector{}
+}
+
+// onKey processes a physical key-down or key-up event on the WH_KEYBOARD_LL thread.
+// It returns true on the clean release of the second rapid standalone Ctrl tap.
+func (d *doubleCtrlDetector) onKey(isDown bool, vk uint32, nowMs uint32, otherDown bool) bool {
+	if !isCtrlVK(vk) {
+		if isDown {
+			d.tainted = true
+			d.hasFirstTap = false
+			d.inSecondTap = false
+		} else if d.leftDown || d.rightDown {
+			d.tainted = true
+		}
+		return false
+	}
+
+	wasDown := d.leftDown || d.rightDown
+	switch vk {
+	case vkLControl:
+		d.leftDown = isDown
+	case vkRControl:
+		d.rightDown = isDown
+	default:
+		d.leftDown = isDown
+		if !isDown {
+			d.rightDown = false
+		}
+	}
+	nowDown := d.leftDown || d.rightDown
+
+	switch {
+	case !wasDown && nowDown:
+		// Fresh Ctrl press.
+		if d.hasFired && uint32(nowMs-d.lastFireTime) < doubleCtrlCooldownMs {
+			d.hasFirstTap = false
+			d.inSecondTap = false
+			d.tainted = true
+			d.downTime = nowMs
+			return false
+		}
+		if !otherDown && d.hasFirstTap && uint32(nowMs-d.firstUpTime) <= doubleCtrlMaxGapMs {
+			d.inSecondTap = true
+			d.hasFirstTap = false
+			d.tainted = false
+			d.downTime = nowMs
+		} else {
+			d.inSecondTap = false
+			d.hasFirstTap = false
+			d.tainted = otherDown
+			d.downTime = nowMs
+		}
+		return false
+
+	case wasDown && nowDown:
+		if isDown {
+			// Simultaneous L+R Ctrl is not a standalone tap; single-side auto-repeat is ignored.
+			if d.leftDown && d.rightDown {
+				d.tainted = true
+				d.hasFirstTap = false
+				d.inSecondTap = false
+			}
+		} else {
+			d.tainted = true
+			d.hasFirstTap = false
+			d.inSecondTap = false
+		}
+		return false
+
+	case wasDown && !nowDown:
+		// Ctrl fully released.
+		held := uint32(nowMs - d.downTime)
+		if otherDown {
+			d.tainted = true
+		}
+		if d.inSecondTap {
+			d.inSecondTap = false
+			d.hasFirstTap = false
+			if !d.tainted && held <= doubleCtrlMaxHoldMs {
+				d.hasFired = true
+				d.lastFireTime = nowMs
+				return true
+			}
+			return false
+		}
+		if !d.tainted && held <= doubleCtrlMaxHoldMs {
+			d.hasFirstTap = true
+			d.firstUpTime = nowMs
+		} else {
+			d.hasFirstTap = false
+		}
+		return false
+
+	default:
+		// Spurious Ctrl UP without a tracked DOWN.
+		d.tainted = false
+		d.hasFirstTap = false
+		d.inSecondTap = false
+		return false
+	}
+}
 
 const (
 	fgKindNone int32 = iota
@@ -93,6 +243,9 @@ type ShellWatcher struct {
 	ownPID              uint32
 	quickSwitchEnabled  atomic.Bool
 	explorerTypeEnabled atomic.Bool
+	doubleCtrlTarget    atomic.Int32
+	hotkeyRecording     atomic.Bool
+	doubleCtrl          doubleCtrlDetector // accessed only on WH_KEYBOARD_LL thread
 
 	fgKind                  atomic.Int32
 	fgHWND                  atomic.Uintptr
@@ -184,11 +337,11 @@ var (
 	})
 
 	kbdLLHookCB = syscall.NewCallback(func(nCode int32, wParam, lParam uintptr) uintptr {
-		if nCode == 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown) && lParam != 0 {
+		if nCode == 0 && lParam != 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown || wParam == wmKeyUp || wParam == wmSysKeyUp) {
 			activeWatcherMu.RLock()
 			w := activeWatcher
 			activeWatcherMu.RUnlock()
-			if w != nil && w.handleLowLevelKey(lParam) {
+			if w != nil && w.handleLowLevelKey(wParam, lParam) {
 				return 1
 			}
 		}
@@ -308,6 +461,23 @@ func (w *ShellWatcher) SetOptions(quickSwitchEnabled, explorerTypeEnabled bool) 
 	}
 	w.quickSwitchEnabled.Store(quickSwitchEnabled)
 	w.explorerTypeEnabled.Store(explorerTypeEnabled)
+}
+
+// SetDoubleCtrlTarget enables or disables global double-tap Ctrl detection.
+func (w *ShellWatcher) SetDoubleCtrlTarget(target DoubleCtrlTarget) {
+	if w == nil {
+		return
+	}
+	w.doubleCtrlTarget.Store(int32(target))
+}
+
+// SetHotkeyRecording temporarily suppresses global double-tap Ctrl triggers
+// while the user is actively recording a shortcut in the Settings UI.
+func (w *ShellWatcher) SetHotkeyRecording(active bool) {
+	if w == nil {
+		return
+	}
+	w.hotkeyRecording.Store(active)
 }
 
 // LastExplorerHWND returns the most recently focused File Explorer window HWND.
@@ -550,7 +720,40 @@ func (w *ShellWatcher) onForegroundChanged(hwnd uintptr) {
 	}
 }
 
-func (w *ShellWatcher) handleLowLevelKey(lParam uintptr) bool {
+func (w *ShellWatcher) handleLowLevelKey(wParam, lParam uintptr) bool {
+	var kb kbdLLHookStruct
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&kb)), lParam, unsafe.Sizeof(kb))
+	if kb.flags&llkhfInjected != 0 {
+		return false
+	}
+
+	isDown := wParam == wmKeyDown || wParam == wmSysKeyDown
+	if target := DoubleCtrlTarget(w.doubleCtrlTarget.Load()); target != DoubleCtrlNone && !w.hotkeyRecording.Load() {
+		otherDown := false
+		if isCtrlVK(kb.vkCode) {
+			otherDown = isKeyPhysicallyDown(vkMenu) ||
+				isKeyPhysicallyDown(vkShift) ||
+				isKeyPhysicallyDown(vkLWin) ||
+				isKeyPhysicallyDown(vkRWin) ||
+				isKeyPhysicallyDown(vkLButton) ||
+				isKeyPhysicallyDown(vkRButton) ||
+				isKeyPhysicallyDown(vkMButton)
+		}
+		if w.doubleCtrl.onKey(isDown, kb.vkCode, kb.time, otherDown) {
+			if target == DoubleCtrlMain {
+				w.emitEvent(ShellEvent{Kind: ShellEventDoubleCtrlMain})
+			} else {
+				w.emitEvent(ShellEvent{Kind: ShellEventDoubleCtrlQuick})
+			}
+		}
+	} else {
+		w.doubleCtrl.reset()
+	}
+
+	if !isDown {
+		return false
+	}
+
 	qsOn := w.quickSwitchEnabled.Load()
 	expOn := w.explorerTypeEnabled.Load()
 	if !qsOn && !expOn {
@@ -558,11 +761,6 @@ func (w *ShellWatcher) handleLowLevelKey(lParam uintptr) bool {
 	}
 
 	kind := w.fgKind.Load()
-	var kb kbdLLHookStruct
-	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&kb)), lParam, unsafe.Sizeof(kb))
-	if kb.flags&llkhfInjected != 0 {
-		return false
-	}
 	// Ultra-fast exit for normal system-wide typing: zero extra Win32 calls when
 	// neither Explorer nor a file dialog is foreground.
 	if kind == fgKindNone {

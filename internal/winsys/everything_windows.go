@@ -201,10 +201,12 @@ func QueryEverything(ctx context.Context, query string, offset, maxResults int, 
 }
 
 // QueryEverythingWithRules performs a headless Everything search with Pinyin
-// fuzzy expansion, directory exclusion clauses, and priority-folder re-ranking.
+// fuzzy expansion, English subsequence fuzzy fallback, directory exclusion
+// clauses, and priority-folder re-ranking.
 func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResults int, customInstance string, rules FileSearchRules) (FileSearchResult, error) {
 	query = strings.TrimSpace(query)
-	if query == "" {
+	scope := normalizeRuleDir(rules.ScopeDir)
+	if query == "" && scope == "" {
 		st := DetectEverything(customInstance)
 		return FileSearchResult{Available: st.Available, Instance: st.Instance, Items: []FileSearchItem{}}, nil
 	}
@@ -227,7 +229,7 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 	// caller asked for a small non-paginated preview (e.g. "All" tab limit=25);
 	// for full paginated file-tab queries (limit>=50), keep fetchMax == maxResults
 	// so page 1 (offset=60) has zero dropped items and zero overlap.
-	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || searchQuery != query)
+	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || scope != "" || searchQuery != query || isPureASCIIQuery(query))
 	if shouldRank && maxResults < 50 {
 		fetchMax = min(max(maxResults*3, 64), 100)
 	}
@@ -254,6 +256,70 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, everythingIPCSortNameAsc)
 		cancel()
 	}
+
+	// Tier 2: English fuzzy subsequence supplement on page 0 whenever a pure-ASCII
+	// query got fewer than 12 strong literal English filename matches (e.g. "buildwin",
+	// "envsetup", "quickjs", "shhook", "pjson", "edsetup", "dockexe", "readmd").
+	// Cascade from tightest/fastest to broadest:
+	//   1) 3-char prefix anchor ("bui*l*d*w*i*n*") — ultra-fast & highest precision
+	//   2) 1-char prefix anchor ("p*j*s*o*n*", "s*h*h*o*o*k*") if < 10 hits
+	//   3) unanchored ("*d*o*c*k*e*x*e*") if still < 10 hits
+	if err == nil && offset == 0 && query != "" && ctx.Err() == nil {
+		if q3, ok := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyAnchor3); ok {
+			literalHits := 0
+			for _, it := range res.Items {
+				if HasStrongLiteralFileMatch(it.Name, query) {
+					literalHits++
+				}
+			}
+			if literalHits < 12 {
+				seen := make(map[string]bool, len(res.Items))
+				for _, it := range res.Items {
+					seen[strings.ToLower(it.Path)] = true
+				}
+				mergeFuzzy := func(fq string, limit int, budget time.Duration) int {
+					if ctx.Err() != nil {
+						return 0
+					}
+					fuzzyCtx, cancel := context.WithTimeout(ctx, budget)
+					fuzzyRes, _, fuzzyErr := queryEverythingWindow(fuzzyCtx, targetHwnd, inst, fq, 0, limit, sortType)
+					cancel()
+					if fuzzyErr != nil || len(fuzzyRes.Items) == 0 {
+						return 0
+					}
+					added := 0
+					for _, it := range fuzzyRes.Items {
+						key := strings.ToLower(it.Path)
+						if seen[key] {
+							continue
+						}
+						if _, ok := ScoreEnglishFuzzy(it.Name, query); !ok {
+							continue
+						}
+						seen[key] = true
+						res.Items = append(res.Items, it)
+						added++
+					}
+					return added
+				}
+				added := mergeFuzzy(q3, 150, 250*time.Millisecond)
+				if added < 10 {
+					if q1, ok1 := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyAnchor1); ok1 && q1 != q3 {
+						added += mergeFuzzy(q1, 150, 250*time.Millisecond)
+					}
+				}
+				if added < 10 {
+					if q0, ok0 := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyUnanchored); ok0 {
+						added += mergeFuzzy(q0, 150, 250*time.Millisecond)
+					}
+				}
+				if added > 0 && len(res.Items) > res.Total {
+					res.Total = len(res.Items)
+				}
+			}
+		}
+	}
+
 	if err == nil && shouldRank && len(res.Items) > 0 {
 		res.Items = RankFileSearchItems(res.Items, query, rules)
 		if len(res.Items) > maxResults {

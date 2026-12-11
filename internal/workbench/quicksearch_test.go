@@ -87,9 +87,15 @@ func TestSettingsQuickSearchHotkeyDefaultsAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("backup round trip preserves custom quickSearchHotkey", func(t *testing.T) {
+	t.Run("backup round trip preserves custom dual quickSearchHotkeys including Double+Ctrl", func(t *testing.T) {
 		s, p := setup(t)
-		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"quickSearchHotkey": "Alt+Q"}})
+		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+			"quickSearchHotkey":  "Alt+Q",
+			"quickSearchHotkey2": "ctrl+ctrl",
+		}})
+		if p.quickHotkey != "Alt+Q" || p.quickHotkey2 != "Double+Ctrl" {
+			t.Fatalf("platform quick hotkeys = (%q, %q), want (Alt+Q, Double+Ctrl)", p.quickHotkey, p.quickHotkey2)
+		}
 		p.path = filepath.Join(t.TempDir(), "qs-backup.envdock")
 		pwd := map[string]string{"password": "testing-only-backup"}
 		must(t, s, false, "backup.export", pwd)
@@ -98,8 +104,44 @@ func TestSettingsQuickSearchHotkeyDefaultsAndValidation(t *testing.T) {
 		p2.path = p.path
 		must(t, restored, false, "backup.import", pwd)
 		got := must(t, restored, false, "settings.get", map[string]any{}).(Settings)
-		if got.QuickSearchHotkey != "Alt+Q" || p2.quickHotkey != "Alt+Q" {
-			t.Fatalf("restored QuickSearchHotkey = %q (platform %q), want Alt+Q", got.QuickSearchHotkey, p2.quickHotkey)
+		if got.QuickSearchHotkey != "Alt+Q" || got.QuickSearchHotkey2 != "Double+Ctrl" || p2.quickHotkey != "Alt+Q" || p2.quickHotkey2 != "Double+Ctrl" {
+			t.Fatalf("restored hotkeys = (%q, %q) platform (%q, %q), want (Alt+Q, Double+Ctrl)",
+				got.QuickSearchHotkey, got.QuickSearchHotkey2, p2.quickHotkey, p2.quickHotkey2)
+		}
+	})
+
+	t.Run("rejects duplicate across dual quick search hotkeys and main hotkey including Double+Ctrl", func(t *testing.T) {
+		s, p := setup(t)
+		must(t, s, false, "settings.hotkeyRecording", map[string]any{"active": true})
+		if !p.hotkeyRecording {
+			t.Fatal("expected hotkeyRecording=true")
+		}
+		must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+			"quickSearchHotkey":  "Alt+Space",
+			"quickSearchHotkey2": "Double+Ctrl",
+		}})
+		if p.hotkeyRecording {
+			t.Fatal("expected hotkeyRecording reset to false after saving hotkeys")
+		}
+		// Slot 1 == Slot 2 (same combo or Double+Ctrl alias)
+		if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+			"quickSearchHotkey":  "Ctrl+Ctrl",
+			"quickSearchHotkey2": "Double+Ctrl",
+		}}); err == nil || !strings.Contains(err.Error(), "重复") {
+			t.Fatalf("expected duplicate error for Double+Ctrl in both slots, got %v", err)
+		}
+		if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+			"quickSearchHotkey":  "Alt+Control+K",
+			"quickSearchHotkey2": "Ctrl+Alt+K",
+		}}); err == nil || !strings.Contains(err.Error(), "重复") {
+			t.Fatalf("expected duplicate error for equivalent combos in both slots, got %v", err)
+		}
+		// Main hotkey == Slot 2
+		if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+			"hotkey":             "Double+Ctrl",
+			"quickSearchHotkey2": "Double+Ctrl",
+		}}); err == nil || !strings.Contains(err.Error(), "重复") {
+			t.Fatalf("expected duplicate error between main hotkey and quick slot 2, got %v", err)
 		}
 	})
 }

@@ -711,28 +711,19 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 		ExcludeDirs:  settings.FileSearchExcludeDirs,
 		ExcludeNoise: settings.FileSearchExcludeNoise,
 	}
-	effectiveQuery := query
 	if scope := strings.TrimSpace(p.ScopeDir); scope != "" {
 		cleanScope, scopeErr := validateExistingLocalPath(scope)
 		if scopeErr != nil {
 			return nil, scopeErr
 		}
-		if !strings.HasSuffix(cleanScope, `\`) {
-			cleanScope += `\`
-		}
-		// Scope Everything recursively under cleanScope without global excludes.
-		// Wrap expanded query in <...> so user OR operators ('|') cannot escape scope.
-		rules = winsys.FileSearchRules{}
-		if query != "" {
-			effectiveQuery = `path:"` + cleanScope + `" <` + winsys.ExpandEverythingPinyinQuery(query) + `>`
-		} else {
-			effectiveQuery = `path:"` + cleanScope + `"`
-		}
+		// Scope Everything recursively under cleanScope without global excludes,
+		// while preserving Pinyin + English fuzzy search and result ranking.
+		rules = winsys.FileSearchRules{ScopeDir: cleanScope}
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	defer cancel()
-	res, err := winsys.QueryEverythingWithRules(qctx, effectiveQuery, offset, limit, settings.EverythingInstance, rules)
+	res, err := winsys.QueryEverythingWithRules(qctx, query, offset, limit, settings.EverythingInstance, rules)
 	if err != nil {
 		return nil, err
 	}
