@@ -574,6 +574,24 @@ button.icon-button:hover:not(:disabled), button.icon-button[aria-pressed="true"]
 .path-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: .35rem; align-items: center; }
 .path-row button.icon-button { inline-size: 2rem; min-block-size: 2rem; }
 .settings-toggles { display: grid; gap: .55rem; flex: 1 1 100%; max-inline-size: 46rem; }
+.dir-rule-editor { display: grid; gap: .5rem; min-inline-size: 0; }
+.dir-rule-list { display: grid; gap: .4rem; min-inline-size: 0; }
+.dir-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  min-inline-size: 0;
+  padding: .42rem .65rem;
+  border-radius: 8px;
+  background: var(--control-bg, rgba(255,255,255,0.04));
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: .86rem;
+}
+.dir-rule-row button { flex: none; white-space: nowrap; }
+.dir-rule-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-rule-empty { font-size: .86rem; color: var(--muted); padding: .25rem 0; }
 .settings-save-bar {
   position: sticky;
   bottom: .75rem;
@@ -635,6 +653,9 @@ tbody tr:hover, tbody tr:focus-within { background: var(--hover); }
 .setting-grid { display: flex; flex-wrap: wrap; align-items: start; gap: .85rem 1.45rem; }
 .setting-grid > .field { flex: 0 1 14rem; min-inline-size: 0; }
 .setting-grid > .field-short { flex-basis: 8rem; }
+.setting-grid > .field.field-wide { flex: 1 1 24rem; max-inline-size: 46rem; }
+.setting-grid > .field.full { flex: 1 1 100%; max-inline-size: 46rem; }
+.setting-grid > .field.hotkey-field { max-inline-size: 36rem; }
 .theme-options { display: grid; flex: 1 1 100%; gap: .75rem; }
 .theme-group { display: grid; gap: .42rem; }
 .theme-group-title { font-size: .8rem; font-weight: 600; color: var(--muted); letter-spacing: .04em; }

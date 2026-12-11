@@ -1209,12 +1209,128 @@ function hotkeyRecorderField(name, label, initialValue, { defaultValue = '', hel
   );
 }
 
-function settingsFields(settings, runtime = {}) {
+function settingsFields(settings, runtime = {}, ctx = null) {
   const numbers = (key, label, min, max, step = 1, help) => field(key, label, {
     type: 'number', required: true, min, max, step, value: settings[key], help,
   });
   const fontChoices = fonts.some(([key]) => key === settings.font) || !settings.font ? fonts : [...fonts, [settings.font, settings.font]];
   const group = (title, ...fields) => panel(title, h('div', { className: 'section-body setting-grid' }, fields));
+
+  const appCountSpan = h('span', { className: 'muted' }, runtime.appCount > 0 ? `已索引 ${runtime.appCount} 个应用` : '按需索引');
+  const refreshAppsBtn = button('刷新索引', () => {
+    refreshAppsBtn.disabled = true;
+    void ctx.run(async () => {
+      const res = await ctx.call('quick.refreshApps');
+      appCountSpan.textContent = `已索引 ${res?.count ?? 0} 个应用`;
+      return res;
+    }, { success: (res) => `应用索引已更新（共 ${res?.count ?? 0} 个）。` }).finally(() => {
+      refreshAppsBtn.disabled = false;
+    });
+  });
+
+  let evStatus = runtime.everythingStatus || { available: false, installed: false, label: '未安装 Everything' };
+  const evBadge = h('span', { className: evStatus.available ? 'status running' : 'status stopped' }, evStatus.label || (evStatus.available ? '已连接 Everything' : '未安装 Everything'));
+  const evActionBtn = button('', () => {
+    const isStart = Boolean(evStatus.installed);
+    evActionBtn.disabled = true;
+    detectEvBtn.disabled = true;
+    evActionBtn.textContent = isStart ? '启动中…' : '安装中…';
+    void ctx.run(async () => {
+      const form = evActionBtn.closest('form');
+      const inst = form?.elements.namedItem('everythingInstance')?.value?.trim() ?? '';
+      const st = await ctx.call(isStart ? 'quick.startEverything' : 'quick.installEverything', { instance: inst });
+      syncEvUI(st);
+      return st;
+    }, {
+      success: (st) => (st?.available ? `${st.label}。` : (st?.label || '操作已完成。')),
+    }).finally(() => {
+      evActionBtn.disabled = false;
+      detectEvBtn.disabled = false;
+      syncEvUI(evStatus);
+    });
+  }, 'primary');
+  const detectEvBtn = button('重新检测', () => {
+    detectEvBtn.disabled = true;
+    void ctx.run(async () => {
+      const form = detectEvBtn.closest('form');
+      const inst = form?.elements.namedItem('everythingInstance')?.value?.trim() ?? '';
+      const st = await ctx.call('quick.everythingStatus', { instance: inst });
+      syncEvUI(st);
+      return st;
+    }, { success: (st) => (st?.available ? `${st.label}。` : (st?.label || '未检测到 Everything 运行。')) }).finally(() => {
+      detectEvBtn.disabled = false;
+    });
+  });
+  const syncEvUI = (st) => {
+    evStatus = st || { available: false, installed: false, label: '未安装 Everything' };
+    evBadge.className = evStatus.available ? 'status running' : 'status stopped';
+    evBadge.textContent = evStatus.label || (evStatus.available ? '已连接 Everything' : '未安装 Everything');
+    if (evStatus.available) {
+      evActionBtn.hidden = true;
+    } else {
+      evActionBtn.hidden = false;
+      evActionBtn.textContent = evStatus.installed ? '一键启动' : '一键安装 Everything';
+    }
+  };
+  syncEvUI(evStatus);
+
+  const dirRuleField = (name, label, initialDirs, { allowRestoreDefaults = false } = {}) => {
+    let dirs = Array.isArray(initialDirs) ? initialDirs.filter(Boolean) : [];
+    const hiddenInput = h('input', { type: 'hidden', name, value: JSON.stringify(dirs) });
+    const listBox = h('div', { className: 'dir-rule-list' });
+    const notifyChange = () => {
+      hiddenInput.value = JSON.stringify(dirs);
+      hiddenInput.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const renderList = () => {
+      if (!dirs.length) {
+        listBox.replaceChildren(h('div', { className: 'dir-rule-empty' }, '暂无目录'));
+        return;
+      }
+      listBox.replaceChildren(...dirs.map((dir, idx) => h('div', { className: 'dir-rule-row' },
+        h('span', { className: 'dir-rule-path', title: dir }, dir),
+        h('button', {
+          type: 'button',
+          className: 'ghost',
+          onClick: () => {
+            dirs = dirs.filter((_, i) => i !== idx);
+            renderList();
+            notifyChange();
+          },
+        }, '移除'),
+      )));
+    };
+    const addBtn = button('+ 添加目录', () => {
+      if (!ctx) return;
+      void ctx.call('settings.pickFolder', { title: `选择${label}` }).then((res) => {
+        const picked = String(res?.path || '').trim();
+        if (!picked) return;
+        if (!dirs.some((d) => d.toLowerCase() === picked.toLowerCase())) {
+          dirs = [...dirs, picked];
+          renderList();
+          notifyChange();
+        }
+      }).catch(() => {});
+    });
+    const restoreBtn = allowRestoreDefaults ? button('恢复默认', () => {
+      if (!ctx) return;
+      void ctx.call('settings.defaultPriorityDirs').then((res) => {
+        dirs = Array.isArray(res?.dirs) ? res.dirs : [];
+        renderList();
+        notifyChange();
+      }).catch(() => {});
+    }) : null;
+    renderList();
+    return h('div', { className: 'field full' },
+      h('label', {}, label),
+      hiddenInput,
+      h('div', { className: 'dir-rule-editor' },
+        listBox,
+        h('div', { className: 'actions' }, addBtn, restoreBtn),
+      ),
+    );
+  };
+
   return [group('外观', ...paletteFields(settings), field('font', '字体', { choices: fontChoices, value: settings.font || 'system' }),
     numbers('fontSize', '字号（px）', 11, 28), numbers('lineHeight', '行高', 1.1, 2.2, 'any')),
   group('启动与托盘',
@@ -1235,6 +1351,24 @@ function settingsFields(settings, runtime = {}) {
       conflictInputName: 'hotkey',
       conflictLabel: '主窗口快捷键',
     })),
+  group('快速搜索扩展',
+    h('div', { className: 'settings-toggles full' },
+      toggleRow('quickSearchAppsEnabled', '搜索本机应用（前缀 a）', '索引开始菜单、桌面与 Windows 应用，支持拼音模糊匹配。', settings.quickSearchAppsEnabled !== false),
+      toggleRow('quickSearchFilesEnabled', '通过 Everything 搜索本机文件（前缀 l）', '后台静默调用 Everything 索引，支持拼音全拼与首字母搜索。', settings.quickSearchFilesEnabled !== false),
+      toggleRow('explorerTypeToSearchEnabled', '资源管理器内直接打字筛选', '在文件资源管理器列表区直接敲字母或拼音筛选当前目录。', settings.explorerTypeToSearchEnabled !== false),
+      toggleRow('quickSwitchEnabled', '打开/保存对话框快速跳转（Ctrl+G）', '在系统文件对话框按 Ctrl+G 选择跳转目录，Ctrl+Shift+G 直跳最近资源管理器。', settings.quickSwitchEnabled !== false),
+      toggleRow('fileSearchExcludeNoise', '自动排除系统缓存与依赖目录', '默认过滤 WinSxS、Temp、回收站、node_modules、.git 对象等噪声路径。', settings.fileSearchExcludeNoise !== false),
+    ),
+    field('everythingInstance', 'Everything 实例名（可选）', {
+      value: settings.everythingInstance || '',
+      placeholder: '留空自动识别 1.4 / 1.5a',
+    }),
+    h('div', { className: 'field field-wide' },
+      h('label', {}, '索引与连接状态'),
+      h('div', { className: 'actions' }, appCountSpan, refreshAppsBtn, evBadge, evActionBtn, detectEvBtn),
+    ),
+    dirRuleField('fileSearchPriorityDirs', '优先目录（搜索与快速跳转优先展示）', settings.fileSearchPriorityDirs, { allowRestoreDefaults: true }),
+    dirRuleField('fileSearchExcludeDirs', '自定义排除目录', settings.fileSearchExcludeDirs)),
   group('审计保留', numbers('auditRetentionDays', '保留天数', 1, 3650), numbers('auditMaxEntries', '最多保留条数', 10, 500000))];
 }
 
@@ -1244,8 +1378,12 @@ async function settingsView(ctx) {
     ctx.call('settings.runtime').catch(() => ({})),
   ]);
   if (ctx.active()) applyAppearance(settings);
+  const arrayKeys = new Set(['fileSearchPriorityDirs', 'fileSearchExcludeDirs']);
   const allKeys = ['theme', 'glass', 'glassTransparency', 'font', 'hotkey', 'quickSearchHotkey', 'fontSize', 'lineHeight',
-    'auditRetentionDays', 'auditMaxEntries', 'autostart', 'minimizeToTray', 'closeToTray'];
+    'auditRetentionDays', 'auditMaxEntries', 'autostart', 'minimizeToTray', 'closeToTray',
+    'quickSearchAppsEnabled', 'quickSearchFilesEnabled', 'everythingInstance',
+    'explorerTypeToSearchEnabled', 'quickSwitchEnabled', 'fileSearchExcludeNoise',
+    'fileSearchPriorityDirs', 'fileSearchExcludeDirs'];
   const paletteInputs = ['theme', 'glass', 'glassTransparency'];
   const statusText = h('span', { className: 'settings-save-status muted' }, '所有设置均已保存');
   const discardBtn = button('放弃修改', () => {
@@ -1258,11 +1396,19 @@ async function settingsView(ctx) {
     statusText,
     h('div', { className: 'actions' }, discardBtn, submitBtn),
   );
-  const form = h('form', { autocomplete: 'off' }, settingsFields(settings, runtime), saveBar);
+  const form = h('form', { autocomplete: 'off' }, settingsFields(settings, runtime, ctx), saveBar);
   const collectPatch = () => {
     const data = new FormData(form);
     return Object.fromEntries(allKeys.map((key) => {
       const input = form.elements.namedItem(key);
+      if (arrayKeys.has(key)) {
+        try {
+          const parsed = JSON.parse(input?.value || '[]');
+          return [key, Array.isArray(parsed) ? parsed : []];
+        } catch {
+          return [key, []];
+        }
+      }
       if (input.type === 'checkbox') return [key, checked(data, key)];
       const value = 'valueAsNumber' in input && (input.type === 'number' || input.type === 'range') ? input.valueAsNumber : valueOf(data, key);
       return [key, value];
@@ -1273,6 +1419,7 @@ async function settingsView(ctx) {
     const dirty = allKeys.some((key) => {
       const a = patch[key];
       const b = settings[key];
+      if (arrayKeys.has(key)) return JSON.stringify(a || []) !== JSON.stringify(b || []);
       if (typeof a === 'number' && typeof b === 'number') return !Number.isFinite(a) || Math.abs(a - b) > 1e-6;
       return String(a ?? '') !== String(b ?? '');
     });

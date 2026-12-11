@@ -399,6 +399,7 @@ export function makeDialog() {
     run = undefined;
     if (previous?.isConnected) previous.focus();
     else if (!document.activeElement || document.activeElement === document.body) byId('page-title').focus();
+    previous = undefined;
   });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -533,6 +534,10 @@ export function loadTwoPhaseFavicons({ ctx, action, cache, entries, isStale }) {
       const safe = safeFavicon(raw);
       const entry = byId.get(id);
       if (!safe || !entry) continue;
+      if (!cache.has(entry.cacheKey) && cache.size >= 300) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
       cache.set(entry.cacheKey, safe);
       entry.applyFavicon(safe);
     }

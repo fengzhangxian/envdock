@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"envdock/internal/winsys"
 	"github.com/egoist/mygo"
 )
 
@@ -18,6 +22,12 @@ const (
 	quickBlurGraceMillis = 240
 	quickEvalTimeout     = 2 * time.Second
 )
+
+type quickEvalJob struct {
+	page   *mygo.Page
+	script string
+	label  string
+}
 
 func evalAsync(page *mygo.Page, script, label string) {
 	if page == nil {
@@ -32,13 +42,58 @@ func evalAsync(page *mygo.Page, script, label string) {
 	}()
 }
 
+// enqueueQuickEval serializes quick-search window JS events in strict FIFO order
+// so rapid Explorer Find-as-you-type chars never outrun quick-open.
+func (s *Services) enqueueQuickEval(page *mygo.Page, script, label string) {
+	if page == nil {
+		return
+	}
+	s.quickEvalMu.Lock()
+	if s.quickEvalClosed {
+		s.quickEvalMu.Unlock()
+		return
+	}
+	if s.quickEvalCh == nil {
+		ch := make(chan quickEvalJob, 64)
+		s.quickEvalCh = ch
+		go func() {
+			for job := range ch {
+				ctx, cancel := context.WithTimeout(context.Background(), quickEvalTimeout)
+				if _, err := job.page.EvalContext(ctx, job.script); err != nil {
+					log.Printf("EnvDock %s: %v", job.label, err)
+				}
+				cancel()
+			}
+		}()
+	}
+	ch := s.quickEvalCh
+	select {
+	case ch <- quickEvalJob{page: page, script: script, label: label}:
+	default:
+		evalAsync(page, script, label)
+	}
+	s.quickEvalMu.Unlock()
+}
+
+func (s *Services) stopQuickEvalWorker() {
+	s.quickEvalMu.Lock()
+	if !s.quickEvalClosed {
+		s.quickEvalClosed = true
+		if s.quickEvalCh != nil {
+			close(s.quickEvalCh)
+			s.quickEvalCh = nil
+		}
+	}
+	s.quickEvalMu.Unlock()
+}
+
 func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) error {
 	win, err := createWindow(mygo.WindowOptions{
 		Title:           "EnvDock 快速搜索",
 		Width:           quickDefaultWidth,
 		Height:          quickDefaultHeight,
-		MinWidth:        420,
-		MinHeight:       60,
+		MinWidth:        360,
+		MinHeight:       44,
 		Frameless:       true,
 		CornerRadius:    quickCornerRadius,
 		AlwaysOnTop:     true,
@@ -72,11 +127,26 @@ func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) er
 		}
 	})
 	win.OnBlur(func() {
-		if *quitting || !win.IsVisible() || services.quickHiding.Load() {
+		if *quitting || !win.IsVisible() || services.quickHiding.Load() || services.quickDragging.Load() {
 			return
 		}
 		if time.Now().UnixMilli()-services.quickShownAt.Load() < quickBlurGraceMillis {
 			return
+		}
+		// When docked beneath an active Open/Save file dialog, collapse back to
+		// the compact bottom-docked bar ONLY if focus actually returned to that dialog.
+		// If the user clicked another app (e.g. Chrome/Arke), hide cleanly so the bar
+		// never floats on top of unrelated windows.
+		if services.dialogDockedActive.Load() {
+			dlgHwnd := services.dialogDockedHWND.Load()
+			if dlgHwnd != 0 && winsys.ForegroundWindow() == dlgHwnd {
+				if dlgInfo, ok := winsys.InspectFileDialog(dlgHwnd); ok {
+					services.showDialogDockOnMain(dlgInfo, "")
+					return
+				}
+			}
+			services.dialogDockedActive.Store(false)
+			services.dialogDockedHWND.Store(0)
 		}
 		services.hideQuickSearchOnMain(win)
 	})
@@ -92,6 +162,13 @@ func (s *Services) hideQuickSearchOnMain(win *mygo.Window) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	s.dialogDockedActive.Store(false)
+	s.dialogDockedHWND.Store(0)
+	s.explorerOpenMu.Lock()
+	s.explorerOpenHWND = 0
+	s.explorerOpenPending = false
+	s.explorerPendingChars = ""
+	s.explorerOpenMu.Unlock()
 	sessionGen := s.quickSessionGen.Load()
 	hideGen := s.quickHideGen.Add(1)
 	s.quickHiding.Store(true)
@@ -140,6 +217,13 @@ func (s *Services) showQuickSearchOnMain() {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	s.dialogDockedActive.Store(false)
+	s.dialogDockedHWND.Store(0)
+	s.explorerOpenMu.Lock()
+	s.explorerOpenHWND = 0
+	s.explorerOpenPending = false
+	s.explorerPendingChars = ""
+	s.explorerOpenMu.Unlock()
 	sessionGen := s.quickSessionGen.Add(1)
 	s.quickHideGen.Add(1)
 	s.quickHiding.Store(false)
@@ -152,14 +236,482 @@ func (s *Services) showQuickSearchOnMain() {
 	if y+h > wa.Y+wa.Height-16 {
 		y = wa.Y + max(16, (wa.Height-h)/3)
 	}
+	// Inspect active Open/Save file dialog BEFORE win.Show/win.Focus so
+	// GetForegroundWindow() still sees the live dialog even during its startup retry window.
+	var activeDialog *winsys.FileDialogInfo
+	if info, ok := s.ActiveDialogInfo(); ok {
+		activeDialog = &info
+	}
 	win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
 	win.Show()
 	win.Focus()
 	cornerRadius := int(win.CornerRadius())
-	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:{gen:%d,cornerRadius:%d}}))`, sessionGen, cornerRadius)
-	evalAsync(win.Page(), script, "quick open event")
+	detailBytes, _ := json.Marshal(struct {
+		Gen          uint64                 `json:"gen"`
+		CornerRadius int                    `json:"cornerRadius"`
+		Mode         string                 `json:"mode"`
+		ActiveDialog *winsys.FileDialogInfo `json:"activeDialog,omitempty"`
+	}{
+		Gen:          sessionGen,
+		CornerRadius: cornerRadius,
+		Mode:         "launcher",
+		ActiveDialog: activeDialog,
+	})
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:%s}))`, string(detailBytes))
+	s.enqueueQuickEval(win.Page(), script, "quick open event")
+}
+
+func (s *Services) handleShellEvent(ev winsys.ShellEvent) {
+	switch ev.Kind {
+	case winsys.ShellEventExplorerType:
+		// If the user types 2-3 letters quickly before quickWindow finishes
+		// taking focus, buffer chars while ExplorerFolderForHWND is still in
+		// flight, or enqueue append-char strictly after quick-open in FIFO order.
+		s.explorerOpenMu.Lock()
+		alreadyOpening := s.explorerOpenHWND == ev.TargetHWND && time.Since(s.explorerOpenAt) < 800*time.Millisecond
+		if alreadyOpening {
+			if s.explorerOpenPending {
+				s.explorerPendingChars += string(ev.Char)
+				s.explorerOpenMu.Unlock()
+				return
+			}
+			win := s.quickWindow.Load()
+			if win != nil && !win.IsDestroyed() {
+				payload, _ := json.Marshal(struct {
+					Char string `json:"char"`
+				}{Char: string(ev.Char)})
+				s.enqueueQuickEval(win.Page(), fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-append-char',{detail:%s}))`, string(payload)), "explorer filter append char")
+			}
+			s.explorerOpenMu.Unlock()
+			return
+		}
+		s.explorerOpenHWND = ev.TargetHWND
+		s.explorerOpenAt = time.Now()
+		s.explorerOpenPending = true
+		s.explorerPendingChars = string(ev.Char)
+		s.explorerOpenMu.Unlock()
+
+		dir := winsys.ExplorerFolderForHWND(ev.TargetHWND)
+		if dir == "" {
+			s.explorerOpenMu.Lock()
+			if s.explorerOpenHWND == ev.TargetHWND {
+				s.explorerOpenHWND = 0
+				s.explorerOpenPending = false
+				s.explorerPendingChars = ""
+			}
+			s.explorerOpenMu.Unlock()
+			if w := s.shellWatcher.Load(); w != nil {
+				w.MarkExplorerVirtual(ev.TargetHWND)
+			}
+			return
+		}
+		rc, hasRect := winsys.GetWindowBounds(ev.TargetHWND)
+		mygo.RunOnMain(func() {
+			s.showExplorerFilterOnMain(ev.TargetHWND, dir, rc, hasRect)
+		})
+	case winsys.ShellEventQuickSwitch:
+		if _, ok := winsys.InspectFileDialog(ev.TargetHWND); !ok {
+			return
+		}
+		if ev.Instant {
+			// Ctrl+Shift+G: jump straight to the most recently active Explorer window.
+			folders := winsys.ListExplorerFolders(s.LastExplorerHWND())
+			if len(folders) > 0 {
+				if err := winsys.NavigateFileDialog(ev.TargetHWND, folders[0].Path); err == nil {
+					return
+				}
+			}
+		}
+		dlgInfo, ok := winsys.InspectFileDialog(ev.TargetHWND)
+		if !ok {
+			return
+		}
+		mygo.RunOnMain(func() {
+			s.showQuickSwitchOnMain(dlgInfo)
+		})
+	case winsys.ShellEventDialogActive:
+		syncedDir := ""
+		if ev.AutoSyncDir != "" {
+			curDir := winsys.FileDialogCurrentDir(ev.TargetHWND)
+			if curDir == "" || !strings.EqualFold(filepath.Clean(curDir), filepath.Clean(ev.AutoSyncDir)) {
+				if err := winsys.NavigateFileDialog(ev.TargetHWND, ev.AutoSyncDir); err == nil {
+					syncedDir = ev.AutoSyncDir
+				}
+			}
+		}
+		dlgInfo, ok := winsys.InspectFileDialog(ev.TargetHWND)
+		if !ok {
+			return
+		}
+		mygo.RunOnMain(func() {
+			s.showDialogDockOnMain(dlgInfo, syncedDir)
+		})
+	case winsys.ShellEventDialogMoved:
+		if !s.dialogDockedActive.Load() || s.dialogDockedHWND.Load() != ev.TargetHWND {
+			return
+		}
+		dlgInfo, ok := winsys.InspectFileDialog(ev.TargetHWND)
+		if !ok {
+			return
+		}
+		mygo.RunOnMain(func() {
+			s.repositionDialogDockOnMain(dlgInfo)
+		})
+	case winsys.ShellEventDialogInactive:
+		if !s.dialogDockedActive.Load() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			if !s.dialogDockedActive.Load() {
+				return
+			}
+			if ev.TargetHWND != 0 && s.dialogDockedHWND.Load() != ev.TargetHWND {
+				return
+			}
+			if win := s.quickWindow.Load(); win != nil && !win.IsDestroyed() {
+				s.hideQuickSearchOnMain(win)
+			}
+		})
+	}
+}
+
+func (s *Services) showExplorerFilterOnMain(explorerHWND uintptr, dir string, rc winsys.WindowRect, hasRect bool) {
+	win := s.quickWindow.Load()
+	if win == nil || win.IsDestroyed() {
+		s.explorerOpenMu.Lock()
+		if s.explorerOpenHWND == explorerHWND {
+			s.explorerOpenHWND = 0
+			s.explorerOpenPending = false
+			s.explorerPendingChars = ""
+		}
+		s.explorerOpenMu.Unlock()
+		return
+	}
+
+	// Atomically verify this explorer-filter open was not canceled or superseded
+	// by Alt+Space / Ctrl+G / Hide while ExplorerFolderForHWND was running.
+	s.explorerOpenMu.Lock()
+	if !s.explorerOpenPending || s.explorerOpenHWND != explorerHWND {
+		s.explorerOpenMu.Unlock()
+		return
+	}
+	initialChars := s.explorerPendingChars
+	s.explorerPendingChars = ""
+	s.explorerOpenPending = false
+	s.dialogDockedActive.Store(false)
+	s.dialogDockedHWND.Store(0)
+
+	sessionGen := s.quickSessionGen.Add(1)
+	s.quickHideGen.Add(1)
+	s.quickHiding.Store(false)
+	s.quickResizeSeq = 0
+
+	bounds := dockedPopupBounds(rc, hasRect, 520, quickDefaultHeight, true)
+	win.SetBounds(bounds)
+	win.SetOpacity(1)
+	s.quickShownAt.Store(time.Now().UnixMilli())
+	win.Show()
+	win.Focus()
+
+	detailBytes, _ := json.Marshal(struct {
+		Gen          uint64 `json:"gen"`
+		CornerRadius int    `json:"cornerRadius"`
+		Mode         string `json:"mode"`
+		ExplorerHWND uint64 `json:"explorerHwnd"`
+		Dir          string `json:"dir"`
+		InitialChar  string `json:"initialChar"`
+	}{
+		Gen:          sessionGen,
+		CornerRadius: int(win.CornerRadius()),
+		Mode:         "explorer-filter",
+		ExplorerHWND: uint64(explorerHWND),
+		Dir:          dir,
+		InitialChar:  initialChars,
+	})
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:%s}))`, string(detailBytes))
+	s.enqueueQuickEval(win.Page(), script, "explorer filter open event")
+	s.explorerOpenMu.Unlock()
+}
+
+func (s *Services) showQuickSwitchOnMain(dlg winsys.FileDialogInfo) {
+	win := s.quickWindow.Load()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	s.dialogDockedActive.Store(true)
+	s.dialogDockedHWND.Store(dlg.HWND)
+	s.explorerOpenMu.Lock()
+	s.explorerOpenHWND = 0
+	s.explorerOpenPending = false
+	s.explorerPendingChars = ""
+	s.explorerOpenMu.Unlock()
+	sessionGen := s.quickSessionGen.Add(1)
+	s.quickHideGen.Add(1)
+	s.quickHiding.Store(false)
+	s.quickResizeSeq = 0
+
+	rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
+	bounds := dockedPopupBounds(rc, true, 620, 360, false)
+	win.SetBounds(bounds)
+	win.SetOpacity(1)
+	s.quickShownAt.Store(time.Now().UnixMilli())
+	win.Show()
+	win.Focus()
+
+	detailBytes, _ := json.Marshal(struct {
+		Gen          uint64                `json:"gen"`
+		CornerRadius int                   `json:"cornerRadius"`
+		Mode         string                `json:"mode"`
+		ActiveDialog winsys.FileDialogInfo `json:"activeDialog"`
+	}{
+		Gen:          sessionGen,
+		CornerRadius: int(win.CornerRadius()),
+		Mode:         "quick-switch",
+		ActiveDialog: dlg,
+	})
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:%s}))`, string(detailBytes))
+	s.enqueueQuickEval(win.Page(), script, "quick switch open event")
+}
+
+const dialogDockHeight = 46
+
+func (s *Services) showDialogDockOnMain(dlg winsys.FileDialogInfo, autoSyncedDir string) {
+	win := s.quickWindow.Load()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	// Do not hijack if the user currently has quick-search actively focused for another mode.
+	if win.IsVisible() && win.IsFocused() && !s.dialogDockedActive.Load() {
+		return
+	}
+	s.explorerOpenMu.Lock()
+	s.explorerOpenHWND = 0
+	s.explorerOpenPending = false
+	s.explorerPendingChars = ""
+	s.explorerOpenMu.Unlock()
+
+	s.dialogDockedActive.Store(true)
+	s.dialogDockedHWND.Store(dlg.HWND)
+	sessionGen := s.quickSessionGen.Add(1)
+	s.quickHideGen.Add(1)
+	s.quickHiding.Store(false)
+	s.quickResizeSeq = 0
+
+	rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
+	bounds := dialogBottomDockBounds(rc, dialogDockHeight)
+	win.SetBounds(bounds)
+	win.SetOpacity(1)
+	s.quickShownAt.Store(time.Now().UnixMilli())
+	// Show without activating so keyboard focus stays in the Open/Save dialog filename box.
+	win.ShowInactive()
+
+	// Re-check dialog frame once after open animation/layout finishes so centering stays exact.
+	go func(target uintptr, expectedGen uint64) {
+		time.Sleep(140 * time.Millisecond)
+		if !s.dialogDockedActive.Load() || s.dialogDockedHWND.Load() != target || s.quickSessionGen.Load() != expectedGen {
+			return
+		}
+		if fresh, ok := winsys.InspectFileDialog(target); ok {
+			mygo.RunOnMain(func() {
+				if s.quickSessionGen.Load() == expectedGen {
+					s.repositionDialogDockOnMain(fresh)
+				}
+			})
+		}
+	}(dlg.HWND, sessionGen)
+
+	detailBytes, _ := json.Marshal(struct {
+		Gen           uint64                `json:"gen"`
+		CornerRadius  int                   `json:"cornerRadius"`
+		Mode          string                `json:"mode"`
+		ActiveDialog  winsys.FileDialogInfo `json:"activeDialog"`
+		AutoSyncedDir string                `json:"autoSyncedDir,omitempty"`
+	}{
+		Gen:           sessionGen,
+		CornerRadius:  int(win.CornerRadius()),
+		Mode:          "dialog-dock",
+		ActiveDialog:  dlg,
+		AutoSyncedDir: autoSyncedDir,
+	})
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:%s}))`, string(detailBytes))
+	s.enqueueQuickEval(win.Page(), script, "dialog dock open event")
+}
+
+func (s *Services) repositionDialogDockOnMain(dlg winsys.FileDialogInfo) {
+	if !s.dialogDockedActive.Load() || s.dialogDockedHWND.Load() != dlg.HWND {
+		return
+	}
+	win := s.quickWindow.Load()
+	if win == nil || win.IsDestroyed() || !win.IsVisible() || s.quickHiding.Load() {
+		return
+	}
+	cur := win.Bounds()
+	rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
+	h := cur.Height
+	if h < dialogDockHeight {
+		h = dialogDockHeight
+	}
+	bounds := dialogBottomDockBounds(rc, h)
+	win.SetBounds(bounds)
+}
+
+func dialogBottomDockBounds(physRect winsys.WindowRect, desiredH int) mygo.Rectangle {
+	wa := activeDisplayWorkArea()
+	var disp mygo.Display
+	var mon winsys.MonitorPhysInfo
+	hasMon := false
+	if m, ok := winsys.MonitorInfoForRect(physRect); ok {
+		mon = m
+		if d, matched := matchDisplayForMonitor(m); matched && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+			disp = d
+			wa = d.WorkArea
+			hasMon = true
+		}
+	}
+	h := min(desiredH, max(44, wa.Height-48))
+	w := min(520, max(360, wa.Width-32))
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + wa.Height - h - 12
+	if hasMon {
+		scale := disp.ScaleFactor
+		if scale <= 0 {
+			scale = 1
+		}
+		left := disp.Bounds.X + int(math.Round(float64(physRect.Left-mon.MonitorRect.Left)/scale))
+		right := disp.Bounds.X + int(math.Round(float64(physRect.Right-mon.MonitorRect.Left)/scale))
+		bottom := disp.Bounds.Y + int(math.Round(float64(physRect.Bottom-mon.MonitorRect.Top)/scale))
+		dlgW := right - left
+		if dlgW > 0 {
+			w = min(520, max(360, min(dlgW-24, wa.Width-32)))
+			if dlgW < 384 {
+				w = max(360, min(dlgW, wa.Width-32))
+			}
+			x = left + (dlgW-w)/2
+		}
+		y = bottom + 4
+		if y+h > wa.Y+wa.Height-8 {
+			// Dialog is near the bottom edge of the screen: dock cleanly along bottom edge.
+			y = max(wa.Y+16, wa.Y+wa.Height-h-8)
+		}
+	}
+	if x < wa.X+12 {
+		x = wa.X + 12
+	}
+	if x+w > wa.X+wa.Width-12 {
+		x = wa.X + wa.Width - 12 - w
+	}
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
+}
+
+func matchDisplayForMonitor(mon winsys.MonitorPhysInfo) (mygo.Display, bool) {
+	displays := mygo.Screen.Displays()
+	if len(displays) == 0 {
+		return mygo.Screen.PrimaryDisplay(), false
+	}
+	if mon.IsPrimary {
+		for _, d := range displays {
+			if d.Primary {
+				return d, true
+			}
+		}
+		return mygo.Screen.PrimaryDisplay(), true
+	}
+	monW := float64(mon.MonitorRect.Right - mon.MonitorRect.Left)
+	monH := float64(mon.MonitorRect.Bottom - mon.MonitorRect.Top)
+	bestIdx := -1
+	bestScore := math.MaxFloat64
+	for i, d := range displays {
+		if d.Primary {
+			continue
+		}
+		sc := d.ScaleFactor
+		if sc <= 0 {
+			sc = 1
+		}
+		// Compare physical dimensions and side-of-primary sign to handle mixed-DPI
+		// multi-monitor layouts without relying on mygo's internal origin scaling.
+		dw := math.Abs(float64(d.Bounds.Width)*sc - monW)
+		dh := math.Abs(float64(d.Bounds.Height)*sc - monH)
+		sidePenalty := 0.0
+		if (mon.MonitorRect.Left < 0) != (d.Bounds.X < 0) {
+			sidePenalty += 5000
+		}
+		if (mon.MonitorRect.Top < 0) != (d.Bounds.Y < 0) {
+			sidePenalty += 5000
+		}
+		// Small origin tie-breaker differentiates 3+ identical-resolution monitors
+		// arranged on the same side of the primary display.
+		ox := math.Abs(float64(d.Bounds.X)*sc - float64(mon.MonitorRect.Left))
+		oy := math.Abs(float64(d.Bounds.Y)*sc - float64(mon.MonitorRect.Top))
+		score := dw + dh + sidePenalty + (ox+oy)*0.01
+		if score < bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return displays[bestIdx], true
+	}
+	return mygo.Screen.PrimaryDisplay(), false
+}
+
+func dockedPopupBounds(physRect winsys.WindowRect, hasRect bool, desiredW, desiredH int, bottomRight bool) mygo.Rectangle {
+	wa := activeDisplayWorkArea()
+	var disp mygo.Display
+	var mon winsys.MonitorPhysInfo
+	hasMon := false
+	if hasRect {
+		if m, ok := winsys.MonitorInfoForRect(physRect); ok {
+			mon = m
+			if d, matched := matchDisplayForMonitor(m); matched && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+				disp = d
+				wa = d.WorkArea
+				hasMon = true
+			}
+		}
+	}
+
+	w := min(desiredW, max(420, wa.Width-32))
+	h := min(desiredH, max(68, wa.Height-48))
+
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + max(44, wa.Height*15/100)
+	if hasRect && hasMon {
+		scale := disp.ScaleFactor
+		if scale <= 0 {
+			scale = 1
+		}
+		// Scale relative to the target monitor's own physical origin and offset
+		// from disp.Bounds so mixed-DPI multi-monitor coordinates stay exact.
+		left := disp.Bounds.X + int(math.Round(float64(physRect.Left-mon.MonitorRect.Left)/scale))
+		top := disp.Bounds.Y + int(math.Round(float64(physRect.Top-mon.MonitorRect.Top)/scale))
+		right := disp.Bounds.X + int(math.Round(float64(physRect.Right-mon.MonitorRect.Left)/scale))
+		bottom := disp.Bounds.Y + int(math.Round(float64(physRect.Bottom-mon.MonitorRect.Top)/scale))
+		if bottomRight {
+			// Classic Explorer Find-as-you-type placement: lower-right inside Explorer.
+			x = right - w - 20
+			y = bottom - max(h, 300) - 24
+		} else {
+			// Quick Switch placement: centered horizontally over the Open/Save dialog.
+			x = (left+right)/2 - w/2
+			y = top + 72
+		}
+	}
+	if x < wa.X+16 {
+		x = wa.X + 16
+	}
+	if x+w > wa.X+wa.Width-16 {
+		x = wa.X + wa.Width - 16 - w
+	}
+	if y < wa.Y+16 {
+		y = wa.Y + 16
+	}
+	if y+h > wa.Y+wa.Height-16 {
+		y = max(wa.Y+16, wa.Y+wa.Height-16-h)
+	}
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
 }
 
 func activeDisplayWorkArea() mygo.Rectangle {
@@ -272,4 +824,52 @@ func (s *Services) NotifyQuickSearchSettingsChanged() {
 		return
 	}
 	evalAsync(quick.Page(), `window.dispatchEvent(new CustomEvent('envdock:settings-changed'))`, "quick settings sync")
+}
+
+// MarkQuickDragPending pauses blur-auto-hide while keeping the quick search
+// window visible and foreground long enough to hand activation to the drag broker.
+func (s *Services) MarkQuickDragPending() {
+	s.quickDragging.Store(true)
+}
+
+// BeginQuickDrag truly hides the quick search window once the drag broker owns
+// foreground focus, releasing WebView2 capture and exposing the drop target.
+func (s *Services) BeginQuickDrag() {
+	s.quickDragging.Store(true)
+	mygo.RunOnMain(func() {
+		winsys.ReleaseMouseCapture()
+		win := s.quickWindow.Load()
+		if win == nil || win.IsDestroyed() || !win.IsVisible() {
+			return
+		}
+		win.Hide()
+	})
+}
+
+// EndQuickDrag finishes a native file drag session. When dropped into a target
+// window, the quick search bar resets cleanly in hidden state; when cancelled,
+// it restores to the foreground so the user can keep picking results.
+func (s *Services) EndQuickDrag(dropped bool) {
+	s.quickDragging.Store(false)
+	mygo.RunOnMain(func() {
+		win := s.quickWindow.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		if dropped {
+			sessionGen := s.quickSessionGen.Load()
+			if page := win.Page(); page != nil {
+				script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-hide',{detail:{gen:%d}}))`, sessionGen)
+				evalAsync(page, script, "quick hide after drag")
+			}
+			win.SetOpacity(1)
+			return
+		}
+		if !s.quickHiding.Load() {
+			s.quickShownAt.Store(time.Now().UnixMilli())
+			win.SetOpacity(1)
+			win.Show()
+			win.Focus()
+		}
+	})
 }

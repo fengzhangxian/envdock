@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"envdock/internal/store"
+	"envdock/internal/winsys"
 )
 
 // Config 将连接地址与认证信息分开；列表及审计记录不解密密码。
@@ -73,13 +74,28 @@ type Settings struct {
 	FavoriteSyncIntervalMinutes int     `json:"favoriteSyncIntervalMinutes"`
 	FavoriteSyncChromeBookmarks bool    `json:"favoriteSyncChromeBookmarks"`
 	FavoriteSyncChromeInfinity  bool    `json:"favoriteSyncChromeInfinity"`
+	QuickSearchAppsEnabled      bool     `json:"quickSearchAppsEnabled"`
+	QuickSearchFilesEnabled     bool     `json:"quickSearchFilesEnabled"`
+	EverythingInstance          string   `json:"everythingInstance"`
+	QuickSwitchEnabled          bool     `json:"quickSwitchEnabled"`
+	ExplorerTypeToSearchEnabled bool     `json:"explorerTypeToSearchEnabled"`
+	FileSearchExcludeNoise      bool     `json:"fileSearchExcludeNoise"`
+	FileSearchPriorityDirs      []string `json:"fileSearchPriorityDirs"`
+	FileSearchExcludeDirs       []string `json:"fileSearchExcludeDirs"`
 }
 
 func Defaults() Settings {
+	priorityDirs := winsys.DefaultPriorityDirs()
+	if priorityDirs == nil {
+		priorityDirs = []string{}
+	}
 	cfg := Settings{
 		Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5,
 		QuickSearchHotkey: DefaultQuickSearchHotkey, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000,
 		FavoriteSyncEnabled: false, FavoriteSyncIntervalMinutes: 30, FavoriteSyncChromeBookmarks: true, FavoriteSyncChromeInfinity: true,
+		QuickSearchAppsEnabled: true, QuickSearchFilesEnabled: true, EverythingInstance: "",
+		QuickSwitchEnabled: true, ExplorerTypeToSearchEnabled: true, FileSearchExcludeNoise: true,
+		FileSearchPriorityDirs: priorityDirs, FileSearchExcludeDirs: []string{},
 	}
 	cfg.GlassTransparency = cfg.Glass
 	return cfg

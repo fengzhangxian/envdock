@@ -66,13 +66,112 @@ func OpenURL(rawURL string) error {
 		// with the interactive user's unelevated token, without passing the
 		// URL through explorer.exe's command-line parser (which misparses
 		// query strings, fragments, commas, or long URLs and opens File Explorer).
-		if err := openURLViaDesktopShell(address); err != nil {
+		if err := shellExecuteViaDesktop(address, "", "", "open", windows.SW_SHOWNORMAL); err != nil {
 			return fmt.Errorf("open URL through the desktop shell: %w", err)
 		}
 		return nil
 	}
 	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), windows.StringToUTF16Ptr(address), nil, nil, windows.SW_SHOWNORMAL); err != nil {
 		return fmt.Errorf("open URL in default browser: %w", err)
+	}
+	return nil
+}
+
+// LaunchDesktopTarget launches an installed application, shortcut, or
+// shell:AppsFolder target. When asAdmin is false and EnvDock is elevated, it
+// delegates through the desktop explorer.exe COM object so the target runs at
+// medium integrity instead of inheriting administrator privileges.
+func LaunchDesktopTarget(target, args, workDir string, asAdmin bool) error {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.ContainsAny(target, "\x00\r\n") {
+		return errors.New("启动目标无效")
+	}
+	if strings.ContainsAny(args, "\x00\r\n") || strings.ContainsAny(workDir, "\x00\r\n") {
+		return errors.New("启动参数或工作目录无效")
+	}
+	if asAdmin {
+		if strings.HasPrefix(strings.ToLower(target), "shell:") {
+			return errors.New("商店应用不支持以管理员身份运行")
+		}
+		var argsPtr, dirPtr *uint16
+		var err error
+		if args != "" {
+			if argsPtr, err = windows.UTF16PtrFromString(args); err != nil {
+				return err
+			}
+		}
+		if workDir != "" {
+			if dirPtr, err = windows.UTF16PtrFromString(workDir); err != nil {
+				return err
+			}
+		}
+		targetPtr, err := windows.UTF16PtrFromString(target)
+		if err != nil {
+			return err
+		}
+		if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("runas"), targetPtr, argsPtr, dirPtr, windows.SW_SHOWNORMAL); err != nil {
+			return fmt.Errorf("以管理员身份运行失败：%w", err)
+		}
+		return nil
+	}
+	if IsElevated() {
+		if err := shellExecuteViaDesktop(target, args, workDir, "open", windows.SW_SHOWNORMAL); err != nil {
+			return fmt.Errorf("通过桌面启动应用失败：%w", err)
+		}
+		return nil
+	}
+	var argsPtr, dirPtr *uint16
+	var err error
+	if args != "" {
+		if argsPtr, err = windows.UTF16PtrFromString(args); err != nil {
+			return err
+		}
+	}
+	if workDir != "" {
+		if dirPtr, err = windows.UTF16PtrFromString(workDir); err != nil {
+			return err
+		}
+	}
+	targetPtr, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), targetPtr, argsPtr, dirPtr, windows.SW_SHOWNORMAL); err != nil {
+		return fmt.Errorf("启动应用失败：%w", err)
+	}
+	return nil
+}
+
+// OpenPath opens a local file or folder with its default handler without
+// propagating administrator privileges when EnvDock is elevated.
+func OpenPath(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" || strings.ContainsAny(path, "\x00\r\n") {
+		return errors.New("路径无效")
+	}
+	return LaunchDesktopTarget(path, "", "", false)
+}
+
+// RevealInExplorer opens File Explorer and highlights the given file or folder.
+func RevealInExplorer(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" || strings.ContainsAny(path, "\x00\r\n\"") {
+		return errors.New("路径无效")
+	}
+	winDir, err := windows.GetWindowsDirectory()
+	if err != nil {
+		return fmt.Errorf("定位 Windows 目录失败：%w", err)
+	}
+	explorer := winDir + `\explorer.exe`
+	arg := `/select,"` + path + `"`
+	if IsElevated() {
+		if err := shellExecuteViaDesktop(explorer, arg, "", "open", windows.SW_SHOWNORMAL); err != nil {
+			return fmt.Errorf("打开所在文件夹失败：%w", err)
+		}
+		return nil
+	}
+	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), windows.StringToUTF16Ptr(explorer), windows.StringToUTF16Ptr(arg), nil, windows.SW_SHOWNORMAL); err != nil {
+		return fmt.Errorf("打开所在文件夹失败：%w", err)
 	}
 	return nil
 }
@@ -233,15 +332,15 @@ func freeBSTR(bstr uintptr) {
 	}
 }
 
-func openURLViaDesktopShell(address string) error {
+func shellExecuteViaDesktop(target, args, workDir, verb string, show int32) error {
 	errCh := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		errCh <- withDesktopShellDispatch(func(shellDisp *iDispatch, execDispID int32) error {
-			// Allow the browser window launched by explorer.exe to take foreground focus.
+			// Allow the target window launched by explorer.exe to take foreground focus.
 			_, _, _ = procAllowSetForeground.Call(uintptr(asfwAny))
-			return invokeDesktopShellExecute(shellDisp, execDispID, address, windows.SW_SHOWNORMAL)
+			return invokeDesktopShellExecuteFull(shellDisp, execDispID, target, args, workDir, verb, show)
 		})
 	}()
 	return <-errCh
@@ -402,25 +501,52 @@ func withDesktopShellDispatch(fn func(shellDisp *iDispatch, execDispID int32) er
 }
 
 func invokeDesktopShellExecute(shellDisp *iDispatch, execDispID int32, target string, show int32) error {
+	return invokeDesktopShellExecuteFull(shellDisp, execDispID, target, "", "", "open", show)
+}
+
+func invokeDesktopShellExecuteFull(shellDisp *iDispatch, execDispID int32, target, cmdArgs, workDir, verb string, show int32) error {
 	bstrFile, err := allocBSTR(target)
 	if err != nil {
 		return err
 	}
 	defer freeBSTR(bstrFile)
 
-	bstrOpen, err := allocBSTR("open")
+	var vArgs comVariant
+	if cmdArgs != "" {
+		bstrArgs, err := allocBSTR(cmdArgs)
+		if err != nil {
+			return err
+		}
+		defer freeBSTR(bstrArgs)
+		vArgs = comVariant{vt: vtBSTR, val: bstrArgs}
+	}
+
+	var vDir comVariant
+	if workDir != "" {
+		bstrDir, err := allocBSTR(workDir)
+		if err != nil {
+			return err
+		}
+		defer freeBSTR(bstrDir)
+		vDir = comVariant{vt: vtBSTR, val: bstrDir}
+	}
+
+	if verb == "" {
+		verb = "open"
+	}
+	bstrVerb, err := allocBSTR(verb)
 	if err != nil {
 		return err
 	}
-	defer freeBSTR(bstrOpen)
+	defer freeBSTR(bstrVerb)
 
 	// IDispatch::Invoke receives arguments in reverse order of:
 	// ShellExecute(File, vArgs, vDir, vOperation, vShow)
 	args := [5]comVariant{
 		{vt: vtI4, val: uintptr(uint32(show))},
-		{vt: vtBSTR, val: bstrOpen},
-		{vt: vtEmpty},
-		{vt: vtEmpty},
+		{vt: vtBSTR, val: bstrVerb},
+		vDir,
+		vArgs,
 		{vt: vtBSTR, val: bstrFile},
 	}
 	params := comDispParams{

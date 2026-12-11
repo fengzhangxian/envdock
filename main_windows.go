@@ -31,6 +31,9 @@ func main() {
 	if handled, code := winsys.HandleElevatedArgs(args); handled {
 		os.Exit(code)
 	}
+	if handled, code := winsys.HandleDragBrokerArgs(args); handled {
+		os.Exit(code)
+	}
 	if err := run(args); err != nil {
 		fmt.Fprintln(os.Stderr, "EnvDock:", err)
 		// 提权重启与普通启动都带参数，界面启动失败时必须弹窗，不能只写
@@ -145,12 +148,17 @@ func run(args []string) error {
 	}()
 	go func() { defer close(retained); svc.RunRetention(lifetime) }()
 	go func() { defer close(synced); svc.RunFavoriteSync(lifetime) }()
+	go svc.WarmQuickApps()
+	go winsys.WarmDragBroker()
+	defer winsys.CloseDragBroker()
 	e = desktop.Run(ui, desktop.Options{
-		InitialHotkey:            settings.Hotkey,
-		InitialQuickSearchHotkey: settings.QuickSearchHotkey,
-		Services:                 platform,
-		MinimizeToTray:           settings.MinimizeToTray,
-		CloseToTray:              settings.CloseToTray,
+		InitialHotkey:               settings.Hotkey,
+		InitialQuickSearchHotkey:    settings.QuickSearchHotkey,
+		Services:                    platform,
+		MinimizeToTray:              settings.MinimizeToTray,
+		CloseToTray:                 settings.CloseToTray,
+		QuickSwitchEnabled:          settings.QuickSwitchEnabled,
+		ExplorerTypeToSearchEnabled: settings.ExplorerTypeToSearchEnabled,
 	}, svc.Call)
 	end()
 	select {

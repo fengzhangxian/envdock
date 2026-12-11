@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/url"
 
+	"envdock/internal/winsys"
 	"github.com/egoist/mygo"
 	"golang.org/x/image/vector"
 )
@@ -20,11 +21,13 @@ import (
 // Options configures the initial native settings. Supply Services to share the
 // desktop capabilities with the business layer.
 type Options struct {
-	Services                 *Services
-	InitialHotkey            string
-	InitialQuickSearchHotkey string
-	MinimizeToTray           bool
-	CloseToTray              bool
+	Services                    *Services
+	InitialHotkey               string
+	InitialQuickSearchHotkey    string
+	MinimizeToTray              bool
+	CloseToTray                 bool
+	QuickSwitchEnabled          bool
+	ExplorerTypeToSearchEnabled bool
 }
 
 const frontendURL = "mygo://localhost/"
@@ -94,6 +97,10 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		services.quickWindow.Store(nil)
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if w := services.shellWatcher.Swap(nil); w != nil {
+			w.Stop()
+		}
+		services.stopQuickEvalWorker()
 		_ = services.replaceHotkey("", nil)
 		_ = services.replaceQuickHotkey("", nil)
 		if tray != nil {
@@ -164,6 +171,12 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		if err := createQuickSearchWindow(services, &quitting, icon); err != nil {
 			log.Printf("EnvDock quick search window: %v", err)
 		}
+		watcher := winsys.StartShellWatcher(
+			options.QuickSwitchEnabled,
+			options.ExplorerTypeToSearchEnabled,
+			func(ev winsys.ShellEvent) { services.handleShellEvent(ev) },
+		)
+		services.shellWatcher.Store(watcher)
 		if err := services.SetHotkey(context.Background(), options.InitialHotkey); err != nil {
 			log.Printf("EnvDock initial hotkey: %v", err)
 		}

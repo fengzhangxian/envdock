@@ -38,6 +38,38 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 		return s.listMiddleware(ctx)
 	case "quick.favicons":
 		return s.quickFavicons(ctx, raw)
+	case "quick.appIcons":
+		return s.quickAppIcons(raw)
+	case "quick.searchFiles":
+		return s.quickSearchFiles(ctx, raw)
+	case "quick.launchApp":
+		return s.quickLaunchApp(raw)
+	case "quick.openPath":
+		return s.quickOpenPath(raw)
+	case "quick.revealPath":
+		return s.quickRevealPath(raw)
+	case "quick.startFileDrag":
+		return s.quickStartFileDrag(raw)
+	case "quick.copyFile":
+		return s.quickCopyFile(raw)
+	case "quick.fileAction":
+		return s.quickFileAction(ctx, raw)
+	case "quick.explorerContext":
+		return s.quickExplorerContext(raw)
+	case "quick.quickSwitchContext":
+		return s.quickSwitchContext(ctx, raw)
+	case "quick.refreshApps":
+		apps, err := s.getInstalledApps(true)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "count": len(apps)}, nil
+	case "quick.everythingStatus":
+		return s.quickEverythingStatus(ctx, raw)
+	case "quick.startEverything":
+		return s.quickStartEverything(ctx, raw)
+	case "quick.installEverything":
+		return s.quickInstallEverything(ctx, raw)
 	case "quick.recordUse":
 		p, err := decode[struct {
 			Key string `json:"key"`
@@ -132,6 +164,7 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		envSystem   []winsys.Variable
 		settings    Settings
 		usage       map[string]UsageStat
+		apps        []winsys.InstalledApp
 		firstErr    error
 		errMu       sync.Mutex
 		wg          sync.WaitGroup
@@ -147,7 +180,15 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		errMu.Unlock()
 	}
 
-	wg.Add(7)
+	wg.Add(8)
+	go func() {
+		defer wg.Done()
+		if items, err := s.getInstalledApps(false); err == nil && items != nil {
+			apps = items
+		} else {
+			apps = []winsys.InstalledApp{}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		s.configMu.RLock()
@@ -230,6 +271,20 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		}
 	}
 
+	editors := winsys.DetectInstalledEditorsWithApps(apps)
+	if !settings.QuickSearchAppsEnabled {
+		apps = []winsys.InstalledApp{}
+	}
+	everythingStatus := winsys.EverythingStatus{Available: false, Label: "已关闭"}
+	if settings.QuickSearchFilesEnabled {
+		everythingStatus = winsys.DetectEverything(settings.EverythingInstance)
+	}
+
+	var activeDialog *winsys.FileDialogInfo
+	if info, ok := s.platform.ActiveDialogInfo(); ok {
+		activeDialog = &info
+	}
+
 	return map[string]any{
 		"configs":                configs,
 		"favorites":              favorites,
@@ -237,6 +292,10 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		"scenes":                 scenes,
 		"envUser":                envUser,
 		"envSystem":              envSystem,
+		"apps":                   apps,
+		"editors":                editors,
+		"activeDialog":           activeDialog,
+		"everythingStatus":       everythingStatus,
 		"settings":               settings,
 		"usage":                  usage,
 		"faviconEpoch":           s.faviconEpoch.Load(),

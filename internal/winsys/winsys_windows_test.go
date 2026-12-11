@@ -1,16 +1,20 @@
 package winsys
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -356,5 +360,431 @@ func TestQuoteWindowsArgumentDoublesTrailingBackslash(t *testing.T) {
 	}
 	if got := quoteWindowsArgument(`C:\Program Files\EnvDock`); got != `"C:\Program Files\EnvDock"` {
 		t.Fatalf("space path = %q", got)
+	}
+}
+
+func TestDiscoverInstalledAppsAndIconExtraction(t *testing.T) {
+	if isNoiseTargetPath(`C:\Program Files (x86)\Microsoft Visual Studio\Installer\setup.exe`, "") {
+		t.Error("setup.exe for Visual Studio Installer must not be filtered out")
+	}
+	if isNoiseTargetPath(`C:\Users\me\AppData\Local\Discord\Update.exe`, `--processStart Discord.exe`) {
+		t.Error("Squirrel Update.exe --processStart app shortcut must not be filtered out")
+	}
+	if !isNoiseTargetPath(`C:\Program Files\App\unins000.exe`, "") {
+		t.Error("unins000.exe should be filtered out")
+	}
+	if !isNoiseTargetPath(`C:\Windows\System32\msiexec.exe`, `/x {1234}`) {
+		t.Error("msiexec /x uninstaller should be filtered out")
+	}
+	if !isNoiseAppName("Check for FxSound updates") || !isNoiseAppName("卸载微信") || isNoiseAppName("Visual Studio Installer") {
+		t.Error("unexpected isNoiseAppName classification")
+	}
+
+	start := time.Now()
+	apps, err := DiscoverInstalledApps()
+	scanDur := time.Since(start)
+	if err != nil {
+		t.Fatalf("DiscoverInstalledApps: %v", err)
+	}
+	if len(apps) == 0 {
+		t.Fatal("expected at least one installed Windows app")
+	}
+	t.Logf("discovered %d installed apps in %v", len(apps), scanDur)
+
+	// Extract PNG icons for a 24-app batch (matches INITIAL_RENDER_ROWS) to verify both quality and latency.
+	targets := make(map[string]string)
+	for _, app := range apps {
+		if len(targets) >= 24 {
+			break
+		}
+		targets[app.ID] = app.Launch
+	}
+	iconStart := time.Now()
+	icons := ExtractShellIconsPNG(targets, 48)
+	t.Logf("extracted %d/%d PNG icons in %v", len(icons), len(targets), time.Since(iconStart))
+	if len(icons) == 0 {
+		t.Fatalf("expected at least one extracted app icon from sample %v", targets)
+	}
+	for id, pngBytes := range icons {
+		if len(pngBytes) < 8 || string(pngBytes[:8]) != "\x89PNG\r\n\x1a\n" {
+			t.Errorf("icon %s is not a valid PNG header", id)
+		}
+	}
+}
+
+func buildMockEverythingList2(reqFlags uint32, items []struct {
+	flags uint32
+	name  string
+	dir   string
+	size  int64
+	ft    uint64
+}) []byte {
+	headerSize := 20 + len(items)*8
+	var dataBuf []byte
+	offsets := make([]uint32, len(items))
+
+	appendLenStr := func(s string) {
+		units := utf16.Encode([]rune(s))
+		dataBuf = binary.LittleEndian.AppendUint32(dataBuf, uint32(len(units)))
+		for _, u := range units {
+			dataBuf = binary.LittleEndian.AppendUint16(dataBuf, u)
+		}
+		dataBuf = binary.LittleEndian.AppendUint16(dataBuf, 0)
+	}
+
+	for i, it := range items {
+		offsets[i] = uint32(headerSize + len(dataBuf))
+		if reqFlags&everythingIPCRequestName != 0 {
+			appendLenStr(it.name)
+		}
+		if reqFlags&everythingIPCRequestPath != 0 {
+			appendLenStr(it.dir)
+		}
+		if reqFlags&everythingIPCRequestSize != 0 {
+			dataBuf = binary.LittleEndian.AppendUint64(dataBuf, uint64(it.size))
+		}
+		if reqFlags&everythingIPCRequestDateMod != 0 {
+			dataBuf = binary.LittleEndian.AppendUint64(dataBuf, it.ft)
+		}
+	}
+
+	out := make([]byte, 0, headerSize+len(dataBuf))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(items)+5)) // totitems
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(items)))   // numitems
+	out = binary.LittleEndian.AppendUint32(out, 0)                    // offset
+	out = binary.LittleEndian.AppendUint32(out, reqFlags)             // request_flags
+	out = binary.LittleEndian.AppendUint32(out, everythingIPCSortNameAsc)
+	for i, it := range items {
+		out = binary.LittleEndian.AppendUint32(out, it.flags)
+		out = binary.LittleEndian.AppendUint32(out, offsets[i])
+	}
+	return append(out, dataBuf...)
+}
+
+func TestEverythingIPCEncodeDecodeAndWindowRoundTrip(t *testing.T) {
+	const reqFlags = everythingIPCRequestName | everythingIPCRequestPath | everythingIPCRequestSize | everythingIPCRequestDateMod
+	// 2026-01-01T00:00:00Z in Windows FILETIME
+	const sampleFT = uint64(1767225600+11644473600) * 10_000_000
+
+	encoded := encodeEverythingQuery2(1234, 56, 0, 0, 25, reqFlags, everythingIPCSortNameAsc, "周报.docx")
+	if got := binary.LittleEndian.Uint32(encoded[0:4]); got != 1234 {
+		t.Fatalf("reply_hwnd = %d; want 1234", got)
+	}
+	if got := binary.LittleEndian.Uint32(encoded[4:8]); got != 56 {
+		t.Fatalf("reply_msg = %d; want 56", got)
+	}
+	if got := binary.LittleEndian.Uint32(encoded[16:20]); got != 25 {
+		t.Fatalf("max_results = %d; want 25", got)
+	}
+
+	replyBytes := buildMockEverythingList2(reqFlags, []struct {
+		flags uint32
+		name  string
+		dir   string
+		size  int64
+		ft    uint64
+	}{
+		{flags: 0, name: "周报.docx", dir: `D:\Docs`, size: 4096, ft: sampleFT},
+		{flags: everythingIPCFlagFolder, name: "envdock", dir: `D:\mywork`, size: -1, ft: sampleFT},
+	})
+
+	items, total, err := decodeEverythingList2(replyBytes)
+	if err != nil {
+		t.Fatalf("decodeEverythingList2: %v", err)
+	}
+	if total != 7 || len(items) != 2 {
+		t.Fatalf("got total=%d len=%d; want 7, 2", total, len(items))
+	}
+	if items[0].Path != `D:\Docs\周报.docx` || items[0].IsDir || items[0].Size != 4096 || items[0].ModifiedAt != 1767225600 {
+		t.Fatalf("unexpected file item: %+v", items[0])
+	}
+	if items[1].Path != `D:\mywork\envdock` || !items[1].IsDir || items[1].Size != -1 {
+		t.Fatalf("unexpected folder item: %+v", items[1])
+	}
+
+	// End-to-end Win32 WM_COPYDATA loopback with a mock Everything window.
+	mockReady := make(chan uintptr, 1)
+	mockDone := make(chan struct{})
+	defer close(mockDone)
+
+	var seenQuery string
+	mockProc := syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+		if msg == wmCopyData && lParam != 0 {
+			var cds copyDataStruct
+			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&cds)), lParam, unsafe.Sizeof(cds))
+			if cds.dwData == everythingIPCCopyDataQuery2W && cds.cbData >= 30 && cds.lpData != 0 {
+				raw := make([]byte, int(cds.cbData))
+				_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&raw[0])), cds.lpData, uintptr(cds.cbData))
+				replyHwnd := uintptr(binary.LittleEndian.Uint32(raw[0:4]))
+				replyMsg := uintptr(binary.LittleEndian.Uint32(raw[4:8]))
+				qUnits := make([]uint16, 0, (len(raw)-28)/2)
+				for pos := 28; pos+1 < len(raw); pos += 2 {
+					u := binary.LittleEndian.Uint16(raw[pos : pos+2])
+					if u == 0 {
+						break
+					}
+					qUnits = append(qUnits, u)
+				}
+				seenQuery = string(utf16.Decode(qUnits))
+				respCDS := copyDataStruct{
+					dwData: replyMsg,
+					cbData: uint32(len(replyBytes)),
+					lpData: uintptr(unsafe.Pointer(&replyBytes[0])),
+				}
+				var sendRes uintptr
+				_, _, _ = procSendMessageTimeoutW.Call(replyHwnd, wmCopyData, hwnd, uintptr(unsafe.Pointer(&respCDS)), smtoAbortIfHung, 500, uintptr(unsafe.Pointer(&sendRes)))
+				runtime.KeepAlive(respCDS)
+				return 1
+			}
+		}
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return r
+	})
+
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		clsName, _ := windows.UTF16PtrFromString("EnvDockMockEverything_" + hex.EncodeToString([]byte{1, 2, 3, 4}))
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+		wc := wndClassExW{
+			cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+			lpfnWndProc:   mockProc,
+			hInstance:     hInst,
+			lpszClassName: clsName,
+		}
+		_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+		hwnd, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsName)), 0, 0, 0, 0, 0, 0, 0, 0, hInst, 0)
+		mockReady <- hwnd
+		if hwnd == 0 {
+			return
+		}
+		defer procDestroyWindow.Call(hwnd)
+		var m winMsg
+		for {
+			select {
+			case <-mockDone:
+				return
+			default:
+			}
+			for {
+				has, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), hwnd, 0, 0, pmRemove)
+				if has == 0 {
+					break
+				}
+				_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+			}
+			_, _, _ = procMsgWaitForMultipleObjects.Call(0, 0, 0, 20, qsAllInput)
+		}
+	}()
+
+	mockHwnd := <-mockReady
+	if mockHwnd == 0 {
+		t.Fatal("failed to create mock Everything IPC window")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, _, err := queryEverythingWindow(ctx, mockHwnd, "mock", "周报.docx", 0, 20, everythingIPCSortDateModDesc)
+	if err != nil {
+		t.Fatalf("queryEverythingWindow: %v", err)
+	}
+	if seenQuery != "周报.docx" {
+		t.Fatalf("mock received query %q; want 周报.docx", seenQuery)
+	}
+	if !res.Available || res.Total != 7 || len(res.Items) != 2 || res.Items[0].Name != "周报.docx" {
+		t.Fatalf("unexpected round-trip result: %+v", res)
+	}
+}
+
+func TestShellFileDataObjectAndDropFilesPayload(t *testing.T) {
+	// 1. Verify DROPFILES binary encoding (20-byte header + UTF-16LE + double NUL).
+	samplePath := `D:\Docs\周报 2026.docx`
+	payload := buildDropFilesPayload(samplePath)
+	if len(payload) < 24 {
+		t.Fatalf("payload too short: %d", len(payload))
+	}
+	if pFiles := binary.LittleEndian.Uint32(payload[0:4]); pFiles != 20 {
+		t.Fatalf("pFiles = %d; want 20", pFiles)
+	}
+	if fWide := binary.LittleEndian.Uint32(payload[16:20]); fWide != 1 {
+		t.Fatalf("fWide = %d; want 1", fWide)
+	}
+	// Check double NUL terminator (last 4 bytes must be zero).
+	if payload[len(payload)-4] != 0 || payload[len(payload)-3] != 0 || payload[len(payload)-2] != 0 || payload[len(payload)-1] != 0 {
+		t.Fatalf("missing double NUL terminator in DROPFILES payload")
+	}
+
+	// 2. Verify real Windows Shell IDataObject creation supports CF_HDROP.
+	tmpFile := filepath.Join(t.TempDir(), "拖拽测试.txt")
+	if err := os.WriteFile(tmpFile, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		r1, _, _ := procOleInitialize.Call(0)
+		if int32(r1) >= 0 {
+			defer procOleUninitialize.Call()
+		}
+		dataObj, err := createShellFileDataObject(tmpFile)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer comRelease(unsafe.Pointer(dataObj))
+
+		fmtEtc := formatEtc{
+			cfFormat: cfHDrop,
+			dwAspect: dvAspectContent,
+			lindex:   -1,
+			tymed:    tymedHGlobal,
+		}
+		r1, _, _ = syscall.SyscallN(
+			dataObj.vtbl.queryGetData,
+			uintptr(unsafe.Pointer(dataObj)),
+			uintptr(unsafe.Pointer(&fmtEtc)),
+		)
+		if hr := int32(r1); hr != 0 {
+			errCh <- formatHRESULT("IDataObject.QueryGetData(CF_HDROP)", hr)
+			return
+		}
+		if err := attachShellDragImage(dataObj, tmpFile); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatalf("createShellFileDataObject / CF_HDROP check failed: %v", err)
+	}
+
+	// 3. Verify HandleDragBrokerArgs rejects malformed arguments cleanly.
+	if handled, code := HandleDragBrokerArgs([]string{"--other"}); handled || code != 0 {
+		t.Fatalf("unrelated args handled=%v code=%d", handled, code)
+	}
+	for _, bad := range [][]string{
+		{dragBrokerFlag},
+		{dragBrokerFlag, "notapid", `\\.\pipe\EnvDock-Drag-abc`},
+		{dragBrokerFlag, "123", `\\.\pipe\WrongPrefix`},
+	} {
+		if handled, code := HandleDragBrokerArgs(bad); !handled || code != int(windows.ERROR_INVALID_PARAMETER) {
+			t.Errorf("malformed drag broker args %v: handled=%v code=%d", bad, handled, code)
+		}
+	}
+
+	// 4. Verify custom COM IDropSource vtable (QueryInterface, AddRef, Release, QueryContinueDrag, GiveFeedback).
+	src := &goDropSource{vtbl: ensureDropSourceVtbl(), refCount: 1, primaryVK: vkLButton}
+	qiOutPtr := new(uintptr)
+	iidCopy := iidIDropSource
+	var pinner runtime.Pinner
+	pinner.Pin(src.vtbl)
+	pinner.Pin(src)
+	pinner.Pin(qiOutPtr)
+	pinner.Pin(&iidCopy)
+	defer pinner.Unpin()
+
+	r1, _, _ := syscall.SyscallN(src.vtbl.queryInterface, uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(&iidCopy)), uintptr(unsafe.Pointer(qiOutPtr)))
+	if int32(r1) != 0 || *qiOutPtr != uintptr(unsafe.Pointer(src)) || src.refCount != 2 {
+		t.Fatalf("IDropSource.QueryInterface failed: hr=0x%X out=0x%X want=0x%X ref=%d", uint32(r1), *qiOutPtr, uintptr(unsafe.Pointer(src)), src.refCount)
+	}
+	r1, _, _ = syscall.SyscallN(src.vtbl.release, uintptr(unsafe.Pointer(src)))
+	if r1 != 1 || src.refCount != 1 {
+		t.Fatalf("IDropSource.Release failed: r1=%d ref=%d", r1, src.refCount)
+	}
+	r1, _, _ = syscall.SyscallN(src.vtbl.queryContinueDrag, uintptr(unsafe.Pointer(src)), 1, 0)
+	if int32(r1) != dragDropSCancel {
+		t.Fatalf("IDropSource.QueryContinueDrag(esc=1) = 0x%X; want DRAGDROP_S_CANCEL", uint32(r1))
+	}
+	r1, _, _ = syscall.SyscallN(src.vtbl.giveFeedback, uintptr(unsafe.Pointer(src)), uintptr(dropEffectCopy))
+	if int32(r1) != dragDropSUseDefaultCursors {
+		t.Fatalf("IDropSource.GiveFeedback = 0x%X; want DRAGDROP_S_USEDEFAULTCURSORS", uint32(r1))
+	}
+
+	// 5. Verify SHDoDragDrop + startDragInputPump actually drives OLE's capture
+	// loop (receiving WM_MOUSEMOVE, rendering SysDragImage, and exiting cleanly
+	// without hanging when mouse button is not held).
+	pumpErrCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		dragTID := windows.GetCurrentThreadId()
+		r1, _, _ := procOleInitialize.Call(0)
+		if int32(r1) >= 0 {
+			defer procOleUninitialize.Call()
+		}
+		dataObj, err := createShellFileDataObject(tmpFile)
+		if err != nil {
+			pumpErrCh <- err
+			return
+		}
+		defer comRelease(unsafe.Pointer(dataObj))
+		if err := attachShellDragImage(dataObj, tmpFile); err != nil {
+			pumpErrCh <- err
+			return
+		}
+		// Use a canceling drop source so the test never drops a file onto whatever
+		// window happens to sit under the cursor while still exercising OLE capture.
+		var qCalls int32
+		testVtbl := &iDropSourceVtbl{
+			iUnknownVtbl: ensureDropSourceVtbl().iUnknownVtbl,
+			queryContinueDrag: syscall.NewCallback(func(this, esc, keys uintptr) uintptr {
+				qCalls++
+				if qCalls >= 2 {
+					return uintptr(uint32(dragDropSCancel))
+				}
+				return 0
+			}),
+			giveFeedback: ensureDropSourceVtbl().giveFeedback,
+		}
+		testSrc := &goDropSource{vtbl: testVtbl, refCount: 1, primaryVK: vkLButton}
+		var tp runtime.Pinner
+		tp.Pin(testVtbl)
+		tp.Pin(testSrc)
+		defer tp.Unpin()
+
+		stopPump := startDragInputPump(dragTID, vkLButton)
+		var eff uint32
+		r1, _, _ = procSHDoDragDrop.Call(0, uintptr(unsafe.Pointer(dataObj)), uintptr(unsafe.Pointer(testSrc)), uintptr(dropEffectCopy|dropEffectLink), uintptr(unsafe.Pointer(&eff)))
+		stopPump()
+		if int32(r1) != dragDropSCancel || qCalls < 2 {
+			pumpErrCh <- formatHRESULT("SHDoDragDrop(pumped)", int32(r1))
+			return
+		}
+		pumpErrCh <- nil
+	}()
+	select {
+	case err := <-pumpErrCh:
+		if err != nil {
+			t.Fatalf("pumped SHDoDragDrop failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pumped SHDoDragDrop hung (input pump did not drive OLE loop)")
+	}
+}
+
+func TestEverythingInstallerHelpers(t *testing.T) {
+	sample := "c42efad041d4c0bb4d4ac97ae7cbe89f153ec1fe078772392e749c7f5d5282d3 *Everything-1.4.1.1032.x64-Setup.exe\r\n" +
+		"781a31b440045219752a1bb40fbd204b1d96964d4bf56af01b18e3d549b037aa *Everything-1.4.1.1032.x86-Setup.exe\r\n"
+	got, err := parseVoidtoolsSHA256(sample, "Everything-1.4.1.1032.x64-Setup.exe")
+	if err != nil || got != fallbackX64SHA256 {
+		t.Fatalf("parseVoidtoolsSHA256 = (%q, %v), want %q", got, err, fallbackX64SHA256)
+	}
+	if _, err := parseVoidtoolsSHA256(sample, "Missing.exe"); err == nil {
+		t.Fatal("expected error for missing filename in sha256 list")
+	}
+
+	for _, good := range []string{"https://www.voidtools.com/Everything-1.4.1.1032.x64-Setup.exe", "https://voidtools.com/downloads/"} {
+		u, _ := url.Parse(good)
+		if err := validateVoidtoolsURL(u); err != nil {
+			t.Errorf("validateVoidtoolsURL(%q) rejected valid URL: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"http://www.voidtools.com/a.exe", "https://evil.example.com/a.exe", "https://voidtools.com.evil.com/a.exe"} {
+		u, _ := url.Parse(bad)
+		if err := validateVoidtoolsURL(u); err == nil {
+			t.Errorf("validateVoidtoolsURL(%q) accepted untrusted URL", bad)
+		}
 	}
 }

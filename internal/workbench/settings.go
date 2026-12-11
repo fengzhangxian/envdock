@@ -99,6 +99,30 @@ func decodeSettings(data []byte) (Settings, error) {
 	if _, ok := fields["favoriteSyncChromeInfinity"]; !ok {
 		cfg.FavoriteSyncChromeInfinity = true
 	}
+	if _, ok := fields["quickSearchAppsEnabled"]; !ok {
+		cfg.QuickSearchAppsEnabled = true
+	}
+	if _, ok := fields["quickSearchFilesEnabled"]; !ok {
+		cfg.QuickSearchFilesEnabled = true
+	}
+	if _, ok := fields["quickSwitchEnabled"]; !ok {
+		cfg.QuickSwitchEnabled = true
+	}
+	if _, ok := fields["explorerTypeToSearchEnabled"]; !ok {
+		cfg.ExplorerTypeToSearchEnabled = true
+	}
+	if _, ok := fields["fileSearchExcludeNoise"]; !ok {
+		cfg.FileSearchExcludeNoise = true
+	}
+	if _, ok := fields["fileSearchPriorityDirs"]; !ok {
+		cfg.FileSearchPriorityDirs = winsys.DefaultPriorityDirs()
+	}
+	if cfg.FileSearchPriorityDirs == nil {
+		cfg.FileSearchPriorityDirs = []string{}
+	}
+	if cfg.FileSearchExcludeDirs == nil {
+		cfg.FileSearchExcludeDirs = []string{}
+	}
 	return cfg, nil
 }
 func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -131,6 +155,16 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 	}
 	cfg.Hotkey = strings.TrimSpace(cfg.Hotkey)
 	cfg.QuickSearchHotkey = strings.TrimSpace(cfg.QuickSearchHotkey)
+	cfg.EverythingInstance = strings.TrimSpace(cfg.EverythingInstance)
+	var dirErr error
+	cfg.FileSearchPriorityDirs, dirErr = normalizeDirRuleList(cfg.FileSearchPriorityDirs)
+	if dirErr != nil {
+		return Settings{}, dirErr
+	}
+	cfg.FileSearchExcludeDirs, dirErr = normalizeDirRuleList(cfg.FileSearchExcludeDirs)
+	if dirErr != nil {
+		return Settings{}, dirErr
+	}
 	if e = validateSettings(cfg); e != nil {
 		return Settings{}, e
 	}
@@ -158,6 +192,7 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 		return Settings{}, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
 	}
 	s.platform.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
+	s.platform.SetShellAssistantOptions(cfg.QuickSwitchEnabled, cfg.ExplorerTypeToSearchEnabled)
 	if cfg.AuditRetentionDays != old.AuditRetentionDays || cfg.AuditMaxEntries != old.AuditMaxEntries {
 		if e = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries); e != nil {
 			// 新策略已经保存成功；清理失败不应把这次保存报成失败，
@@ -221,7 +256,7 @@ func validateSettings(cfg Settings) error {
 	default:
 		return errors.New("主题无效")
 	}
-	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || (cfg.FavoriteSyncIntervalMinutes != 0 && (cfg.FavoriteSyncIntervalMinutes < 5 || cfg.FavoriteSyncIntervalMinutes > 1440)) || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) || !validateText(cfg.QuickSearchHotkey, 60, false) {
+	if cfg.Glass < 0 || cfg.Glass > 100 || cfg.GlassTransparency < 0 || cfg.GlassTransparency > 100 || cfg.FontSize < 11 || cfg.FontSize > 28 || cfg.LineHeight < 1.1 || cfg.LineHeight > 2.2 || cfg.AuditRetentionDays < 1 || cfg.AuditRetentionDays > 3650 || cfg.AuditMaxEntries < 10 || cfg.AuditMaxEntries > 500000 || (cfg.FavoriteSyncIntervalMinutes != 0 && (cfg.FavoriteSyncIntervalMinutes < 5 || cfg.FavoriteSyncIntervalMinutes > 1440)) || !validateText(cfg.Font, 100, true) || !validateText(cfg.Hotkey, 60, false) || !validateText(cfg.QuickSearchHotkey, 60, false) || !validateText(cfg.EverythingInstance, 64, false) || strings.ContainsAny(cfg.EverythingInstance, "\r\n") {
 		return errors.New("设置值超出允许范围")
 	}
 	quickCanon, quickOK := canonicalHotkey(cfg.QuickSearchHotkey)
@@ -233,6 +268,37 @@ func validateSettings(cfg Settings) error {
 		return errors.New("快速搜索快捷键不能与全局快捷键重复")
 	}
 	return nil
+}
+
+func normalizeDirRuleList(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) > 512 || strings.ContainsAny(trimmed, "\x00\r\n\"") {
+			return nil, errors.New("目录规则路径包含无效字符或过长")
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) {
+			return nil, fmt.Errorf("目录规则必须使用本机绝对路径：%s", trimmed)
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+		if len(out) > 40 {
+			return nil, errors.New("目录规则最多支持 40 条")
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) localData(ctx context.Context, action string, raw json.RawMessage) (any, error) {
@@ -400,6 +466,7 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 			return nil, e
 		}
 		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
+		s.platform.SetShellAssistantOptions(restored.QuickSwitchEnabled, restored.ExplorerTypeToSearchEnabled)
 		var hotkeyErr error
 		if restored.Hotkey != previous.Hotkey || restored.QuickSearchHotkey != previous.QuickSearchHotkey {
 			if e := s.platform.SetHotkeys(ctx, restored.Hotkey, restored.QuickSearchHotkey); e != nil {

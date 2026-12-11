@@ -282,6 +282,11 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	order := make([]string, 0, len(afterBrowser))
 	now := time.Now()
 	s.faviconMu.Lock()
+	for k, ts := range s.faviconMiss {
+		if now.Sub(ts) >= faviconMissTTL {
+			delete(s.faviconMiss, k)
+		}
+	}
 	for _, t := range afterBrowser {
 		if ts, missed := s.faviconMiss[t.originKey]; missed && now.Sub(ts) < faviconMissTTL {
 			continue
@@ -366,6 +371,17 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 				icons[key] = res.dataURL
 			}
 		} else if epochValid && !res.timedOut && ctx.Err() == nil {
+			if len(s.faviconMiss) >= 512 {
+				cutoff := time.Now()
+				for k, ts := range s.faviconMiss {
+					if cutoff.Sub(ts) >= faviconMissTTL {
+						delete(s.faviconMiss, k)
+					}
+				}
+				if len(s.faviconMiss) >= 512 {
+					clear(s.faviconMiss)
+				}
+			}
 			s.faviconMiss[res.originKey] = time.Now()
 		}
 	}
@@ -576,11 +592,23 @@ func (s *Service) loadBrowserFaviconIndex(localAppData string) (map[string][]byt
 		byOrigin[k] = v.data
 	}
 
+	loadedAt := time.Now()
 	s.faviconMu.Lock()
 	if s.faviconEpoch.Load() == epoch {
-		s.browserFaviconAt = time.Now()
+		s.browserFaviconAt = loadedAt
 		s.browserFaviconByURL = byURL
 		s.browserFaviconByOrigin = byOrigin
+		// Automatically release multi-MB Chromium favicon snapshots after TTL
+		// so they never stay pinned in the tray process heap indefinitely.
+		time.AfterFunc(browserFaviconIndexTTL, func() {
+			s.faviconMu.Lock()
+			if s.browserFaviconAt.Equal(loadedAt) {
+				s.browserFaviconAt = time.Time{}
+				s.browserFaviconByURL = nil
+				s.browserFaviconByOrigin = nil
+			}
+			s.faviconMu.Unlock()
+		})
 	}
 	s.faviconMu.Unlock()
 
@@ -632,7 +660,7 @@ func readChromiumFaviconsDB(dbPath string, byURL, byOrigin map[string]browserFav
 	defer db.Close()
 
 	rows, err := db.Query(`
-		SELECT m.page_url, b.image_data, COALESCE(b.width, 0)
+		SELECT m.page_url, b.icon_id, b.image_data, COALESCE(b.width, 0)
 		FROM icon_mapping m
 		JOIN favicon_bitmaps b ON m.icon_id = b.icon_id
 		WHERE length(b.image_data) > 0 AND length(b.image_data) <= ?
@@ -659,28 +687,53 @@ func readChromiumFaviconsDB(dbPath string, byURL, byOrigin map[string]browserFav
 		return score(next) > score(cur)
 	}
 
+	type iconBlobKey struct {
+		iconID int64
+		width  int
+	}
+	sharedBlobs := make(map[iconBlobKey][]byte)
+
 	for rows.Next() {
 		var (
 			pageURL string
+			iconID  int64
 			blob    []byte
 			width   int
 		)
-		if err := rows.Scan(&pageURL, &blob, &width); err != nil {
+		if err := rows.Scan(&pageURL, &iconID, &blob, &width); err != nil {
 			continue
 		}
-		if detectSafeFaviconMIME(blob) == "" {
+		uKey := canonicalURL(pageURL)
+		oKey := favoriteOriginKey(pageURL)
+		wantURL := uKey != ""
+		if wantURL {
+			if cur, ok := byURL[uKey]; ok && !preferWidth(width, cur.width) {
+				wantURL = false
+			}
+		}
+		wantOrigin := oKey != ""
+		if wantOrigin {
+			if cur, ok := byOrigin[oKey]; ok && !preferWidth(width, cur.width) {
+				wantOrigin = false
+			}
+		}
+		if !wantURL && !wantOrigin {
 			continue
 		}
-		copied := append([]byte(nil), blob...)
-		if uKey := canonicalURL(pageURL); uKey != "" {
-			if cur, ok := byURL[uKey]; !ok || preferWidth(width, cur.width) {
-				byURL[uKey] = browserFaviconEntry{data: copied, width: width}
+		bk := iconBlobKey{iconID: iconID, width: width}
+		copied, cached := sharedBlobs[bk]
+		if !cached {
+			if detectSafeFaviconMIME(blob) == "" {
+				continue
 			}
+			copied = append([]byte(nil), blob...)
+			sharedBlobs[bk] = copied
 		}
-		if oKey := favoriteOriginKey(pageURL); oKey != "" {
-			if cur, ok := byOrigin[oKey]; !ok || preferWidth(width, cur.width) {
-				byOrigin[oKey] = browserFaviconEntry{data: copied, width: width}
-			}
+		if wantURL {
+			byURL[uKey] = browserFaviconEntry{data: copied, width: width}
+		}
+		if wantOrigin {
+			byOrigin[oKey] = browserFaviconEntry{data: copied, width: width}
 		}
 	}
 }

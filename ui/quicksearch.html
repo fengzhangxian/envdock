@@ -11,6 +11,10 @@
 <body>
   <div class="launcher-card" id="launcher-card">
     <div class="search-bar" id="search-bar">
+      <svg class="dock-search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="7.2" cy="7.2" r="5" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M11 11l3.2 3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
       <span class="prefix-badge" id="prefix-badge" hidden></span>
       <input
         id="search-input"
@@ -18,9 +22,10 @@
         type="text"
         autocomplete="off"
         spellcheck="false"
-        placeholder="搜索配置、中间件、环境变量、收藏（c/m/e/f + 空格筛选）"
+        placeholder="搜索应用、文件、配置、中间件、环境变量、收藏（a/l/c/m/e/f + 空格）"
         aria-label="快速搜索"
       >
+      <div class="dock-chips" id="dock-chips" hidden></div>
       <button id="clear-btn" class="clear-btn" type="button" title="清空输入" aria-label="清空输入" hidden>
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
           <path d="M3.5 3.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
@@ -37,7 +42,8 @@
     </div>
 
     <div class="dropdown" id="dropdown" hidden>
-      <div class="filter-strip">
+      <div class="mode-strip" id="mode-strip" hidden></div>
+      <div class="filter-strip" id="filter-strip">
         <div class="tabs" id="category-tabs" role="tablist" aria-label="结果分类"></div>
         <div class="tab-tip"><kbd>Tab</kbd> 切换分类</div>
       </div>
@@ -52,17 +58,18 @@
       </div>
 
       <div class="footer-bar">
-        <div class="footer-keys">
+        <div class="footer-keys" id="footer-keys">
           <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-          <span><kbd>Enter</kbd> 打开 / 详情</span>
-          <span><kbd>Alt+Enter</kbd> 网页详情</span>
-          <span><kbd>Ctrl+C</kbd> 复制主值</span>
+          <span><kbd>Enter</kbd> 启动 / 打开</span>
+          <span><kbd>→</kbd> 动作菜单</span>
+          <span><kbd>Ctrl+C</kbd> 复制</span>
           <span><kbd>Esc</kbd> 收起</span>
         </div>
         <span class="result-summary" id="result-summary"></span>
       </div>
     </div>
   </div>
+  <div class="ctx-menu" id="ctx-menu" role="menu" aria-label="快捷操作菜单" hidden></div>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

@@ -97,6 +97,9 @@ func (p *fakePlatform) OpenFile(context.Context) (string, error)         { retur
 func (p *fakePlatform) OpenFileWithFilters(context.Context, string, string, []string) (string, error) {
 	return p.path, nil
 }
+func (p *fakePlatform) PickFolder(context.Context, string) (string, error) {
+	return p.path, nil
+}
 func (p *fakePlatform) SetHotkey(_ context.Context, h string) error {
 	if p.hotkeyErr != nil {
 		return p.hotkeyErr
@@ -126,6 +129,11 @@ func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH string) error
 }
 func (p *fakePlatform) QuickSearchHotkeyError() string            { return p.quickHotkeyErrText }
 func (p *fakePlatform) SetTrayBehavior(bool, bool)                {}
+func (p *fakePlatform) SetShellAssistantOptions(bool, bool)       {}
+func (p *fakePlatform) LastExplorerHWND() uintptr                 { return 0 }
+func (p *fakePlatform) ActiveDialogInfo() (winsys.FileDialogInfo, bool) {
+	return winsys.FileDialogInfo{}, false
+}
 func (p *fakePlatform) HideQuickSearch(uint64) { p.quickHidden = true }
 func (p *fakePlatform) ResizeQuickSearch(w, h int, _, _ uint64) bool {
 	p.quickW, p.quickH = w, h
@@ -133,6 +141,9 @@ func (p *fakePlatform) ResizeQuickSearch(w, h int, _, _ uint64) bool {
 }
 func (p *fakePlatform) OpenMainWindow(page, q, scope string)      { p.openedPage, p.openedQ, p.openedScope = page, q, scope }
 func (p *fakePlatform) NotifyQuickSearchSettingsChanged()         { p.settingsNotified++ }
+func (p *fakePlatform) MarkQuickDragPending()                     {}
+func (p *fakePlatform) BeginQuickDrag()                           {}
+func (p *fakePlatform) EndQuickDrag(bool)                         {}
 
 func setup(t *testing.T) (*Service, *fakePlatform) {
 	t.Helper()

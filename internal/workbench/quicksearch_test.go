@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,4 +187,106 @@ func TestNormalizeQuickURL(t *testing.T) {
 			t.Fatalf("normalizeQuickURL(%q) unexpectedly succeeded with %q", in, got)
 		}
 	}
+}
+
+func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
+	s, _ := setup(t)
+
+	// Legacy settings JSON without the new quick search fields must default to enabled.
+	legacy, err := decodeSettings([]byte(`{"theme":"dark","font":"system","fontSize":14,"lineHeight":1.5,"auditRetentionDays":30,"auditMaxEntries":1000}`))
+	if err != nil {
+		t.Fatalf("decodeSettings legacy: %v", err)
+	}
+	if !legacy.QuickSearchAppsEnabled || !legacy.QuickSearchFilesEnabled || legacy.EverythingInstance != "" {
+		t.Fatalf("unexpected legacy defaults: %+v", legacy)
+	}
+
+	// Snapshot includes apps and everythingStatus.
+	snap := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	if _, ok := snap["apps"]; !ok {
+		t.Fatal("quick.snapshot missing apps")
+	}
+	if _, ok := snap["everythingStatus"]; !ok {
+		t.Fatal("quick.snapshot missing everythingStatus")
+	}
+
+	// Disabling file search short-circuits quick.searchFiles cleanly.
+	must(t, s, false, "settings.save", map[string]any{
+		"patch": map[string]any{
+			"quickSearchAppsEnabled":  false,
+			"quickSearchFilesEnabled": false,
+			"everythingInstance":      "1.5a",
+		},
+	})
+	snapOff := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	rawApps, _ := json.Marshal(snapOff["apps"])
+	if string(rawApps) != "[]" {
+		t.Fatalf("expected empty apps when disabled, got %s", rawApps)
+	}
+	fileOff := must(t, s, false, "quick.searchFiles", map[string]any{"query": "test"}).(map[string]any)
+	if fileOff["enabled"] != false {
+		t.Fatalf("expected enabled=false when disabled, got %+v", fileOff)
+	}
+
+	// Security validation on app launch and local path actions.
+	if _, err := invoke(t, s, false, "quick.launchApp", map[string]any{"id": "nonexistent-app-id"}); err == nil {
+		t.Fatal("quick.launchApp accepted unknown app id")
+	}
+	for _, badPath := range []string{"", "relative\\file.txt", `C:\definitely-missing-envdock-test-file-12345.txt`, "C:\\bad\"quote"} {
+		if _, err := invoke(t, s, false, "quick.openPath", map[string]any{"path": badPath}); err == nil {
+			t.Errorf("quick.openPath accepted invalid/missing path %q", badPath)
+		}
+		if _, err := invoke(t, s, false, "quick.revealPath", map[string]any{"path": badPath}); err == nil {
+			t.Errorf("quick.revealPath accepted invalid/missing path %q", badPath)
+		}
+		if _, err := invoke(t, s, false, "quick.startFileDrag", map[string]any{"path": badPath}); err == nil {
+			t.Errorf("quick.startFileDrag accepted invalid/missing path %q", badPath)
+		}
+		if _, err := invoke(t, s, false, "quick.copyFile", map[string]any{"path": badPath}); err == nil {
+			t.Errorf("quick.copyFile accepted invalid/missing path %q", badPath)
+		}
+		if _, err := invoke(t, s, false, "quick.fileAction", map[string]any{"action": "open", "path": badPath}); err == nil {
+			t.Errorf("quick.fileAction accepted invalid/missing path %q", badPath)
+		}
+	}
+
+	// Verify Listary-replacement settings defaults, validation, and directory rules.
+	if !legacy.QuickSwitchEnabled || !legacy.ExplorerTypeToSearchEnabled || !legacy.FileSearchExcludeNoise {
+		t.Fatalf("unexpected new legacy defaults: %+v", legacy)
+	}
+	tmpDir := t.TempDir()
+	saved := must(t, s, false, "settings.save", map[string]any{
+		"patch": map[string]any{
+			"quickSwitchEnabled":          false,
+			"explorerTypeToSearchEnabled": true,
+			"fileSearchExcludeNoise":      true,
+			"fileSearchPriorityDirs":      []string{tmpDir, tmpDir}, // deduped
+			"fileSearchExcludeDirs":       []string{filepath.Join(tmpDir, "skip")},
+		},
+	}).(Settings)
+	if len(saved.FileSearchPriorityDirs) != 1 || saved.FileSearchPriorityDirs[0] != tmpDir {
+		t.Fatalf("expected deduplicated priority dirs [%s], got %+v", tmpDir, saved.FileSearchPriorityDirs)
+	}
+	if _, err := invoke(t, s, false, "settings.save", map[string]any{
+		"patch": map[string]any{"fileSearchPriorityDirs": []string{"relative/path"}},
+	}); err == nil {
+		t.Fatal("settings.save accepted relative directory rule")
+	}
+
+	// Explorer context & Quick Switch context IPC endpoints work cleanly.
+	tmpFile := filepath.Join(tmpDir, "测试文档.md")
+	if err := os.WriteFile(tmpFile, []byte("hi"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expCtx := must(t, s, false, "quick.explorerContext", map[string]any{"dir": tmpDir}).(map[string]any)
+	if expCtx["dir"] != tmpDir {
+		t.Fatalf("quick.explorerContext dir=%v; want %s", expCtx["dir"], tmpDir)
+	}
+	qsCtx := must(t, s, false, "quick.quickSwitchContext", map[string]any{}).(map[string]any)
+	if _, ok := qsCtx["priorityDirs"]; !ok {
+		t.Fatal("quick.quickSwitchContext missing priorityDirs")
+	}
+	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyPath", "path": tmpFile})
+	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyName", "path": tmpFile})
+	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyDir", "path": tmpFile})
 }

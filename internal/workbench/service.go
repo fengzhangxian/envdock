@@ -12,6 +12,7 @@ import (
 
 	"envdock/internal/middleware"
 	"envdock/internal/store"
+	"envdock/internal/winsys"
 )
 
 type Platform interface {
@@ -19,15 +20,22 @@ type Platform interface {
 	SaveFile(context.Context, string) (string, error)
 	OpenFile(context.Context) (string, error)
 	OpenFileWithFilters(ctx context.Context, title, filterName string, extensions []string) (string, error)
+	PickFolder(ctx context.Context, title string) (string, error)
 	SetHotkey(context.Context, string) error
 	SetQuickSearchHotkey(context.Context, string) error
 	SetHotkeys(ctx context.Context, mainHotkey, quickHotkey string) error
 	QuickSearchHotkeyError() string
 	SetTrayBehavior(bool, bool)
+	SetShellAssistantOptions(quickSwitchEnabled, explorerTypeEnabled bool)
+	LastExplorerHWND() uintptr
+	ActiveDialogInfo() (winsys.FileDialogInfo, bool)
 	HideQuickSearch(gen uint64)
 	ResizeQuickSearch(width, height int, seq, gen uint64) bool
 	OpenMainWindow(page, query, scope string)
 	NotifyQuickSearchSettingsChanged()
+	MarkQuickDragPending()
+	BeginQuickDrag()
+	EndQuickDrag(dropped bool)
 }
 
 type middlewareManager interface {
@@ -67,6 +75,15 @@ type Service struct {
 	browserFaviconAt       time.Time
 	browserFaviconByURL    map[string][]byte
 	browserFaviconByOrigin map[string][]byte
+	appsMu                 sync.RWMutex
+	appsLoaded             bool
+	appsRefreshing         bool
+	appsRefreshDone        chan struct{}
+	appsLoadedAt           time.Time
+	apps                   []winsys.InstalledApp
+	appsByID               map[string]winsys.InstalledApp
+	appIconMu              sync.Mutex
+	appIconMem             map[string]string
 	mcpFailed              atomic.Bool
 }
 
@@ -142,12 +159,35 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.favoriteImport(ctx, action, raw)
 	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored":
 		return s.favoriteSyncAction(ctx, action)
-	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.recordUse", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.openMain":
+	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.recordUse", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.openMain":
 		return s.quickSearch(ctx, action, raw)
 	case "settings.get":
 		return s.Settings(ctx)
+	case "settings.pickFolder":
+		p, err := decode[struct {
+			Title string `json:"title"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		path, err := s.platform.PickFolder(ctx, p.Title)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": path, "cancelled": path == ""}, nil
+	case "settings.defaultPriorityDirs":
+		dirs := winsys.DefaultPriorityDirs()
+		if dirs == nil {
+			dirs = []string{}
+		}
+		return map[string]any{"dirs": dirs}, nil
 	case "settings.runtime":
-		return map[string]any{"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError()}, nil
+		cfg := s.storedSettingsFallback(ctx)
+		return map[string]any{
+			"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError(),
+			"everythingStatus":       winsys.DetectEverything(cfg.EverythingInstance),
+			"appCount":               s.cachedAppCount(),
+		}, nil
 	case "settings.save":
 		return s.saveSettings(ctx, raw)
 	case "mcp.list", "mcp.copy":

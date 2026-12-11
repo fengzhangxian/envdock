@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
+	"envdock/internal/winsys"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 )
@@ -24,16 +27,28 @@ var errNotRunning = errors.New("desktop: application window is not available")
 type Services struct {
 	window          atomic.Pointer[mygo.Window]
 	quickWindow     atomic.Pointer[mygo.Window]
+	shellWatcher    atomic.Pointer[winsys.ShellWatcher]
 	trayBehavior    atomic.Uint32
 	dialogBusy      atomic.Bool
 	quickShownAt    atomic.Int64
 	quickSessionGen atomic.Uint64
 	quickHideGen    atomic.Uint64
-	quickHiding     atomic.Bool
-	quickHotkeyErr  atomic.Value // string
-	quickResizeSeq  uint64       // only accessed on MyGo's UI thread
-	hotkey          string       // only accessed on MyGo's UI thread
-	quickHotkey     string       // only accessed on MyGo's UI thread
+	quickHiding          atomic.Bool
+	quickDragging        atomic.Bool
+	dialogDockedActive   atomic.Bool
+	dialogDockedHWND     atomic.Uintptr
+	quickHotkeyErr       atomic.Value // string
+	quickResizeSeq       uint64       // only accessed on MyGo's UI thread
+	hotkey               string       // only accessed on MyGo's UI thread
+	quickHotkey          string       // only accessed on MyGo's UI thread
+	explorerOpenMu       sync.Mutex
+	explorerOpenHWND     uintptr
+	explorerOpenAt       time.Time
+	explorerOpenPending  bool
+	explorerPendingChars string
+	quickEvalMu          sync.Mutex
+	quickEvalClosed      bool
+	quickEvalCh          chan quickEvalJob
 }
 
 func NewServices() *Services { return &Services{} }
@@ -116,6 +131,53 @@ func (s *Services) OpenFileWithFilters(ctx context.Context, title, filterName st
 		return "", err
 	}
 	return paths[0], nil
+}
+
+// PickFolder opens a native folder picker dialog and returns the selected path.
+func (s *Services) PickFolder(ctx context.Context, title string) (string, error) {
+	parent, err := s.beginDialog(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer s.dialogBusy.Store(false)
+	if strings.TrimSpace(title) == "" {
+		title = "选择文件夹"
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:    parent,
+		Title:     title,
+		Directory: true,
+	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// SetShellAssistantOptions updates live Quick Switch and Explorer type-to-search toggles.
+func (s *Services) SetShellAssistantOptions(quickSwitchEnabled, explorerTypeEnabled bool) {
+	if w := s.shellWatcher.Load(); w != nil {
+		w.SetOptions(quickSwitchEnabled, explorerTypeEnabled)
+	}
+}
+
+// LastExplorerHWND returns the most recently focused File Explorer window HWND.
+func (s *Services) LastExplorerHWND() uintptr {
+	if w := s.shellWatcher.Load(); w != nil {
+		return w.LastExplorerHWND()
+	}
+	return 0
+}
+
+// ActiveDialogInfo reports an active Windows Open/Save file dialog if present.
+func (s *Services) ActiveDialogInfo() (winsys.FileDialogInfo, bool) {
+	if w := s.shellWatcher.Load(); w != nil {
+		return w.ActiveDialogInfo()
+	}
+	return winsys.FileDialogInfo{}, false
 }
 
 func (s *Services) beginDialog(ctx context.Context) (*mygo.Window, error) {
