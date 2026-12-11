@@ -4,7 +4,7 @@
 
 ## 安装
 
-　　需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接下载 Release 中带版本号的 `.exe` 安装包（如 `EnvDock-v0.3.1-windows-amd64-setup.exe` 或 `EnvDock-v0.3.1-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
+　　需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接下载 Release 中带版本号的 `.exe` 安装包（如 `EnvDock-v0.3.2-windows-amd64-setup.exe` 或 `EnvDock-v0.3.2-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1

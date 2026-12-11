@@ -7,15 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -361,47 +358,4 @@ func decodeUTF16LE(raw []byte) string {
 		units = append(units, binary.LittleEndian.Uint16(raw[i:]))
 	}
 	return windows.UTF16ToString(units)
-}
-
-// OpenURL opens an absolute, credential-free HTTP(S) URL in the default browser.
-func OpenURL(rawURL string) error {
-	address, err := browserURL(rawURL)
-	if err != nil {
-		return err
-	}
-	if IsElevated() {
-		// explorer.exe runs as the interactive user, so the browser is not
-		// started with this elevated token. Resolve it from the Windows
-		// directory explicitly; a bare name would let the current directory or
-		// PATH pick an attacker-controlled executable at high integrity.
-		winDir, dirErr := windows.GetWindowsDirectory()
-		if dirErr != nil {
-			return fmt.Errorf("定位 Windows 目录失败：%w", dirErr)
-		}
-		explorer := filepath.Join(winDir, "explorer.exe")
-		if _, statErr := os.Stat(explorer); statErr != nil {
-			return fmt.Errorf("找不到资源管理器：%w", statErr)
-		}
-		if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), windows.StringToUTF16Ptr(explorer), windows.StringToUTF16Ptr(address), nil, windows.SW_SHOWNORMAL); err != nil {
-			return fmt.Errorf("open URL through the desktop shell: %w", err)
-		}
-		return nil
-	}
-	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), windows.StringToUTF16Ptr(address), nil, nil, windows.SW_SHOWNORMAL); err != nil {
-		return fmt.Errorf("open URL in default browser: %w", err)
-	}
-	return nil
-}
-
-func browserURL(rawURL string) (string, error) {
-	if !utf8.ValidString(rawURL) || strings.ContainsAny(rawURL, "\\\"") || strings.ContainsFunc(rawURL, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) {
-		return "", errors.New("invalid browser URL")
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
-		return "", errors.New("browser URL must be an absolute HTTP(S) URL without credentials")
-	}
-	return parsed.String(), nil
 }

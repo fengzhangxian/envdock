@@ -6,8 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -277,10 +281,14 @@ func TestDecodeTaskOutputUTF16(t *testing.T) {
 }
 
 func TestBrowserURL(t *testing.T) {
+	longURL := "https://example.com/path/to/editor.action?inline=false&pageId=663567212&name=" + strings.Repeat("a", 240) + "&k=1,2#section/sub=1"
 	for input, want := range map[string]string{
-		"https://example.com/path?q=x%20y#frag": "https://example.com/path?q=x%20y#frag",
-		"HTTP://example.com:8080/":              "http://example.com:8080/",
-		"https://[::1]/":                        "https://[::1]/",
+		"https://example.com/path?q=x%20y#frag":                        "https://example.com/path?q=x%20y#frag",
+		"HTTP://example.com:8080/":                                     "http://example.com:8080/",
+		"https://[::1]/":                                               "https://[::1]/",
+		"http://apollo.example.com:8070/config.html?#/appid=iot-core":  "http://apollo.example.com:8070/config.html?#/appid=iot-core",
+		"https://example.com/a,b?node-id=2328-5&m=dev&x=%E6%B5%8B%E8%AF%95": "https://example.com/a,b?node-id=2328-5&m=dev&x=%E6%B5%8B%E8%AF%95",
+		longURL:                                                        longURL,
 	} {
 		if got, err := browserURL(input); err != nil || got != want {
 			t.Errorf("browserURL(%q) = %q, %v; want %q", input, got, err, want)
@@ -297,6 +305,46 @@ func TestBrowserURL(t *testing.T) {
 			t.Errorf("OpenURL accepted invalid URL %q", input)
 		}
 	}
+}
+
+func TestDesktopShellCOMLayoutAndDispatch(t *testing.T) {
+	if got := unsafe.Sizeof(comVariant{}); got != 24 {
+		t.Fatalf("sizeof(comVariant) = %d; want 24", got)
+	}
+	if got := unsafe.Sizeof(comDispParams{}); got != 24 {
+		t.Fatalf("sizeof(comDispParams) = %d; want 24", got)
+	}
+	errCh := make(chan error, 1)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran.txt")
+	script := filepath.Join(dir, "shell,exec=ok.cmd")
+	if err := os.WriteFile(script, []byte("@echo ok>\""+marker+"\"\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		errCh <- withDesktopShellDispatch(func(shellDisp *iDispatch, execDispID int32) error {
+			if shellDisp == nil {
+				return errors.New("nil IShellDispatch2")
+			}
+			if execDispID == 0 {
+				return errors.New("unexpected zero DISPID for ShellExecute")
+			}
+			return invokeDesktopShellExecute(shellDisp, execDispID, script, windows.SW_HIDE)
+		})
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatalf("invoke desktop IShellDispatch2::ShellExecute: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(marker); err == nil && strings.Contains(string(data), "ok") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("desktop IShellDispatch2::ShellExecute did not execute %s", script)
 }
 
 func TestQuoteWindowsArgumentDoublesTrailingBackslash(t *testing.T) {
