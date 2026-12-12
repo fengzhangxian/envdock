@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, delivery/envdock]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet & Test (Windows)
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: Cross-Build Windows amd64 & arm64
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED='0'
+          $env:GOOS='windows'
+          $env:GOARCH='amd64'
+          go build -o EnvDock-amd64.exe .
+          $env:GOARCH='arm64'
+          go build -o EnvDock-arm64.exe .
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet & Test (macOS)
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: Build macOS App Bundles (arm64 & amd64)
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh --arch arm64 --version 0.5.0 --output ./dist
+          ./scripts/build-macos.sh --arch amd64 --version 0.5.0 --output ./dist
+          ls -lh ./dist

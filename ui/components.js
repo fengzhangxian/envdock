@@ -2,6 +2,34 @@ import { matchesQuery } from './pinyin.js';
 
 const byId = (id) => document.getElementById(id);
 
+let detectedPlatform = '';
+
+export function setPlatform(platform) {
+  const norm = String(platform || '').trim().toLowerCase();
+  if (!norm) return;
+  detectedPlatform = norm === 'macos' ? 'darwin' : norm;
+  if (typeof window !== 'undefined') window.__envdockPlatform = detectedPlatform;
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.platform = detectedPlatform;
+  }
+}
+
+export function getPlatform(explicit = '') {
+  const norm = String(explicit || '').trim().toLowerCase();
+  if (norm) return norm === 'macos' ? 'darwin' : norm;
+  if (detectedPlatform) return detectedPlatform;
+  if (typeof window !== 'undefined' && window.__envdockPlatform) return String(window.__envdockPlatform);
+  if (typeof navigator !== 'undefined') {
+    const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
+    if (/mac/i.test(ua)) return 'darwin';
+  }
+  return 'windows';
+}
+
+export function isMacPlatform(explicit = '') {
+  return getPlatform(explicit) === 'darwin';
+}
+
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
@@ -17,15 +45,46 @@ export function button(label, onClick, className = '', ariaLabel = label) {
   return h('button', { type: 'button', className, onClick, 'aria-label': ariaLabel }, label);
 }
 
-const icons = {
-  edit: '', trash: '', refresh: '', eye: '', eyeOff: '',
-  open: '', play: '', stop: '', copy: '', clone: '',
-  link: '', up: '', down: '',
-  chevronLeft: '', chevronRight: '', search: '',
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const iconPaths = {
+  edit: ['M12 20h9', 'M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z'],
+  trash: ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6'],
+  refresh: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
+  eye: ['M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
+  eyeOff: ['M17.94 17.94A10.94 10.94 0 0 1 12 18c-6.5 0-10-6-10-6a21.8 21.8 0 0 1 5.06-5.94', 'M9.9 4.24A10.9 10.9 0 0 1 12 4c6.5 0 10 6 10 6a21.8 21.8 0 0 1-3.17 4.28', 'M3 3l18 18'],
+  open: ['M14 3h7v7', 'M10 14L21 3', 'M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5'],
+  play: ['M6 4l14 8-14 8V4Z'],
+  stop: ['M6 6h12v12H6Z'],
+  copy: ['M9 9h11v11H9Z', 'M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'],
+  clone: ['M9 9h11v11H9Z', 'M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1', 'M14.5 12v5', 'M12 14.5h5'],
+  link: ['M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 4.93', 'M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19.07'],
+  up: ['M6 15l6-6 6 6'],
+  down: ['M6 9l6 6 6-6'],
+  chevronLeft: ['M15 18l-6-6 6-6'],
+  chevronRight: ['M9 18l6-6-6-6'],
+  search: ['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'M21 21l-4.35-4.35'],
 };
 
 function iconGlyph(icon) {
-  return h('span', { className: 'glyph', 'aria-hidden': 'true' }, icons[icon]);
+  const wrap = h('span', { className: 'glyph', 'aria-hidden': 'true' });
+  const paths = iconPaths[icon];
+  if (!paths) return wrap;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  for (const d of paths) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  wrap.appendChild(svg);
+  return wrap;
 }
 
 export function setButtonIcon(control, icon, label) {

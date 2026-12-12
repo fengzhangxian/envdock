@@ -242,7 +242,7 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	}
 
 	// Tier 2: 本地 Chrome / Edge / Brave 的 Favicons SQLite 缓存（含 WAL，毫秒级且支持内网/VPN 站点）
-	byURL, byOrigin := s.loadBrowserFaviconIndex(os.Getenv("LOCALAPPDATA"))
+	byURL, byOrigin := s.loadBrowserFaviconIndex(browserDataBaseDir())
 	var afterBrowser []faviconTarget
 	wroteDisk := false
 	for _, t := range afterDisk {

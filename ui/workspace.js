@@ -1,7 +1,7 @@
 import {
   actions, button, cardBatchBar, check, checked, comboField, empty, field, filterStatus, formGrid, formSection, h, mutationId,
-  iconButton, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
-  sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
+  iconButton, isMacPlatform, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
+  setPlatform, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
 import { renderMarkdownDOM } from './markdown.js';
 
@@ -1476,6 +1476,9 @@ function dualHotkeyRecorderField(label, slots, { help = '', runtimeError = '', c
 }
 
 function settingsFields(settings, runtime = {}, ctx = null) {
+  if (runtime?.platform) setPlatform(runtime.platform);
+  const isMac = isMacPlatform(runtime?.platform);
+  const engineName = isMac ? 'Spotlight' : 'Everything';
   const numbers = (key, label, min, max, step = 1, help) => field(key, label, {
     type: 'number', required: true, min, max, step, value: settings[key], help,
   });
@@ -1494,8 +1497,11 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     });
   });
 
-  let evStatus = runtime.everythingStatus || { available: false, installed: false, label: '未安装 Everything' };
-  const evBadge = h('span', { className: evStatus.available ? 'status running' : 'status stopped' }, evStatus.label || (evStatus.available ? '已连接 Everything' : '未安装 Everything'));
+  const defaultEvFallback = isMac
+    ? { available: false, installed: true, label: '未检测到 macOS Spotlight (mdfind)' }
+    : { available: false, installed: false, label: '未安装 Everything' };
+  let evStatus = runtime.everythingStatus || defaultEvFallback;
+  const evBadge = h('span', { className: evStatus.available ? 'status running' : 'status stopped' }, evStatus.label || (evStatus.available ? `已连接 ${engineName}` : defaultEvFallback.label));
   const evActionBtn = button('', () => {
     const isStart = Boolean(evStatus.installed);
     evActionBtn.disabled = true;
@@ -1523,15 +1529,15 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       const st = await ctx.call('quick.everythingStatus', { instance: inst });
       syncEvUI(st);
       return st;
-    }, { success: (st) => (st?.available ? `${st.label}。` : (st?.label || '未检测到 Everything 运行。')) }).finally(() => {
+    }, { success: (st) => (st?.available ? `${st.label}。` : (st?.label || `未检测到 ${engineName} 运行。`)) }).finally(() => {
       detectEvBtn.disabled = false;
     });
   });
   const syncEvUI = (st) => {
-    evStatus = st || { available: false, installed: false, label: '未安装 Everything' };
+    evStatus = st || defaultEvFallback;
     evBadge.className = evStatus.available ? 'status running' : 'status stopped';
-    evBadge.textContent = evStatus.label || (evStatus.available ? '已连接 Everything' : '未安装 Everything');
-    if (evStatus.available) {
+    evBadge.textContent = evStatus.label || (evStatus.available ? `已连接 ${engineName}` : defaultEvFallback.label);
+    if (isMac || evStatus.available) {
       evActionBtn.hidden = true;
     } else {
       evActionBtn.hidden = false;
@@ -1601,7 +1607,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     numbers('fontSize', '字号（px）', 11, 28), numbers('lineHeight', '行高', 1.1, 2.2, 'any')),
   group('启动与托盘',
     h('div', { className: 'settings-toggles full' },
-      toggleRow('autostart', '开机启动', '登录 Windows 后自动打开 EnvDock。', settings.autostart),
+      toggleRow('autostart', '开机启动', isMac ? '登录 macOS 后自动打开 EnvDock（LaunchAgents）。' : '登录 Windows 后自动打开 EnvDock。', settings.autostart),
       toggleRow('startMinimized', '静默启动到托盘', '启动时不弹出主窗口，直接在系统托盘后台运行。', Boolean(settings.startMinimized)),
       toggleRow('minimizeToTray', '最小化到托盘', '最小化主窗口时隐藏到系统托盘，保持后台快速搜索可用。', settings.minimizeToTray),
       toggleRow('closeToTray', '关闭窗口时保留在托盘', '点击关闭按钮时退居托盘而不退出服务与 MCP 通道。', settings.closeToTray),
@@ -1619,7 +1625,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
         name: 'quickSearchHotkey',
         slotLabel: '快捷键 1',
         value: settings.quickSearchHotkey,
-        defaultValue: 'Alt+Space',
+        defaultValue: isMac ? 'Option+Space' : 'Alt+Space',
         emptyText: '未设置',
         conflictChecks: [
           { name: 'hotkey', label: '主窗口快捷键' },
@@ -1637,25 +1643,30 @@ function settingsFields(settings, runtime = {}, ctx = null) {
         ],
       },
     ], {
-      help: '支持同时启用两组快捷键，可录制组合键或双击 Ctrl。',
+      help: isMac ? '支持同时启用两组快捷键，可录制任意组合键（默认 Option+Space）。' : '支持同时启用两组快捷键，可录制组合键或双击 Ctrl。',
       runtimeError: runtime.quickSearchHotkeyError || '',
       ctx,
     })),
   group('快速搜索扩展',
     h('div', { className: 'settings-toggles full' },
-      toggleRow('quickSearchAppsEnabled', '搜索本机应用（前缀 a）', '索引开始菜单、桌面与 Windows 应用，支持拼音模糊匹配。', settings.quickSearchAppsEnabled !== false),
-      toggleRow('quickSearchFilesEnabled', '通过 Everything 搜索本机文件（前缀 l）', '后台静默调用 Everything 索引，支持拼音全拼与首字母搜索。', settings.quickSearchFilesEnabled !== false),
-      toggleRow('explorerTypeToSearchEnabled', '资源管理器内直接打字筛选', '在文件资源管理器列表区直接敲字母或拼音筛选当前目录。', settings.explorerTypeToSearchEnabled !== false),
-      toggleRow('quickSwitchEnabled', '打开/保存对话框快速跳转（Ctrl+G）', '在系统文件对话框按 Ctrl+G 选择跳转目录，Ctrl+Shift+G 直跳最近资源管理器。', settings.quickSwitchEnabled !== false),
-      toggleRow('fileSearchExcludeNoise', '自动排除系统缓存与依赖目录', '默认过滤 WinSxS、Temp、回收站、node_modules、.git 对象等噪声路径。', settings.fileSearchExcludeNoise !== false),
+      toggleRow('quickSearchAppsEnabled', '搜索本机应用（前缀 a）', isMac ? '索引 /Applications 与 ~/Applications 中的应用，支持拼音模糊匹配。' : '索引开始菜单、桌面与 Windows 应用，支持拼音模糊匹配。', settings.quickSearchAppsEnabled !== false),
+      toggleRow(
+        'quickSearchFilesEnabled',
+        isMac ? '通过 Spotlight 搜索本机文件（前缀 l）' : '通过 Everything 搜索本机文件（前缀 l）',
+        isMac ? '调用 macOS 内置聚焦索引（mdfind），无需安装第三方工具，支持拼音模糊搜索。' : '后台静默调用 Everything 索引，支持拼音全拼与首字母搜索。',
+        settings.quickSearchFilesEnabled !== false,
+      ),
+      !isMac && toggleRow('explorerTypeToSearchEnabled', '资源管理器内直接打字筛选', '在文件资源管理器列表区直接敲字母或拼音筛选当前目录。', settings.explorerTypeToSearchEnabled !== false),
+      !isMac && toggleRow('quickSwitchEnabled', '打开/保存对话框快速跳转（Ctrl+G）', '在系统文件对话框按 Ctrl+G 选择跳转目录，Ctrl+Shift+G 直跳最近资源管理器。', settings.quickSwitchEnabled !== false),
+      toggleRow('fileSearchExcludeNoise', '自动排除系统缓存与依赖目录', isMac ? '默认过滤 Library/Caches、.Trash、node_modules、.git 对象等噪声路径。' : '默认过滤 WinSxS、Temp、回收站、node_modules、.git 对象等噪声路径。', settings.fileSearchExcludeNoise !== false),
     ),
-    field('everythingInstance', 'Everything 实例名（可选）', {
+    !isMac && field('everythingInstance', 'Everything 实例名（可选）', {
       value: settings.everythingInstance || '',
       placeholder: '留空自动识别 1.4 / 1.5a',
     }),
     h('div', { className: 'field field-wide' },
       h('label', {}, '索引与连接状态'),
-      h('div', { className: 'actions' }, appCountSpan, refreshAppsBtn, evBadge, evActionBtn, detectEvBtn),
+      h('div', { className: 'actions' }, appCountSpan, refreshAppsBtn, evBadge, !isMac && evActionBtn, detectEvBtn),
     ),
     dirRuleField('fileSearchPriorityDirs', '优先目录（搜索与快速跳转优先展示）', settings.fileSearchPriorityDirs, { allowRestoreDefaults: true }),
     dirRuleField('fileSearchExcludeDirs', '自定义排除目录', settings.fileSearchExcludeDirs)),
@@ -1691,6 +1702,7 @@ async function settingsView(ctx) {
     const data = new FormData(form);
     return Object.fromEntries(allKeys.map((key) => {
       const input = form.elements.namedItem(key);
+      if (!input) return [key, settings[key]];
       if (arrayKeys.has(key)) {
         try {
           const parsed = JSON.parse(input?.value || '[]');
@@ -1754,6 +1766,7 @@ function formatUpdateBytes(bytes) {
 
 async function aboutView(ctx) {
   let state = await ctx.call('update.status');
+  if (state?.platform) setPlatform(state.platform);
   window.dispatchEvent(new CustomEvent('envdock:update-state', { detail: state }));
 
   let pollTimer = null;
@@ -1764,9 +1777,10 @@ async function aboutView(ctx) {
     }
   };
 
+  const platLabel = state.platform === 'darwin' ? 'macOS' : (state.platform || 'windows');
   const versionPills = [
     h('span', { className: 'about-pill mono' }, `v${state.currentVersion || '0.4.0'}`),
-    h('span', { className: 'about-pill mono' }, `windows/${state.arch || 'amd64'}`),
+    h('span', { className: 'about-pill mono' }, `${platLabel}/${state.arch || 'amd64'}`),
     h('span', { className: 'about-pill' }, `${state.license || 'MIT'} 开源协议`),
   ];
   if (state.gitCommit) {
@@ -1782,7 +1796,7 @@ async function aboutView(ctx) {
       h('img', { src: './envdock.svg', width: 52, height: 52, alt: '' }),
       h('div', { className: 'about-brand-copy' },
         h('h3', {}, '环境坞 · EnvDock'),
-        h('p', { className: 'muted' }, '面向本地开发与 AI 协作的开源 Windows 工作台'),
+        h('p', { className: 'muted' }, '面向本地开发与 AI 协作的开源跨平台工作台'),
         h('div', { className: 'about-pills' }, versionPills),
       ),
     ),

@@ -80,7 +80,7 @@
   --r-control: 8px;
   --r-panel: 12px;
   --leading: 1.58;
-  --sans: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --sans: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
   --mono: 'EnvDock Mono', 'JetBrains Mono', Consolas, 'Microsoft YaHei UI', monospace;
   font: 15px / var(--leading) var(--sans);
   font-feature-settings: "calt" 1;
@@ -526,7 +526,7 @@ code { font-family: var(--mono); font-size: .95em; line-height: var(--leading); 
 .nav-group + .nav-group { margin-top: .95rem; }
 .nav-group p { margin: 0 .62rem .22rem; font-size: .84rem; font-weight: 500; color: var(--rail-muted, var(--muted)); }
 .nav-link { position: relative; display: flex; align-items: center; gap: .65rem; width: 100%; min-height: 2.65rem; border-color: transparent; background: transparent; color: var(--rail-muted, var(--muted)); padding: .42rem .65rem; text-align: left; font-size: .95rem; }
-.nav-link span { flex: none; width: 1.15rem; font: 1em / 1 'Segoe Fluent Icons', 'Segoe MDL2 Assets'; text-align: center; }
+.nav-link span { flex: none; width: 1.15rem; height: 1.15rem; display: inline-flex; align-items: center; justify-content: center; }
 .nav-link[aria-current] { color: var(--accent); background: var(--accent-soft); border-color: var(--active-line); font-weight: 600; }
 .nav-link[aria-current]::before { content: ''; position: absolute; left: -1px; top: 25%; width: 3px; height: 50%; border-radius: 2px; background: currentColor; }
 .host-status { margin-top: auto; padding: .8rem .65rem; border: 1px solid var(--line); border-radius: var(--r-panel); background: color-mix(in srgb, var(--surface), transparent calc(var(--glass-mix, 0%) * .62)); color: var(--muted); font-size: .86rem; }
@@ -551,7 +551,7 @@ code { font-family: var(--mono); font-size: .95em; line-height: var(--leading); 
 .actions, .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .toolbar { justify-content: space-between; padding: .7rem 1rem; border-bottom: 1px solid var(--line); }
 .toolbar label { display: flex; align-items: center; gap: .45rem; }
-.glyph { display: inline-block; font: 1rem / 1 'Segoe Fluent Icons', 'Segoe MDL2 Assets'; }
+.glyph { display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
 button.icon-button { display: inline-grid; place-items: center; inline-size: 2.3rem; min-block-size: 2.3rem; padding: 0; flex: none; border-color: var(--line); }
 button.icon-button:hover:not(:disabled), button.icon-button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--active-line); }
 .toolbar input { max-width: 18rem; }

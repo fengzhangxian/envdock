@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -467,6 +468,7 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 	}
 
 	return map[string]any{
+		"platform":               runtime.GOOS,
 		"snapshotEpoch":          s.currentQuickSnapshotEpoch(),
 		"configs":                configs,
 		"favorites":              favorites,

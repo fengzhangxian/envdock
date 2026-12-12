@@ -307,7 +307,7 @@ func (s *Service) getFavoriteSyncStatus(ctx context.Context) FavoriteSyncStatus 
 		interval = defaultFavoriteSyncMins
 	}
 	browsers := normalizeFavoriteSyncBrowsers(cfg.FavoriteSyncBrowsers)
-	available := discoverSyncBrowsers(os.Getenv("LOCALAPPDATA"))
+	available := discoverSyncBrowsers(browserDataBaseDir())
 
 	s.syncStateMu.Lock()
 	defer s.syncStateMu.Unlock()
@@ -352,7 +352,7 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 		s.syncStateMu.Unlock()
 	}()
 
-	localAppData := os.Getenv("LOCALAPPDATA")
+	localAppData := browserDataBaseDir()
 	selectedRoots := selectedSyncBrowserRoots(localAppData, cfg.FavoriteSyncBrowsers)
 
 	type mergedCandidate struct {
@@ -636,7 +636,7 @@ func (s *Service) RunFavoriteSync(ctx context.Context) {
 	}
 
 	rebuildWatcher := func(cfg Settings) {
-		localAppData := os.Getenv("LOCALAPPDATA")
+		localAppData := browserDataBaseDir()
 		sig := fmt.Sprintf("%s|%v|%v|%s",
 			strings.Join(normalizeFavoriteSyncBrowsers(cfg.FavoriteSyncBrowsers), ","),
 			cfg.FavoriteSyncChromeBookmarks,
@@ -744,9 +744,9 @@ func (s *Service) RunFavoriteSync(ctx context.Context) {
 			if !cfg.FavoriteSyncEnabled || normalizeFavoriteSyncMode(cfg.FavoriteSyncMode) != "watch" {
 				continue
 			}
-			lower := strings.ToLower(changedPath)
-			isLevelDB := strings.Contains(lower, `\local storage\leveldb`)
-			isProfileDir := !isLevelDB && !strings.HasSuffix(lower, `\bookmarks`)
+			lower := strings.ToLower(filepath.ToSlash(changedPath))
+			isLevelDB := strings.Contains(lower, `/local storage/leveldb`)
+			isProfileDir := !isLevelDB && !strings.HasSuffix(lower, `/bookmarks`)
 			if isProfileDir {
 				// New profile directory created: refresh watched directories immediately.
 				watchSig = ""

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -219,6 +220,7 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 	case "settings.runtime":
 		cfg := s.storedSettingsFallback(ctx)
 		return map[string]any{
+			"platform":               runtime.GOOS,
 			"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError(),
 			"everythingStatus":       winsys.DetectEverything(cfg.EverythingInstance),
 			"appCount":               s.cachedAppCount(),

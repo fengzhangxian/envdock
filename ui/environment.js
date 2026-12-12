@@ -1,6 +1,6 @@
 import {
   actions, batchBar, button, cardBatchBar, check, checked, collection, comboField, empty, field, filterStatus, formGrid, formSection, h,
-  iconButton, isWebAddress, loadTwoPhaseFavicons, mutationId, pageSlice, pagination, panel, passwordField, requiredText, safeFavicon, search,
+  iconButton, isMacPlatform, isWebAddress, loadTwoPhaseFavicons, mutationId, pageSlice, pagination, panel, passwordField, requiredText, safeFavicon, search,
   secretFieldCard, segmentedField, setButtonIcon, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, valueOf,
 } from './components.js';
 
@@ -11,7 +11,8 @@ const builtinTypes = ['web', 'MySQL', 'PostgreSQL', 'Redis', 'MongoDB', 'MQTT', 
 const builtinEnvironments = ['本机', '开发', '测试', '预发', '生产'];
 const suggestions = (values, presets) => [...new Set([...values.filter(Boolean), ...presets])];
 
-const modeNames = { service: 'Windows 服务', executable: '本地可执行程序' };
+const modeNamesForPlatform = () => ({ service: isMacPlatform() ? 'Homebrew 服务' : 'Windows 服务', executable: '本地可执行程序' });
+const serviceModeLabel = () => (isMacPlatform() ? 'Homebrew 服务' : 'Windows 服务');
 const normalizeMode = (mode) => mode === 'process' ? 'executable' : mode;
 const statusNames = { running: '运行中', stopped: '已停止', error: '检测失败', unknown: '未检测', unmanaged: '未由环境坞启动', paused: '已暂停', starting: '正在启动', stopping: '正在停止' };
 const healthNames = { reachable: 'TCP 可达', unreachable: 'TCP 不可达', unavailable: '无可探测 TCP 监听', unknown: 'TCP 探测结果未知', notProbed: '未探测 TCP' };
@@ -40,9 +41,10 @@ function sortableCollection({ sort, ...options }) {
 const statusAliases = { startPending: 'starting', stopPending: 'stopping', continuePending: 'starting', pausePending: 'stopping' };
 
 function saveMiddleware(ctx, item, candidate = false) {
-  const mode = segmentedField('mode', '运行方式', { value: normalizeMode(item?.mode) || 'service', choices: Object.entries(modeNames) });
-  const service = field('service', 'Windows 服务名', { value: item?.service, full: true, mono: true, placeholder: '例如 MySQL80 或 Redis' });
-  const executable = field('executable', '可执行文件路径', { value: item?.executable, full: true, mono: true, placeholder: '例如 D:\\Tools\\redis\\redis-server.exe' });
+  const isMac = isMacPlatform();
+  const mode = segmentedField('mode', '运行方式', { value: normalizeMode(item?.mode) || 'service', choices: Object.entries(modeNamesForPlatform()) });
+  const service = field('service', isMac ? 'Homebrew 服务名' : 'Windows 服务名', { value: item?.service, full: true, mono: true, placeholder: isMac ? '例如 mysql 或 redis' : '例如 MySQL80 或 Redis' });
+  const executable = field('executable', '可执行文件路径', { value: item?.executable, full: true, mono: true, placeholder: isMac ? '例如 /opt/homebrew/bin/redis-server' : '例如 D:\\Tools\\redis\\redis-server.exe' });
   const workDir = field('workDir', '工作目录', { value: item?.workDir, full: true, mono: true, placeholder: '可选，默认使用程序所在目录' });
   const args = field('args', '启动参数', { value: item?.args?.join('\n'), multiline: true, compact: true, mono: true, full: true, help: '每行一个参数，不经过命令行分词。' });
   const syncMode = () => {
@@ -60,7 +62,7 @@ function saveMiddleware(ctx, item, candidate = false) {
       field('kind', '中间件类型', { value: item?.kind, required: true, placeholder: '例如 Redis' }),
       field('version', '版本', { value: item?.version, placeholder: '可选，例如 8.10' }),
     )),
-    formSection('运行配置', '支持托管 Windows 服务或独立本地进程', formGrid(mode, service, executable, workDir, args)),
+    formSection('运行配置', `支持托管 ${serviceModeLabel()}或独立本地进程`, formGrid(mode, service, executable, workDir, args)),
   );
   ctx.prompt({
     title: item?.id && !candidate ? '编辑中间件' : '登记中间件',
@@ -282,7 +284,7 @@ function detectPanel(ctx, candidates, area, registered) {
     h('div', { className: 'favorite-grid-scroll', tabindex: '0', role: 'region', 'aria-label': '检测结果卡片列表' },
       h('div', { className: 'favorite-grid' }, cards)),
     pagination(page, candidates.length, update)) :
-    empty('未发现候选实例', '可以手动登记已知的 Windows 服务或本地进程。')));
+    empty('未发现候选实例', `可以手动登记已知的 ${serviceModeLabel()}或本地进程。`)));
 }
 
 function middlewareSummary(items, scenes) {
@@ -642,7 +644,9 @@ function editConfig(ctx, item, items = []) {
   );
   ctx.prompt({
     title: item ? '编辑环境配置' : '新建环境配置',
-    subtitle: '按环境管理连接地址与加密凭据，敏感字段使用 Windows DPAPI 保护。',
+    subtitle: isMacPlatform()
+      ? '按环境管理连接地址与加密凭据，敏感字段使用 macOS 钥匙串加密保护。'
+      : '按环境管理连接地址与加密凭据，敏感字段使用 Windows DPAPI 保护。',
     fields,
     size: 'wide',
     onSubmit: async (form) => {
@@ -935,9 +939,12 @@ async function configView(ctx) {
     h('div', { className: 'toolbar' }, filter, actions(environment, type, h('label', {}, '排序', sortSelect), cfgFilterStatus.node)), content))] };
 }
 
-const isPathListEnv = (name, value) => /^(?:path|pathext|psmodulepath|classpath|include|lib)$/i.test(String(name || '').trim()) || String(value || '').includes(';');
+const envPathSeparator = () => (isMacPlatform() ? ':' : ';');
+const isPathListEnv = (name, value) => /^(?:path|pathext|psmodulepath|classpath|include|lib|dyld_library_path|ld_library_path)$/i.test(String(name || '').trim()) || String(value || '').includes(envPathSeparator());
 
 function envPathListEditor(initialValue) {
+  const sep = envPathSeparator();
+  const isMac = isMacPlatform();
   const rowsEl = h('div', { className: 'path-rows' });
   const countEl = h('small', { className: 'tag' });
   const hintEl = h('small', { className: 'muted' });
@@ -952,7 +959,7 @@ function envPathListEditor(initialValue) {
       type: 'text',
       className: 'mono',
       value: val,
-      placeholder: '例如 D:\\DevTools\\bin',
+      placeholder: isMac ? '例如 /opt/homebrew/bin' : '例如 D:\\DevTools\\bin',
       'aria-label': '路径项',
       autocomplete: 'off',
       onInput: () => { dirty = true; },
@@ -984,7 +991,7 @@ function envPathListEditor(initialValue) {
   };
   const setFromRaw = (raw) => {
     rowsEl.replaceChildren();
-    const parts = String(raw ?? '').split(';').map((s) => s.trim()).filter(Boolean);
+    const parts = String(raw ?? '').split(sep).map((s) => s.trim()).filter(Boolean);
     if (!parts.length) addRow('');
     else for (const part of parts) addRow(part);
     dirty = false;
@@ -994,7 +1001,7 @@ function envPathListEditor(initialValue) {
   const getRaw = () => [...rowsEl.querySelectorAll('.path-row input')]
     .map((el) => el.value.trim())
     .filter(Boolean)
-    .join(';');
+    .join(sep);
   const dedup = () => {
     const seen = new Set();
     let removed = 0;
@@ -1025,10 +1032,12 @@ function envPathListEditor(initialValue) {
 }
 
 function editEnv(ctx, scope, item) {
+  const isMac = isMacPlatform();
+  const sep = envPathSeparator();
   const defaultList = isPathListEnv(item?.name, item?.value);
   const modeSwitch = segmentedField('envEditMode', '编辑模式', {
     value: defaultList ? 'list' : 'raw',
-    choices: [['list', '逐行路径列表（; 分隔）'], ['raw', '原始文本']],
+    choices: [['list', `逐行路径列表（${sep} 分隔）`], ['raw', '原始文本']],
   });
   const valueField = field('value', '变量值', { value: item?.value, multiline: true, mono: true, full: true, autocomplete: 'off', placeholder: '输入变量值' });
   const textarea = valueField.querySelector('textarea');
@@ -1055,7 +1064,13 @@ function editEnv(ctx, scope, item) {
   );
   ctx.prompt({
     title: item ? '编辑环境变量' : '新增环境变量',
-    subtitle: scope === 'system' ? '写入 Windows 系统环境变量；已运行的终端或程序通常需要重启生效。' : '写入当前用户环境变量；已运行的终端或程序通常需要重启生效。',
+    subtitle: isMac
+      ? (scope === 'system'
+        ? 'macOS 系统级路径（/etc/paths）默认只读；建议在「当前用户」范围维护环境变量。'
+        : '写入 ~/.zshrc 并同步到当前会话；新打开的终端会自动生效。')
+      : (scope === 'system'
+        ? '写入 Windows 系统环境变量；已运行的终端或程序通常需要重启生效。'
+        : '写入当前用户环境变量；已运行的终端或程序通常需要重启生效。'),
     size: defaultList ? 'wide' : 'compact',
     fields,
     onSubmit: async (form) => {
@@ -1170,5 +1185,5 @@ async function envView(ctx) {
 export const environmentPages = {
   middleware: { title: '中间件', description: '检测本机实例，登记后可批量启停并保存为场景。', list: true, render: middlewareView },
   config: { title: '环境配置', description: '按环境查找连接配置，单独保存秘密。', list: true, render: configView },
-  env: { title: '环境变量', description: '查看和维护 Windows 的用户及系统环境变量。', list: true, render: envView },
+  env: { title: '环境变量', description: '查看和维护本机的用户及系统环境变量。', list: true, render: envView },
 };

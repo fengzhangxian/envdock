@@ -1,48 +1,76 @@
 # EnvDock 环境坞
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-blue.svg)](https://github.com/fengzhangxian/envdock/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-blue.svg)](https://github.com/fengzhangxian/envdock/releases)
 [![Release](https://img.shields.io/github/v/release/fengzhangxian/envdock)](https://github.com/fengzhangxian/envdock/releases/latest)
 
-EnvDock 是一款开源的 Windows 本地开发与 AI 协作工作台，基于 Go + WebView2（MyGo）构建。集中管理本机中间件、连接配置、环境变量、网页收藏与全局快速搜索，并通过本地 MCP 协议向受信任的 AI 客户端开放已授权能力。
+EnvDock 是一款开源的跨平台本地开发与 AI 协作工作台（支持 **Windows 10/11** 与 **macOS 13+** Apple Silicon / Intel），基于 Go + 原生 WebView（MyGo：Windows WebView2 / macOS WKWebView）构建。集中管理本机中间件、连接配置、环境变量、网页收藏与全局快速搜索，并通过本地 MCP 协议向受信任的 AI 客户端开放已授权能力。
 
 ## 安装与更新
 
-需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.4.4-windows-amd64-setup.exe` 或 `EnvDock-v0.4.4-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
+### Windows
+
+需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.5.0-windows-amd64-setup.exe` 或 `EnvDock-v0.5.0-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-应用内置「关于 → 软件更新」，支持自动检测 GitHub 新版本、查看更新日志、校验安装包 SHA-256 并一键下载安装重启。
+安装完成后，从开始菜单或桌面快捷方式打开 EnvDock。EnvDock 以管理员权限运行：普通方式启动时会由 Windows 弹出 UAC 确认，取消则不会启动。默认安装目录为 `%LOCALAPPDATA%\Programs\EnvDock`，数据目录为 `%LOCALAPPDATA%\EnvDock\Data`。「登录时启动」使用当前用户计划任务，不会在登录时弹出 UAC。
 
-安装完成后，从开始菜单或桌面快捷方式打开 EnvDock。EnvDock 以管理员权限运行：普通方式启动时会由 Windows 弹出 UAC 确认，取消则不会启动。默认安装目录为当前用户的 `%LOCALAPPDATA%\Programs\EnvDock`，数据目录为 `%LOCALAPPDATA%\EnvDock\Data`。通过 Windows「设置 → 应用」或安装目录卸载程序卸载时，默认保留用户数据并清理登录启动任务。
+### macOS（Apple Silicon / Intel）
 
-「登录时启动」使用当前用户的计划任务，以最高权限在登录时启动，不会在登录时弹出 UAC；关闭该选项会同时删除任务。
+需要 macOS 13 (Ventura) 及以上版本，无需安装 WebView 运行时或第三方文件索引软件：
+
+- **Apple Silicon（M1 / M2 / M3 / M4）**：下载 `EnvDock-v<版本>-darwin-arm64.zip`
+- **Intel Mac**：下载 `EnvDock-v<版本>-darwin-amd64.zip`
+
+解压后将 `EnvDock.app` 拖入「应用程序（`/Applications`）」即可打开。首次启动如遇到 macOS 未公证提示，可在访达中右键点击 `EnvDock.app` 选择「打开」，或在终端执行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/EnvDock.app
+```
+
+数据目录位于 `~/Library/Application Support/EnvDock/Data`；登录自启使用 `~/Library/LaunchAgents/com.envdock.app.plist`。
+
+应用内置「关于 → 软件更新」，在 Windows 和 macOS 上均支持自动检测 GitHub 新版本、校验 SHA-256 并一键下载升级重启。
 
 ## 主要功能
 
-- **中间件**：扫描本机安装项，确认后登记。支持 Windows 服务和本机 `.exe`、`.bat`、`.cmd`，可以多版本、多实例并存；只登记可信的程序和脚本。可勾选批量启停，或按场景管理一组实例。启动探活使用本机 TCP 连接；原生进程通过 Windows Job Object 管理，停止或退出工作台时结束受管进程树，退出工作台不停止 Windows 服务。
-- **环境配置**：连接地址与认证信息分开录入。每条配置可添加自定义字段（如端口、库名、AppKey），勾选「敏感」的字段值与密码一样由 Windows DPAPI 加密保存；列表不展开凭据，按条目禁用 AI 访问。
-- **环境变量**：默认管理当前用户变量，支持一键切换用户/系统范围；编辑 `PATH`、`PSModulePath` 等分号分隔路径变量时自动提供逐行列表模式（支持增删、上下调序、去重与原始文本切换）。
-- **快速搜索悬浮条**：支持同时配置两组全局快捷键（默认 `Alt+Space`，支持录制组合键或双击 `Ctrl`），跨显示器随光标呼出。一次检索本机应用（`a`）、Everything 本机文件（`l`，未安装可一键静默安装）、环境配置（`c`）、中间件/场景（`m`）、环境变量（`e`）与网页收藏（`f`/`w`），全部支持双向模糊拼音、英文模糊匹配、目录权重/排除规则与点击频次学习排序；支持多选文件原生拖拽、主题自适应文件图标、右侧 Markdown/Mermaid/图片实时预览，以及文件对话框 `Ctrl+G` 快速跳转与资源管理器直接打字筛选。
-- **网页收藏**：卡片式网格浏览，自动提取网站 Favicon 图标与氛围光，按分组、标签和说明整理检索。支持自动发现并导入 Chrome / Edge / Ego Lite / Brave / Vivaldi / Opera 等 Chromium 浏览器书签与 Infinity 新标签页数据，支持基于 Windows 原生文件变更监听的秒级实时增量单向同步（也可选定时轮询）。
-- **MCP 审计、主题、备份与自动更新**：自动记录 MCP 调用进程链与中文动作摘要；内置 17 套浅色与深色主题实时预览；支持独立密码加密备份与多策略恢复；支持通过 GitHub Releases 自动检测与一键更新。
+- **中间件**：扫描本机安装项，确认后登记。Windows 支持 Windows 服务与本地 `.exe`/`.bat`/`.cmd`（Job Object 管理进程树）；macOS 支持 **Homebrew 服务（`brew services`）** 与独立本地可执行进程（POSIX 进程组管理）并通过 `lsof` 探测监听端口。可勾选批量启停，或按场景管理一组实例。
+- **环境配置**：连接地址与认证信息分开录入。每条配置可添加自定义字段，敏感字段在 Windows 使用 **DPAPI** 加密保存，在 macOS 使用 **登录钥匙串（Keychain）+ AES-256-GCM** 加密保存；列表不展开凭据，可按条目禁用 AI 访问。
+- **环境变量**：Windows 管理用户/系统注册表环境变量（`;` 分隔）；macOS 在 `~/.zshrc` 中维护受管块并同步 `launchctl` 会话环境（`:` 分隔），同时提供 `/etc/paths` 系统路径只读查看。编辑 `PATH` 等路径变量时自动提供逐行增删、调序与去重。
+- **快速搜索悬浮条**：全局快捷键跨显示器随光标呼出（Windows 默认 `Alt+Space` / 支持双击 `Ctrl`，macOS 默认 `Option+Space`）。一次检索本机应用（`a`，Windows 开始菜单/商店应用，macOS `/Applications` `.app` 与原生图标）、本机文件（`l`，Windows 使用 **Everything**，macOS 原生集成内置 **Spotlight `mdfind`** 免安装）、环境配置（`c`）、中间件/场景（`m`）、环境变量（`e`）与网页收藏（`f`/`w`），全平台支持双向模糊拼音、英文模糊匹配、点击频次学习排序与右侧 Markdown / Mermaid / 图片实时预览。
+- **网页收藏**：卡片式网格浏览，自动提取网站 Favicon 图标与氛围光。支持自动发现 Chrome / Edge / Ego Lite / Brave / Arc / Vivaldi / Opera 等 Chromium 浏览器书签与 Infinity 新标签页数据，支持基于系统原生文件系统事件（Windows 目录监听 / macOS `kqueue`）的秒级实时单向同步。
+- **MCP 审计、主题、备份与自动更新**：Windows 通过当前用户命名管道、macOS 通过当前用户 `0600` Unix Domain Socket 提供本地 MCP 接入，自动记录调用进程链与中文动作摘要；内置 17 套主题、独立密码加密备份与 GitHub 自动更新。
 
 ## 接入 AI 客户端
 
-在「MCP 接入」复制 stdio 配置，粘贴到受信任客户端的 MCP 设置。保持 EnvDock 运行或隐藏在托盘即可通过当前用户专用的本地命名管道通信，MCP 客户端进程本身不需要管理员权限。助手可读取未禁用条目的原始凭据，只向受信任的客户端配置此连接。
+在「MCP 接入」复制 stdio 配置，粘贴到受信任客户端的 MCP 设置。保持 EnvDock 运行或隐藏在托盘即可通过当前用户专用的本地通道通信（Windows 命名管道 / macOS Unix Domain Socket）。助手可读取未禁用条目的原始凭据，只向受信任的客户端配置此连接。
 
 MCP 可控制桌面端已登记的中间件、管理 AI 可访问的配置、查询环境变量并修改用户级变量。系统级环境变量默认脱敏，只有指定完整名称并开启 `includeValues` 才返回对应原值。程序登记、系统级变量写入、备份、审计和软件更新由桌面端执行。
 
 ## 从源码构建
 
-在 Windows 上安装 Go 1.27.3 或更高兼容版本，运行：
+安装 Go 1.24 或更高版本：
 
 ```powershell
+# Windows 本地构建与打包
 go test ./...
 go vet ./...
-pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.4.4 -Installer
+pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.5.0 -Installer
+
+# 从 Windows 交叉构建 macOS .app 压缩包（零 CGO）
+pwsh -NoProfile -File .\scripts\build-macos-from-windows.ps1 -OutputDirectory .\dist -Architecture arm64 -Version 0.5.0
+pwsh -NoProfile -File .\scripts\build-macos-from-windows.ps1 -OutputDirectory .\dist -Architecture amd64 -Version 0.5.0
+```
+
+在 macOS 上原生构建 `.app`、`.zip` 和 `.dmg`：
+
+```bash
+go test ./...
+go vet ./...
+./scripts/build-macos.sh --arch arm64 --version 0.5.0 --output ./dist --dmg
 ```
 
 验证 Windows 服务包装器的启停和子进程端口归属（需管理员 PowerShell 7，仅创建并清理一次性测试服务）：

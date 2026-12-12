@@ -209,7 +209,7 @@ const maxFileIconBatchPaths = 32
 
 func supportsNativeFileIcon(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".exe", ".lnk", ".ico", ".scr", ".appref-ms":
+	case ".exe", ".lnk", ".ico", ".scr", ".appref-ms", ".app", ".icns":
 		return true
 	default:
 		return false
@@ -244,7 +244,7 @@ func (s *Service) quickFileIcons(raw json.RawMessage) (any, error) {
 			continue
 		}
 		info, statErr := os.Stat(clean)
-		if statErr != nil || info.IsDir() {
+		if statErr != nil || (info.IsDir() && !strings.EqualFold(filepath.Ext(clean), ".app")) {
 			continue
 		}
 		cacheKey := fileIconCacheKey(clean, info.ModTime().Unix())

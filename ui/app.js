@@ -1,4 +1,4 @@
-import { button, empty, h, makeDialog } from './components.js';
+import { button, empty, h, makeDialog, setPlatform } from './components.js';
 import { environmentPages } from './environment.js';
 import { workspacePages, applyAppearance } from './workspace.js';
 
@@ -258,6 +258,7 @@ window.addEventListener('envdock:update-available', (event) => {
 });
 
 window.addEventListener('envdock:update-state', (event) => {
+  if (event.detail?.platform) setPlatform(event.detail.platform);
   syncUpdateBadge(event.detail);
 });
 
@@ -286,6 +287,7 @@ if (typeof window.envdockCall === 'function') {
         call('update.status').catch(() => null),
       ]);
       if (settings && !appearanceVisited) applyAppearance(settings);
+      if (updateState?.platform) setPlatform(updateState.platform);
       if (updateState) syncUpdateBadge(updateState);
     } catch { /* Keep the initial appearance until settings are available. */ }
   })();

@@ -72,7 +72,7 @@
   --warn-soft: rgba(248, 210, 136, 0.15);
   --glow-opacity: 0.22;
   --subtle-surface: rgba(255, 255, 255, 0.03);
-  --sans: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --sans: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
   --mono: 'EnvDock Mono', 'JetBrains Mono', Consolas, 'Microsoft YaHei UI', monospace;
   --leading: 1.6;
   --card-radius: 8px;

@@ -11,18 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"envdock/internal/winsys"
-	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 // Build-time metadata injected via -ldflags "-X envdock/internal/workbench.AppVersion=...".
@@ -53,6 +49,7 @@ type UpdateState struct {
 	CurrentVersion   string `json:"currentVersion"`
 	GitCommit        string `json:"gitCommit,omitempty"`
 	BuildTime        string `json:"buildTime,omitempty"`
+	Platform         string `json:"platform"`
 	Arch             string `json:"arch"`
 	RepoURL          string `json:"repoURL"`
 	ReleasesURL      string `json:"releasesURL"`
@@ -119,6 +116,7 @@ func (s *Service) updateStatusSnapshot(ctx context.Context) UpdateState {
 	st.CurrentVersion = currentAppVersion()
 	st.GitCommit = strings.TrimSpace(GitCommit)
 	st.BuildTime = strings.TrimSpace(BuildTime)
+	st.Platform = runtime.GOOS
 	st.Arch = runtime.GOARCH
 	st.RepoURL = GitHubRepoURL
 	st.ReleasesURL = GitHubReleasesURL
@@ -305,7 +303,7 @@ func (s *Service) CheckUpdate(ctx context.Context, manual bool) (UpdateState, er
 
 	curVer := currentAppVersion()
 	hasUpdate := isNewerVersion(latestVer, curVer)
-	asset := pickWindowsInstallerAsset(release.Assets, runtime.GOARCH)
+	asset := pickPlatformUpdateAsset(release.Assets, runtime.GOARCH)
 	expectedSHA := ""
 	if asset.Name != "" {
 		expectedSHA = extractAssetSHA256(release.Body, asset.Name)
@@ -380,9 +378,9 @@ func (s *Service) StartUpdateDownload(ctx context.Context) (UpdateState, error) 
 		s.updateMu.Unlock()
 		return s.updateStatusSnapshot(ctx), errors.New("当前已是最新版本，无需下载")
 	}
-	if strings.TrimSpace(st.AssetURL) == "" || !strings.HasSuffix(strings.ToLower(st.AssetName), ".exe") {
+	if strings.TrimSpace(st.AssetURL) == "" || !isInstallableUpdateAsset(st.AssetName) {
 		s.updateMu.Unlock()
-		return s.updateStatusSnapshot(ctx), errors.New("当前架构暂无自动安装包，请前往 GitHub Release 页面手动下载")
+		return s.updateStatusSnapshot(ctx), errors.New("当前系统架构暂无自动安装包，请前往 GitHub Release 页面手动下载")
 	}
 	if st.Status == "downloaded" && st.InstallerPath != "" {
 		if ok, _ := verifyExistingInstaller(st.InstallerPath, st.AssetSize, st.ExpectedSHA256); ok {
@@ -628,14 +626,14 @@ func (s *Service) InstallDownloadedUpdate(ctx context.Context) (UpdateState, err
 
 	updateDir := filepath.Clean(s.updateDownloadDir())
 	rel, err := filepath.Rel(updateDir, installerPath)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) || !strings.HasSuffix(strings.ToLower(installerPath), ".exe") {
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) || !isInstallableUpdateAsset(installerPath) {
 		return s.updateStatusSnapshot(ctx), errors.New("更新包路径无效，请重新下载")
 	}
 	if ok, _ := verifyExistingInstaller(installerPath, assetSize, expectedSHA); !ok {
 		return s.updateStatusSnapshot(ctx), errors.New("更新包校验失败或已失效，请重新下载")
 	}
 
-	args := []string{"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/ENVDOCK_RELAUNCH"}
+	args := updateInstallerArgs()
 	launcher := s.updateLauncher
 	if launcher == nil {
 		launcher = launchDetachedInstaller
@@ -656,15 +654,6 @@ func (s *Service) InstallDownloadedUpdate(ctx context.Context) (UpdateState, err
 		}()
 	}
 	return s.updateStatusSnapshot(ctx), nil
-}
-
-func launchDetachedInstaller(exePath string, args []string) error {
-	cmd := exec.Command(exePath, args...)
-	cmd.Dir = filepath.Dir(exePath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
-	}
-	return cmd.Start()
 }
 
 func (s *Service) openUpdateURL(ctx context.Context, target string) error {
@@ -821,56 +810,7 @@ func updateProxyFunc(req *http.Request) (*url.URL, error) {
 	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
 		return nil, nil
 	}
-	return windowsSystemProxyURL(req.URL.Scheme, host), nil
-}
-
-func windowsSystemProxyURL(scheme, host string) *url.URL {
-	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
-	if err != nil {
-		return nil
-	}
-	defer k.Close()
-
-	enabled, _, err := k.GetIntegerValue("ProxyEnable")
-	if err != nil || enabled == 0 {
-		return nil
-	}
-	server, _, err := k.GetStringValue("ProxyServer")
-	if err != nil || strings.TrimSpace(server) == "" {
-		return nil
-	}
-	if override, _, err := k.GetStringValue("ProxyOverride"); err == nil && proxyBypassed(host, override) {
-		return nil
-	}
-
-	raw := strings.TrimSpace(server)
-	if strings.Contains(raw, "=") {
-		byProto := make(map[string]string, 4)
-		for _, part := range strings.Split(raw, ";") {
-			kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-			if len(kv) == 2 {
-				byProto[strings.ToLower(strings.TrimSpace(kv[0]))] = strings.TrimSpace(kv[1])
-			}
-		}
-		raw = byProto[strings.ToLower(scheme)]
-		if raw == "" {
-			raw = byProto["http"]
-		}
-		if raw == "" {
-			raw = byProto["https"]
-		}
-	}
-	if raw == "" {
-		return nil
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return nil
-	}
-	return u
+	return systemProxyURL(req.URL.Scheme, host), nil
 }
 
 func proxyBypassed(host, override string) bool {

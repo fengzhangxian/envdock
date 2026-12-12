@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net/url"
+	"runtime"
 
 	"envdock/internal/winsys"
 	"github.com/egoist/mygo"
@@ -109,11 +110,14 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		}
 	})
 	mygo.App.WhenReady(func() {
+		vibrancy := mygo.VibrancyAcrylic
+		if runtime.GOOS == "darwin" {
+			vibrancy = mygo.VibrancyUnderWindow
+		}
 		win, err := createWindow(mygo.WindowOptions{
 			Title: "EnvDock", Width: 1200, Height: 800, MinWidth: 800, MinHeight: 560,
-			// Windows 11 系统材质：WebView 背景透明，页面半透明处透出 DWM 磨砂，
-			// 与 Net Router 一致。不支持材质的老系统自动退化为普通窗口。
-			Vibrancy: mygo.VibrancyAcrylic,
+			// Windows 11 使用 Acrylic，macOS 使用原生 UnderWindow 毛玻璃。
+			Vibrancy: vibrancy,
 			Hidden:   true, Page: mygo.PageOptions{PreloadScript: bridgeScript, DevTools: mygo.DevToolsDisabled},
 		})
 		if err != nil {

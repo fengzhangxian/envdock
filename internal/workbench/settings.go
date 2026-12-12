@@ -14,7 +14,6 @@ import (
 	"envdock/internal/middleware"
 	"envdock/internal/store"
 	"envdock/internal/winsys"
-	"golang.org/x/sys/windows"
 )
 
 var errCorruptSettings = errors.New("设置记录损坏")
@@ -491,15 +490,7 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if e = errors.Join(e, f.Close()); e != nil {
 			return nil, e
 		}
-		src, e := windows.UTF16PtrFromString(f.Name())
-		if e != nil {
-			return nil, e
-		}
-		dst, e := windows.UTF16PtrFromString(path)
-		if e != nil {
-			return nil, e
-		}
-		return done, windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH|windows.MOVEFILE_REPLACE_EXISTING)
+		return done, replaceFileAtomic(f.Name(), path)
 	case "backup.export", "backup.import":
 		p, e := decode[struct {
 			Password string `json:"password"`

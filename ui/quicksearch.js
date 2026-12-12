@@ -1,5 +1,5 @@
 import { compileQuery, matchPrepared, matchWithHighlights, prepareTextForms, renderHighlighted } from './pinyin.js';
-import { isWebAddress, safeFavicon, siteAvatarSpec, siteHostInfo } from './components.js';
+import { isMacPlatform, isWebAddress, safeFavicon, setPlatform, siteAvatarSpec, siteHostInfo } from './components.js';
 import { renderMarkdownDOM } from './markdown.js';
 
 const zhCollator = new Intl.Collator('zh-CN', { numeric: true });
@@ -130,6 +130,7 @@ const state = {
   fileIconMissing: new Set(),
   fileIconPending: new Set(),
   fileIconReqSeq: 0,
+  platform: isMacPlatform() ? 'darwin' : 'windows',
   appsEnabled: true,
   filesEnabled: true,
   everythingStatus: { available: false, installed: false, instance: '', label: '' },
@@ -942,7 +943,8 @@ function scheduleFileSearch() {
         state.fileQuery = cacheKey;
         state.fileLimit = limit;
         if (res && res.available === false) {
-          state.everythingStatus = { available: false, instance: res.instance || '', label: '未检测到 Everything 运行' };
+          const isMac = state.platform === 'darwin';
+          state.everythingStatus = { available: false, instance: res.instance || '', label: isMac ? '未检测到 macOS Spotlight (mdfind)' : '未检测到 Everything 运行' };
           state.fileResults = [];
           state.fileTotal = 0;
           state.fileHasMore = false;
@@ -956,7 +958,7 @@ function scheduleFileSearch() {
       .catch((err) => {
         if (seq !== state.fileSearchSeq) return;
         state.fileLoading = false;
-        state.fileError = err?.message || 'Everything 查询失败';
+        state.fileError = err?.message || (state.platform === 'darwin' ? 'Spotlight 查询失败' : 'Everything 查询失败');
         state.fileResults = [];
         state.fileTotal = 0;
         state.fileHasMore = false;
@@ -1087,10 +1089,13 @@ function buildActionsForItem(item) {
         hideAfter: true,
       });
     }
+    const isMac = state.platform === 'darwin';
+    const fileMgr = isMac ? '访达' : '资源管理器';
+    const trashName = isMac ? '废纸篓' : '回收站';
     if (state.mode === 'explorer-filter' && isDir && state.explorerHwnd) {
       actions.push({
         id: 'navigateExplorer',
-        label: '在当前资源管理器进入目录',
+        label: `在当前${fileMgr}进入目录`,
         sub: path,
         hint: 'Enter',
         run: () => call('quick.fileAction', { action: 'navigateExplorer', path, targetHwnd: state.explorerHwnd }),
@@ -1108,16 +1113,16 @@ function buildActionsForItem(item) {
     if (state.mode === 'explorer-filter' && state.explorerHwnd) {
       actions.push({
         id: 'selectInExplorer',
-        label: '在资源管理器中选中此项',
+        label: `在${fileMgr}中选中此项`,
         sub: item.title,
-        hint: 'Ctrl+Enter',
+        hint: isMac ? '⌘+Enter' : 'Ctrl+Enter',
         run: () => call('quick.fileAction', { action: 'selectInExplorer', path, targetHwnd: state.explorerHwnd }),
         hideAfter: true,
       });
     } else {
       actions.push({
         id: 'reveal',
-        label: '在资源管理器中定位',
+        label: isMac ? '在访达中显示' : '在资源管理器中定位',
         sub: file.dir || path,
         run: () => call('quick.fileAction', { action: 'reveal', path }),
         hideAfter: true,
@@ -1146,12 +1151,12 @@ function buildActionsForItem(item) {
     actions.push({
       id: 'openTerminal',
       label: isDir ? '在终端打开此目录' : '在终端打开所在目录',
-      sub: 'Windows Terminal / PowerShell',
+      sub: isMac ? '终端 / iTerm / Ghostty' : 'Windows Terminal / PowerShell',
       run: () => call('quick.fileAction', { action: 'openTerminal', path }),
       hideAfter: true,
     });
     for (const ed of state.editors || []) {
-      if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae'].includes(ed.id)) continue;
+      if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae', 'zed'].includes(ed.id)) continue;
       actions.push({
         id: `editor:${ed.id}`,
         label: `用 ${ed.name} 打开`,
@@ -1160,7 +1165,7 @@ function buildActionsForItem(item) {
         hideAfter: true,
       });
     }
-    if (!isDir) {
+    if (!isDir && !isMac) {
       actions.push({
         id: 'openWith',
         label: '打开方式…',
@@ -1173,7 +1178,7 @@ function buildActionsForItem(item) {
       id: 'copyFile',
       label: isDir ? '复制文件夹' : '复制文件',
       sub: '可直接粘贴到聊天窗口或文件夹',
-      hint: 'Ctrl+C',
+      hint: isMac ? '⌘+C' : 'Ctrl+C',
       group: 'copy',
       run: async () => {
         await call('quick.fileAction', { action: 'copyFile', path });
@@ -1216,26 +1221,28 @@ function buildActionsForItem(item) {
         hideAfter: false,
       });
     }
-    actions.push({
-      id: 'contextMenu',
-      label: '系统右键菜单',
-      sub: '含压缩、Git 等全部资源管理器扩展',
-      group: 'system',
-      run: () => call('quick.fileAction', { action: 'contextMenu', path }),
-      hideAfter: false, // backend hides quickWindow right before TrackPopupMenuEx
-    });
+    if (!isMac) {
+      actions.push({
+        id: 'contextMenu',
+        label: '系统右键菜单',
+        sub: '含压缩、Git 等全部资源管理器扩展',
+        group: 'system',
+        run: () => call('quick.fileAction', { action: 'contextMenu', path }),
+        hideAfter: false, // backend hides quickWindow right before TrackPopupMenuEx
+      });
+    }
     actions.push({
       id: 'properties',
-      label: '属性',
-      sub: '打开系统文件属性窗口',
+      label: isMac ? '显示简介' : '属性',
+      sub: isMac ? '打开访达简介窗口' : '打开系统文件属性窗口',
       group: 'system',
       run: () => call('quick.fileAction', { action: 'properties', path }),
       hideAfter: true,
     });
     actions.push({
       id: 'recycle',
-      label: '移至回收站',
-      sub: '安全删除到系统回收站（可还原）',
+      label: `移至${trashName}`,
+      sub: `安全删除到系统${trashName}（可还原）`,
       group: 'system',
       danger: true,
       confirm: true,
@@ -1243,7 +1250,7 @@ function buildActionsForItem(item) {
         await call('quick.fileAction', { action: 'recycle', path });
         state.fileResults = state.fileResults.filter((f) => f.path !== path);
         state.explorerItems = state.explorerItems.filter((f) => f.path !== path);
-        showToast(`已移至回收站：${item.title}`);
+        showToast(`已移至${trashName}：${item.title}`);
         closeActionMenu(true);
       },
       hideAfter: false,
@@ -1252,6 +1259,7 @@ function buildActionsForItem(item) {
   }
 
   if (item.category === 'app') {
+    const isMac = state.platform === 'darwin';
     const app = item.data || {};
     const targetPath = app.targetPath || '';
     const isShellApp = String(app.launch || '').toLowerCase().startsWith('shell:');
@@ -1263,7 +1271,7 @@ function buildActionsForItem(item) {
       run: () => call('quick.launchApp', { id: item.id, asAdmin: false }),
       hideAfter: true,
     });
-    if (!isShellApp) {
+    if (!isMac && !isShellApp) {
       actions.push({
         id: 'launchAdmin',
         label: '以管理员身份运行',
@@ -1275,7 +1283,7 @@ function buildActionsForItem(item) {
     if (targetPath) {
       actions.push({
         id: 'revealApp',
-        label: '打开应用所在位置',
+        label: isMac ? '在访达中显示应用' : '打开应用所在位置',
         sub: targetPath,
         run: () => call('quick.fileAction', { action: 'reveal', path: targetPath }),
         hideAfter: true,
@@ -1292,8 +1300,8 @@ function buildActionsForItem(item) {
       });
       actions.push({
         id: 'appProperties',
-        label: '属性',
-        sub: '打开程序文件属性',
+        label: isMac ? '显示简介' : '属性',
+        sub: isMac ? '打开应用简介窗口' : '打开程序文件属性',
         run: () => call('quick.fileAction', { action: 'properties', path: targetPath }),
         hideAfter: true,
       });
@@ -1339,7 +1347,7 @@ async function executeActionEntry(act) {
   if (act.confirm && state.actionConfirmId !== act.id) {
     state.actionConfirmId = act.id;
     render({ resetScroll: false, skipFileSchedule: true });
-    showToast('再次按回车或点击确认移至回收站');
+    showToast(state.platform === 'darwin' ? '再次按回车或点击确认移至废纸篓' : '再次按回车或点击确认移至回收站');
     return;
   }
   state.actionConfirmId = '';
@@ -2799,7 +2807,7 @@ function renderDetail(item) {
       const running = mw.status === 'running';
       fields.push(buildFieldCard(
         '类型与版本',
-        h('div', { className: 'field-value note-text' }, [mw.kind, mw.version, mw.mode === 'service' ? 'Windows 服务' : '本地进程'].filter(Boolean).join(' · ')),
+        h('div', { className: 'field-value note-text' }, [mw.kind, mw.version, mw.mode === 'service' ? (state.platform === 'darwin' ? 'Homebrew 服务' : 'Windows 服务') : '本地进程'].filter(Boolean).join(' · ')),
       ));
       if (Array.isArray(mw.ports) && mw.ports.length) {
         const portText = mw.ports.map((p) => `127.0.0.1:${p}`).join('   ');
@@ -2830,7 +2838,8 @@ function renderDetail(item) {
     const env = item.data;
     const envKey = `env:${env.scope}:${env.name}`;
     const shown = !env.protected || state.revealedKeys.has(envKey);
-    const parts = shown && env.value.includes(';') ? env.value.split(';').filter(Boolean) : null;
+    const sep = state.platform === 'darwin' ? ':' : ';';
+    const parts = shown && env.value.includes(sep) ? env.value.split(sep).filter(Boolean) : null;
     fields.push(buildFieldCard('变量名', h('div', { className: 'field-value' }, env.name), [
       copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(env.name, '变量名', btn); }),
     ]));
@@ -2844,7 +2853,7 @@ function renderDetail(item) {
     }
     valActions.push(copyChip('复制值', (btn) => { recordUse(item.key); void copyPlain(env.value, '变量值', btn); }));
     fields.push(buildFieldCard(
-      parts ? `变量值（已按分号拆分为 ${parts.length} 项）` : '变量值',
+      parts ? `变量值（已按${sep === ':' ? '冒号' : '分号'}拆分为 ${parts.length} 项）` : '变量值',
       !shown
         ? h('div', { className: 'field-value' }, '••••••••••••')
         : parts
@@ -2859,10 +2868,11 @@ function renderDetail(item) {
   }
 
   if (item.category === 'app') {
+    const isMac = state.platform === 'darwin';
     const app = item.data;
     fields.push(buildFieldCard(
       '类型',
-      h('div', { className: 'field-value note-text' }, app.kind === 'store' ? 'Windows 商店 / 内置应用' : 'Windows 桌面应用'),
+      h('div', { className: 'field-value note-text' }, isMac ? 'macOS 应用程序' : (app.kind === 'store' ? 'Windows 商店 / 内置应用' : 'Windows 桌面应用')),
     ));
     if (app.targetPath) {
       fields.push(buildFieldCard('程序路径', h('div', { className: 'field-value' }, app.targetPath), [
@@ -2875,11 +2885,11 @@ function renderDetail(item) {
       ]));
     }
     footers.push(h('button', { type: 'button', className: 'btn-action primary', onClick: () => { void launchAppEntry(item, false); } }, '启动应用'));
-    if (app.kind !== 'store' && app.targetPath && !String(app.targetPath).toLowerCase().startsWith('shell:')) {
+    if (!isMac && app.kind !== 'store' && app.targetPath && !String(app.targetPath).toLowerCase().startsWith('shell:')) {
       footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => { void launchAppEntry(item, true); } }, '管理员运行'));
     }
     if (app.targetPath || app.sourcePath) {
-      footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => { void revealLocalPath(app.targetPath || app.sourcePath); } }, '打开所在位置'));
+      footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => { void revealLocalPath(app.targetPath || app.sourcePath); } }, isMac ? '在访达中显示' : '打开所在位置'));
     }
   }
 
@@ -3418,10 +3428,12 @@ function buildEmptyStateNode(activeCat, text) {
     );
   }
   if (activeCat === 'file') {
+    const isMac = state.platform === 'darwin';
+    const engineName = isMac ? 'Spotlight' : 'Everything';
     if (!state.filesEnabled) {
       return h('div', { className: 'empty-state' },
         h('strong', {}, '文件搜索已关闭'),
-        '在设置中开启「通过 Everything 搜索文件」即可使用。',
+        `在设置中开启「通过 ${engineName} 搜索本机文件」即可使用。`,
         h('div', { className: 'empty-actions' },
           h('button', {
             type: 'button',
@@ -3435,6 +3447,28 @@ function buildEmptyStateNode(activeCat, text) {
       );
     }
     if (!state.everythingStatus?.available) {
+      if (isMac) {
+        return h('div', { className: 'empty-state' },
+          h('strong', {}, state.everythingStatus?.label || '未检测到 macOS Spotlight (mdfind)'),
+          '请在「系统设置 → 聚焦」中确认聚焦索引已启用，再点击重新检测。',
+          h('div', { className: 'empty-actions' },
+            h('button', {
+              type: 'button',
+              className: 'btn-action primary',
+              onClick: async () => {
+                try {
+                  const st = await call('quick.everythingStatus');
+                  state.everythingStatus = st || { available: false, installed: true, label: '未检测到 macOS Spotlight (mdfind)' };
+                  showToast(state.everythingStatus.label || '已重新检测 Spotlight', !state.everythingStatus.available);
+                  render({ resetScroll: false });
+                } catch (err) {
+                  showToast(err?.message || '检测失败', true);
+                }
+              },
+            }, '重新检测'),
+          ),
+        );
+      }
       const installed = Boolean(state.everythingStatus?.installed);
       const busy = state.everythingBusy;
       const primaryLabel = busy
@@ -3498,11 +3532,11 @@ function buildEmptyStateNode(activeCat, text) {
     if (!text) {
       return h('div', { className: 'empty-state' },
         h('strong', {}, '输入关键词搜索本机文件'),
-        '支持 Everything 原生语法（如 *.pdf、ext:docx、folder:）。',
+        isMac ? '基于 macOS 内置 Spotlight 索引，支持中文拼音与多词组合搜索。' : '支持 Everything 原生语法（如 *.pdf、ext:docx、folder:）。',
       );
     }
     if (state.fileLoading) {
-      return h('div', { className: 'empty-state' }, h('strong', {}, '正在通过 Everything 搜索…'));
+      return h('div', { className: 'empty-state' }, h('strong', {}, `正在通过 ${engineName} 搜索…`));
     }
     if (state.fileError) {
       return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
@@ -3547,7 +3581,7 @@ function renderFooterKeys() {
     keySpan(['↑', '↓'], '选择'),
     keySpan(['Enter'], '打开'),
     keySpan(['→'], '动作菜单'),
-    keySpan(['Ctrl+C'], '复制'),
+    keySpan([state.platform === 'darwin' ? '⌘+C' : 'Ctrl+C'], '复制'),
     keySpan(['Esc'], '收起'),
   );
 }
@@ -3598,13 +3632,14 @@ function renderModeStrip() {
                 state.fileResults = state.fileResults.filter((f) => !removed.has(f.path));
                 state.explorerItems = state.explorerItems.filter((f) => !removed.has(f.path));
                 clearMultiSelection(false);
-                showToast(`已将 ${paths.length} 项移至回收站`);
+                const trashName = state.platform === 'darwin' ? '废纸篓' : '回收站';
+                showToast(`已将 ${paths.length} 项移至${trashName}`);
                 render({ resetScroll: false, skipFileSchedule: true });
               } catch (err) {
-                showToast(err?.message || '批量移至回收站失败', true);
+                showToast(err?.message || `批量移至${state.platform === 'darwin' ? '废纸篓' : '回收站'}失败`, true);
               }
             },
-          }, state.multiRecycleConfirm ? `确认删除 ${batch.length} 项` : '移至回收站'),
+          }, state.multiRecycleConfirm ? `确认删除 ${batch.length} 项` : (state.platform === 'darwin' ? '移至废纸篓' : '移至回收站')),
           h('button', {
             type: 'button',
             className: 'mode-pill-btn',
@@ -3862,7 +3897,7 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   } else if (state.mode === 'launcher' && state.showRecentOnEmpty && !text) {
     resultSummary.textContent = `最近常用 · 共 ${state.visibleEntries.length} 条`;
   } else if (activeCat === 'file' && state.fileTotal > state.visibleEntries.length) {
-    resultSummary.textContent = `显示前 ${state.visibleEntries.length} / Everything 共 ${state.fileTotal} 条`;
+    resultSummary.textContent = `显示前 ${state.visibleEntries.length} / ${state.platform === 'darwin' ? 'Spotlight' : 'Everything'} 共 ${state.fileTotal} 条`;
   } else if (entries.length > maxVisible) {
     resultSummary.textContent = `显示前 ${maxVisible} / 共 ${entries.length} 条`;
   } else {
@@ -4009,9 +4044,17 @@ async function refreshSnapshot({ skipMiddlewareProbe = false, force = false } = 
       }
     }
     state.usage = nextUsage;
+    if (snap.platform) {
+      state.platform = snap.platform;
+      setPlatform(snap.platform);
+    }
     state.appsEnabled = snap.settings?.quickSearchAppsEnabled !== false;
     state.filesEnabled = snap.settings?.quickSearchFilesEnabled !== false;
-    state.everythingStatus = snap.everythingStatus || { available: false, instance: '', label: '未检测到 Everything 运行' };
+    state.everythingStatus = snap.everythingStatus || {
+      available: false,
+      instance: '',
+      label: state.platform === 'darwin' ? '未检测到 macOS Spotlight (mdfind)' : '未检测到 Everything 运行',
+    };
     applyAppearance(snap.settings);
     if (state.mode === 'launcher' && shouldShowDropdown()) render({ resetScroll: false });
     if (!skipMiddlewareProbe && state.mode === 'launcher') {
@@ -4532,9 +4575,10 @@ function buildContextMenuEntries(item) {
         hideAfter: false,
       });
       pushSep();
+      const trashName = state.platform === 'darwin' ? '废纸篓' : '回收站';
       entries.push({
         id: 'batchRecycle',
-        label: `移至回收站（${batch.length} 项）`,
+        label: `移至${trashName}（${batch.length} 项）`,
         danger: true,
         confirm: true,
         run: async () => {
@@ -4543,7 +4587,7 @@ function buildContextMenuEntries(item) {
           state.fileResults = state.fileResults.filter((f) => !removed.has(f.path));
           state.explorerItems = state.explorerItems.filter((f) => !removed.has(f.path));
           clearMultiSelection(false);
-          showToast(`已将 ${paths.length} 项移至回收站`);
+          showToast(`已将 ${paths.length} 项移至${trashName}`);
           render({ resetScroll: false, skipFileSchedule: true });
         },
         hideAfter: false,
@@ -4557,6 +4601,9 @@ function buildContextMenuEntries(item) {
       });
       return entries;
     }
+    const isMac = state.platform === 'darwin';
+    const fileMgr = isMac ? '访达' : '资源管理器';
+    const trashName = isMac ? '废纸篓' : '回收站';
     const file = item.data || {};
     const path = file.path || item.id;
     const isDir = Boolean(file.isDir);
@@ -4574,7 +4621,7 @@ function buildContextMenuEntries(item) {
     if (state.mode === 'explorer-filter' && isDir && state.explorerHwnd) {
       entries.push({
         id: 'navigateExplorer',
-        label: '在当前资源管理器进入目录',
+        label: `在当前${fileMgr}进入目录`,
         hint: 'Enter',
         primary: true,
         run: () => call('quick.fileAction', { action: 'navigateExplorer', path, targetHwnd: state.explorerHwnd }),
@@ -4610,15 +4657,15 @@ function buildContextMenuEntries(item) {
     if (state.mode === 'explorer-filter' && state.explorerHwnd) {
       entries.push({
         id: 'selectInExplorer',
-        label: '在资源管理器中选中此项',
-        hint: 'Ctrl+Enter',
+        label: `在${fileMgr}中选中此项`,
+        hint: isMac ? '⌘+Enter' : 'Ctrl+Enter',
         run: () => call('quick.fileAction', { action: 'selectInExplorer', path, targetHwnd: state.explorerHwnd }),
         hideAfter: true,
       });
     } else {
       entries.push({
         id: 'reveal',
-        label: '在资源管理器中定位',
+        label: isMac ? '在访达中显示' : '在资源管理器中定位',
         run: () => call('quick.fileAction', { action: 'reveal', path }),
         hideAfter: true,
       });
@@ -4630,7 +4677,7 @@ function buildContextMenuEntries(item) {
       hideAfter: true,
     });
     for (const ed of (state.editors || []).slice(0, 2)) {
-      if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae'].includes(ed.id)) continue;
+      if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae', 'zed'].includes(ed.id)) continue;
       entries.push({
         id: `editor:${ed.id}`,
         label: `用 ${ed.name} 打开`,
@@ -4642,7 +4689,7 @@ function buildContextMenuEntries(item) {
     entries.push({
       id: 'copyFile',
       label: isDir ? '复制文件夹' : '复制文件',
-      hint: 'Ctrl+C',
+      hint: isMac ? '⌘+C' : 'Ctrl+C',
       run: async () => {
         await call('quick.fileAction', { action: 'copyFile', path });
         showToast(`已复制「${item.title}」`);
@@ -4659,12 +4706,14 @@ function buildContextMenuEntries(item) {
       hideAfter: false,
     });
     pushSep();
-    entries.push({
-      id: 'contextMenu',
-      label: '系统右键菜单…',
-      run: () => call('quick.fileAction', { action: 'contextMenu', path }),
-      hideAfter: false,
-    });
+    if (!isMac) {
+      entries.push({
+        id: 'contextMenu',
+        label: '系统右键菜单…',
+        run: () => call('quick.fileAction', { action: 'contextMenu', path }),
+        hideAfter: false,
+      });
+    }
     entries.push({
       id: 'moreActions',
       label: '更多动作…',
@@ -4677,14 +4726,14 @@ function buildContextMenuEntries(item) {
     pushSep();
     entries.push({
       id: 'recycle',
-      label: '移至回收站',
+      label: `移至${trashName}`,
       danger: true,
       confirm: true,
       run: async () => {
         await call('quick.fileAction', { action: 'recycle', path });
         state.fileResults = state.fileResults.filter((f) => f.path !== path);
         state.explorerItems = state.explorerItems.filter((f) => f.path !== path);
-        showToast(`已移至回收站：${item.title}`);
+        showToast(`已移至${trashName}：${item.title}`);
         render({ resetScroll: false, skipFileSchedule: true });
       },
       hideAfter: false,
@@ -4693,6 +4742,7 @@ function buildContextMenuEntries(item) {
   }
 
   if (item.category === 'app') {
+    const isMac = state.platform === 'darwin';
     const app = item.data || {};
     const targetPath = app.targetPath || '';
     const revealPath = targetPath || app.sourcePath || '';
@@ -4705,7 +4755,7 @@ function buildContextMenuEntries(item) {
       run: () => launchAppEntry(item, false),
       hideAfter: false, // launchAppEntry handles hide
     });
-    if (!isShellApp && app.kind !== 'store') {
+    if (!isMac && !isShellApp && app.kind !== 'store') {
       entries.push({
         id: 'launchAdmin',
         label: '以管理员身份运行',
@@ -4719,7 +4769,7 @@ function buildContextMenuEntries(item) {
     if (revealPath) {
       entries.push({
         id: 'revealApp',
-        label: '打开应用所在位置',
+        label: isMac ? '在访达中显示应用' : '打开应用所在位置',
         run: () => call('quick.fileAction', { action: 'reveal', path: revealPath }),
         hideAfter: true,
       });
@@ -4736,7 +4786,7 @@ function buildContextMenuEntries(item) {
       });
       entries.push({
         id: 'appProperties',
-        label: '属性',
+        label: isMac ? '显示简介' : '属性',
         run: () => call('quick.fileAction', { action: 'properties', path: targetPath }),
         hideAfter: true,
       });
