@@ -25,6 +25,7 @@ type Options struct {
 	InitialHotkey               string
 	InitialQuickSearchHotkey    string
 	InitialQuickSearchHotkey2   string
+	StartMinimized              bool
 	MinimizeToTray              bool
 	CloseToTray                 bool
 	QuickSwitchEnabled          bool
@@ -189,7 +190,9 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			mygo.App.Quit()
 			return
 		}
-		win.Show()
+		if !options.StartMinimized {
+			win.Show()
+		}
 	})
 	err := mygo.App.Run()
 	services.window.Store(nil)

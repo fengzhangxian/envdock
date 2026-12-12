@@ -64,6 +64,7 @@ type Settings struct {
 	FontSize           int     `json:"fontSize"`
 	LineHeight         float64 `json:"lineHeight"`
 	Autostart          bool    `json:"autostart"`
+	StartMinimized     bool    `json:"startMinimized"`
 	Hotkey             string  `json:"hotkey"`
 	QuickSearchHotkey  string  `json:"quickSearchHotkey"`
 	QuickSearchHotkey2 string  `json:"quickSearchHotkey2"`

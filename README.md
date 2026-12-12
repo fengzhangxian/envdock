@@ -8,7 +8,7 @@ EnvDock 是一款开源的 Windows 本地开发与 AI 协作工作台，基于 G
 
 ## 安装与更新
 
-需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.4.1-windows-amd64-setup.exe` 或 `EnvDock-v0.4.1-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
+需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.4.2-windows-amd64-setup.exe` 或 `EnvDock-v0.4.2-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -42,7 +42,7 @@ MCP 可控制桌面端已登记的中间件、管理 AI 可访问的配置、查
 ```powershell
 go test ./...
 go vet ./...
-pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.4.1 -Installer
+pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.4.2 -Installer
 ```
 
 验证 Windows 服务包装器的启停和子进程端口归属（需管理员 PowerShell 7，仅创建并清理一次性测试服务）：

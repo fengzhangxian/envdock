@@ -158,6 +158,7 @@ func run(args []string) error {
 		InitialQuickSearchHotkey:    settings.QuickSearchHotkey,
 		InitialQuickSearchHotkey2:   settings.QuickSearchHotkey2,
 		Services:                    platform,
+		StartMinimized:              settings.StartMinimized,
 		MinimizeToTray:              settings.MinimizeToTray,
 		CloseToTray:                 settings.CloseToTray,
 		QuickSwitchEnabled:          settings.QuickSwitchEnabled,

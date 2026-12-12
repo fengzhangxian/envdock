@@ -1587,6 +1587,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
   group('启动与托盘',
     h('div', { className: 'settings-toggles full' },
       toggleRow('autostart', '开机启动', '登录 Windows 后自动打开 EnvDock。', settings.autostart),
+      toggleRow('startMinimized', '静默启动到托盘', '启动时不弹出主窗口，直接在系统托盘后台运行。', Boolean(settings.startMinimized)),
       toggleRow('minimizeToTray', '最小化到托盘', '最小化主窗口时隐藏到系统托盘，保持后台快速搜索可用。', settings.minimizeToTray),
       toggleRow('closeToTray', '关闭窗口时保留在托盘', '点击关闭按钮时退居托盘而不退出服务与 MCP 通道。', settings.closeToTray),
     ),
@@ -1654,7 +1655,7 @@ async function settingsView(ctx) {
   if (ctx.active()) applyAppearance(settings);
   const arrayKeys = new Set(['fileSearchPriorityDirs', 'fileSearchExcludeDirs']);
   const allKeys = ['theme', 'glass', 'glassTransparency', 'font', 'hotkey', 'quickSearchHotkey', 'quickSearchHotkey2', 'fontSize', 'lineHeight',
-    'auditRetentionDays', 'auditMaxEntries', 'autostart', 'minimizeToTray', 'closeToTray',
+    'auditRetentionDays', 'auditMaxEntries', 'autostart', 'startMinimized', 'minimizeToTray', 'closeToTray',
     'quickSearchAppsEnabled', 'quickSearchFilesEnabled', 'everythingInstance',
     'explorerTypeToSearchEnabled', 'quickSwitchEnabled', 'fileSearchExcludeNoise',
     'fileSearchPriorityDirs', 'fileSearchExcludeDirs'];

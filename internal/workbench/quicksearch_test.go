@@ -449,4 +449,16 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	if epochAfter == epochBase {
 		t.Fatalf("expected snapshotEpoch to advance after mutation, stayed %d", epochBase)
 	}
+
+	// StartMinimized defaults to false, persists through settings.save, and is returned by StartupSettings.
+	if stDef, err := s.StartupSettings(context.Background()); err != nil || stDef.StartMinimized {
+		t.Fatalf("expected default StartMinimized=false, got %+v err=%v", stDef, err)
+	}
+	savedMin := must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"startMinimized": true}}).(Settings)
+	if !savedMin.StartMinimized {
+		t.Fatal("expected StartMinimized=true after save")
+	}
+	if stBoot, err := s.StartupSettings(context.Background()); err != nil || !stBoot.StartMinimized {
+		t.Fatalf("expected StartupSettings StartMinimized=true, got %+v err=%v", stBoot, err)
+	}
 }
