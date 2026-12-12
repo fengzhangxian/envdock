@@ -871,6 +871,27 @@ func (s *Services) NotifyQuickSearchSettingsChanged() {
 	evalAsync(quick.Page(), `window.dispatchEvent(new CustomEvent('envdock:settings-changed'))`, "quick settings sync")
 }
 
+func (s *Services) NotifyUpdateAvailable(version string) {
+	win := s.window.Load()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Version string `json:"version"`
+	}{Version: version})
+	if err != nil {
+		return
+	}
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:update-available',{detail:%s}))`, string(payload))
+	evalAsync(win.Page(), script, "update available event")
+}
+
+func (s *Services) QuitApp() {
+	mygo.RunOnMain(func() {
+		mygo.App.Quit()
+	})
+}
+
 // MarkQuickDragPending pauses blur-auto-hide while keeping the quick search
 // window visible and foreground long enough to hand activation to the drag broker.
 func (s *Services) MarkQuickDragPending() {

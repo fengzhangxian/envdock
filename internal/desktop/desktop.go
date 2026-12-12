@@ -157,6 +157,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "打开 EnvDock", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow(win) }},
 				{Label: "快速搜索", Click: func(*mygo.MenuItem, *mygo.Window) { services.showQuickSearchOnMain() }},
+				{Label: "检查更新", Click: func(*mygo.MenuItem, *mygo.Window) { services.OpenMainWindow("about", "", "") }},
 				mygo.Separator(),
 				{Label: "退出 EnvDock", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 			}),

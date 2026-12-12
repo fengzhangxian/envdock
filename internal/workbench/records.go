@@ -83,6 +83,7 @@ type Settings struct {
 	FileSearchExcludeNoise      bool     `json:"fileSearchExcludeNoise"`
 	FileSearchPriorityDirs      []string `json:"fileSearchPriorityDirs"`
 	FileSearchExcludeDirs       []string `json:"fileSearchExcludeDirs"`
+	AutoCheckUpdates            bool     `json:"autoCheckUpdates"`
 }
 
 func Defaults() Settings {
@@ -97,6 +98,7 @@ func Defaults() Settings {
 		QuickSearchAppsEnabled: true, QuickSearchFilesEnabled: true, EverythingInstance: "",
 		QuickSwitchEnabled: true, ExplorerTypeToSearchEnabled: true, FileSearchExcludeNoise: true,
 		FileSearchPriorityDirs: priorityDirs, FileSearchExcludeDirs: []string{},
+		AutoCheckUpdates: true,
 	}
 	cfg.GlassTransparency = cfg.Glass
 	return cfg

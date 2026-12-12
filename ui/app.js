@@ -239,6 +239,28 @@ window.addEventListener('envdock:navigate', (event) => {
   void load(page, { focus: true });
 });
 
+function syncUpdateBadge(info) {
+  if (!info || typeof info !== 'object') return;
+  const verEl = byId('brand-version');
+  if (verEl && info.currentVersion) verEl.textContent = `v${info.currentVersion}`;
+  const dot = byId('nav-update-dot');
+  const aboutBtn = dot?.closest('button');
+  const hasUpdate = Boolean(info.hasUpdate);
+  if (dot) dot.hidden = !hasUpdate;
+  if (aboutBtn) {
+    aboutBtn.title = hasUpdate && info.latestVersion ? `发现新版本 v${info.latestVersion}` : '';
+  }
+}
+
+window.addEventListener('envdock:update-available', (event) => {
+  const version = event.detail?.version || '';
+  syncUpdateBadge({ hasUpdate: true, latestVersion: version });
+});
+
+window.addEventListener('envdock:update-state', (event) => {
+  syncUpdateBadge(event.detail);
+});
+
 byId('nav').addEventListener('click', (event) => {
   const page = event.target.closest('button')?.dataset.page;
   if (pages[page] && current?.page !== page) void load(page, { focus: true });
@@ -249,8 +271,12 @@ if (typeof window.envdockCall === 'function') {
   // Settings are independent of the first view; a failure is shown on the Settings page.
   void (async () => {
     try {
-      const settings = await call('settings.get');
-      if (!appearanceVisited) applyAppearance(settings);
+      const [settings, updateState] = await Promise.all([
+        call('settings.get').catch(() => null),
+        call('update.status').catch(() => null),
+      ]);
+      if (settings && !appearanceVisited) applyAppearance(settings);
+      if (updateState) syncUpdateBadge(updateState);
     } catch { /* Keep the initial appearance until settings are available. */ }
   })();
 }

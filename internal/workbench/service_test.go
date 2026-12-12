@@ -90,6 +90,8 @@ type fakePlatform struct {
 	openedPage, openedQ           string
 	openedScope                   string
 	settingsNotified              int
+	updateNotifiedVersion         string
+	quitCalled                    int
 	setHotkeysCalls               int
 }
 
@@ -145,6 +147,8 @@ func (p *fakePlatform) ResizeQuickSearch(w, h int, _, _ uint64) bool {
 }
 func (p *fakePlatform) OpenMainWindow(page, q, scope string)      { p.openedPage, p.openedQ, p.openedScope = page, q, scope }
 func (p *fakePlatform) NotifyQuickSearchSettingsChanged()         { p.settingsNotified++ }
+func (p *fakePlatform) NotifyUpdateAvailable(version string)      { p.updateNotifiedVersion = version }
+func (p *fakePlatform) QuitApp()                                  { p.quitCalled++ }
 func (p *fakePlatform) MarkQuickDragPending()                     {}
 func (p *fakePlatform) BeginQuickDrag()                           {}
 func (p *fakePlatform) EndQuickDrag(bool)                         {}

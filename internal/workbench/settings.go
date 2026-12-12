@@ -152,6 +152,9 @@ func decodeSettings(data []byte) (Settings, error) {
 	if _, ok := fields["fileSearchExcludeNoise"]; !ok {
 		cfg.FileSearchExcludeNoise = true
 	}
+	if _, ok := fields["autoCheckUpdates"]; !ok {
+		cfg.AutoCheckUpdates = true
+	}
 	if _, ok := fields["fileSearchPriorityDirs"]; !ok {
 		cfg.FileSearchPriorityDirs = winsys.DefaultPriorityDirs()
 	}
@@ -171,6 +174,7 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 	// 释放 settingsMu 后异步通知快速搜索窗口，避免持锁期间阻塞或重入 UI 消息循环。
 	s.platform.NotifyQuickSearchSettingsChanged()
 	s.wakeFavoriteSync()
+	s.wakeUpdateCheck()
 	return cfg, nil
 }
 

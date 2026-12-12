@@ -411,7 +411,7 @@ func buildPinyinRegexBranches(low string) []string {
 		}
 	}
 
-	// 3. Pure initials (e.g. "zb" -> 周报/准备, "yt" -> 赢他, "wxkfgj" -> 微信开发者工具).
+	// 3. Pure initials (e.g. "zb" -> 周报/准备, "yt" -> 云台, "wxkfgj" -> 微信开发者工具).
 	// Include alongside full-syllable match for 2-3 letter tokens (e.g. "ba" -> 把 / 备案)
 	// or whenever full-syllable segmentation did not match.
 	// Guard: 5-6 letter English words containing vowels (docker, chrome, readme,

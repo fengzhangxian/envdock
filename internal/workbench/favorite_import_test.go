@@ -71,7 +71,7 @@ func TestParseChromiumBookmarks(t *testing.T) {
 					{"type": "url", "name": "内部页", "url": "chrome://settings"},
 					{
 						"type": "folder",
-						"name": "赢他",
+						"name": "工作台",
 						"children": [
 							{"type": "url", "name": "云效", "url": "https://codeup.aliyun.com/"},
 							{
@@ -94,7 +94,7 @@ func TestParseChromiumBookmarks(t *testing.T) {
 	if len(items) != 3 || skipped != 1 {
 		t.Fatalf("got %d items (skipped %d), want 3 (skipped 1): %+v", len(items), skipped, items)
 	}
-	if items[0].Group != "" || items[1].Group != "赢他" || items[2].Group != "赢他 / 监控" {
+	if items[0].Group != "" || items[1].Group != "工作台" || items[2].Group != "工作台 / 监控" {
 		t.Fatalf("unexpected groups: %+v", items)
 	}
 }

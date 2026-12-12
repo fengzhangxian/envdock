@@ -68,11 +68,27 @@ Name: "{userdesktop}\EnvDock"; Filename: "{app}\EnvDock.exe"; WorkingDir: "{app}
 
 [Run]
 Filename: "{app}\EnvDock.exe"; Description: "{cm:LaunchProgram,EnvDock}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\EnvDock.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 
 [UninstallRun]
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""EnvDock"" /F"; Flags: runhidden; RunOnceId: "DeleteEnvDockLogonTask"
 
 [Code]
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/ENVDOCK_RELAUNCH') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 procedure CleanupOldBackups(const Dir: String);
 var
   FindRec: TFindRec;

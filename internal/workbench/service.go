@@ -34,6 +34,8 @@ type Platform interface {
 	ResizeQuickSearch(width, height int, seq, gen uint64) bool
 	OpenMainWindow(page, query, scope string)
 	NotifyQuickSearchSettingsChanged()
+	NotifyUpdateAvailable(version string)
+	QuitApp()
 	MarkQuickDragPending()
 	BeginQuickDrag()
 	EndQuickDrag(dropped bool)
@@ -107,6 +109,13 @@ type Service struct {
 	appsByID               map[string]winsys.InstalledApp
 	appIconMu              sync.Mutex
 	appIconMem             map[string]string
+	updateMu               sync.Mutex
+	updateState            UpdateState
+	updateCancel           context.CancelFunc
+	updateWake             chan struct{}
+	updateAPIBase          string // test hook; empty uses GitHubLatestAPIURL
+	updateTempDir          string // test hook; empty uses %TEMP%\EnvDock-Updates
+	updateLauncher         func(exePath string, args []string) error
 	mcpFailed              atomic.Bool
 }
 
@@ -118,6 +127,7 @@ func New(s *store.Store, m middlewareManager, p Platform) *Service {
 		middlewareMu: make(chan struct{}, 1), busyMiddlewareEntries: make(map[string]chan struct{}),
 		middlewareControlSlots: make(chan struct{}, middlewareControlConcurrency),
 		syncWake:               make(chan struct{}, 1),
+		updateWake:             make(chan struct{}, 1),
 	}
 }
 
@@ -222,6 +232,8 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return done, nil
 	case "settings.save":
 		return s.saveSettings(ctx, raw)
+	case "update.status", "update.check", "update.download", "update.cancelDownload", "update.install", "update.setAutoCheck", "update.openURL":
+		return s.updateAction(ctx, action, raw)
 	case "mcp.list", "mcp.copy":
 		return s.mcpSettings(ctx, action, raw)
 	case "audit.list", "audit.clear", "audit.export", "backup.export", "backup.import":

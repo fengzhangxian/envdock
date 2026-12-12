@@ -18,7 +18,7 @@ import (
 
 func TestFileSearchRulesExclusionAndRanking(t *testing.T) {
 	rules := FileSearchRules{
-		PriorityDirs: []string{`D:\mywork`, `C:\Users\Admin\Desktop`},
+		PriorityDirs: []string{`D:\projects`, `C:\Users\Alice\Desktop`},
 		ExcludeDirs:  []string{`D:\archive`},
 		ExcludeNoise: true,
 	}
@@ -40,12 +40,12 @@ func TestFileSearchRulesExclusionAndRanking(t *testing.T) {
 	// 2. Priority ranking puts priority-dir / clean filename hits above system artifacts.
 	now := time.Now().Unix()
 	items := []FileSearchItem{
-		{Name: "Everything.ini", Dir: `C:\Users\Admin\AppData\Roaming\Everything`, Path: `C:\Users\Admin\AppData\Roaming\Everything\Everything.ini`, ModifiedAt: now},
+		{Name: "Everything.ini", Dir: `C:\Users\Alice\AppData\Roaming\Everything`, Path: `C:\Users\Alice\AppData\Roaming\Everything\Everything.ini`, ModifiedAt: now},
 		{Name: "yt_cache.tmp", Dir: `C:\Windows\Temp`, Path: `C:\Windows\Temp\yt_cache.tmp`, ModifiedAt: now},
-		{Name: "赢他IoT平台方案.md", Dir: `D:\mywork`, Path: `D:\mywork\赢他IoT平台方案.md`, ModifiedAt: now - 7200},
+		{Name: "云台IoT平台方案.md", Dir: `D:\projects`, Path: `D:\projects\云台IoT平台方案.md`, ModifiedAt: now - 7200},
 	}
 	ranked := RankFileSearchItems(items, "yt", rules)
-	if ranked[0].Name != "赢他IoT平台方案.md" {
+	if ranked[0].Name != "云台IoT平台方案.md" {
 		t.Fatalf("expected priority-dir Hanzi file first, got %q (order: %+v)", ranked[0].Name, ranked)
 	}
 	if ranked[len(ranked)-1].Name != "yt_cache.tmp" {
@@ -132,9 +132,9 @@ func TestListDirectoryEditorsAndShellWatcher(t *testing.T) {
 		t.Fatalf("CollectMatchingFrequentFiles(fh learned prefix) = %+v, want %s", recalledByLearned, freqFile)
 	}
 	ranked := RankFileSearchItems([]FileSearchItem{
-		{Name: "开发.url", Dir: `C:\Users\Admin\Documents`, Path: `C:\Users\Admin\Documents\开发.url`, ModifiedAt: now - 10},
+		{Name: "开发.url", Dir: `C:\Users\Alice\Documents`, Path: `C:\Users\Alice\Documents\开发.url`, ModifiedAt: now - 10},
 		{Name: "发货区库存遗留.sql", Dir: freqDir, Path: freqFile, ModifiedAt: now - 365*86400},
-	}, "发", FileSearchRules{PriorityDirs: []string{`C:\Users\Admin\Documents`}, Usage: usage})
+	}, "发", FileSearchRules{PriorityDirs: []string{`C:\Users\Alice\Documents`}, Usage: usage})
 	if len(ranked) != 2 || !strings.EqualFold(ranked[0].Path, freqFile) {
 		t.Fatalf("expected frequently clicked file to rank #1 over newer priority-dir file, got %+v", ranked)
 	}

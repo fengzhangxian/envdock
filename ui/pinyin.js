@@ -381,7 +381,7 @@ function hasSubsequenceLetters(haystack, needle) {
 }
 
 // matchSubsequenceFuzzy handles gapped Pinyin & acronym fuzzy matching such as
-// "wxkfgj" -> "微信开发者工具", "vsc" -> "Visual Studio Code", or "ytmqtt" -> "赢他IoT-MQTT".
+// "wxkfgj" -> "微信开发者工具", "vsc" -> "Visual Studio Code", or "ytmqtt" -> "云台IoT-MQTT".
 // To prevent noisy scattered-letter false positives on English strings, skipped
 // gaps may only resume at a Hanzi character or an ASCII word/camelCase boundary.
 function matchSubsequenceFuzzy(forms, query, useFuzzy) {

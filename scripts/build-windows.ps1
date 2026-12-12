@@ -63,7 +63,16 @@ try {
         $env:GOARCH = $targetArch
         $env:CGO_ENABLED = '0'
         $env:GOWORK = 'off'
-        & $goCommand.Source build -mod=readonly -buildvcs=false -ldflags '-H=windowsgui -s -w' -o $exePath .
+        $gitCommit = ''
+        try {
+            $rev = (& git -C $projectPath rev-parse --short HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $rev) {
+                $gitCommit = "$rev".Trim()
+            }
+        } catch {}
+        $buildTime = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $ldflags = "-H=windowsgui -s -w -X envdock/internal/workbench.AppVersion=$normalizedVersion -X envdock/internal/workbench.GitCommit=$gitCommit -X envdock/internal/workbench.BuildTime=$buildTime"
+        & $goCommand.Source build -mod=readonly -buildvcs=false -ldflags $ldflags -o $exePath .
         if ($LASTEXITCODE -ne 0) {
             throw "Go build failed with exit code $LASTEXITCODE."
         }

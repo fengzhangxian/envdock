@@ -138,6 +138,7 @@ func run(args []string) error {
 	served := make(chan error, 1)
 	retained := make(chan struct{})
 	synced := make(chan struct{})
+	updated := make(chan struct{})
 	go func() {
 		err := mcpbridge.Serve(lifetime, endpoint, svc.Tools(), svc.MCPCall)
 		if err != nil {
@@ -148,6 +149,7 @@ func run(args []string) error {
 	}()
 	go func() { defer close(retained); svc.RunRetention(lifetime) }()
 	go func() { defer close(synced); svc.RunFavoriteSync(lifetime) }()
+	go func() { defer close(updated); svc.RunUpdateCheck(lifetime) }()
 	go svc.WarmQuickApps()
 	go winsys.WarmDragBroker()
 	defer winsys.CloseDragBroker()
@@ -177,6 +179,11 @@ func run(args []string) error {
 	case <-synced:
 	case <-time.After(5 * time.Second):
 		e = errors.Join(e, errors.New("收藏定时同步任务未能及时停止"))
+	}
+	select {
+	case <-updated:
+	case <-time.After(5 * time.Second):
+		e = errors.Join(e, errors.New("自动更新检查任务未能及时停止"))
 	}
 	return e
 }

@@ -86,9 +86,9 @@ func BenchmarkQuickSnapshotAndSearchHotPaths(b *testing.B) {
 		now := time.Now().Unix()
 		for i := range items {
 			items[i] = winsys.FileSearchItem{
-				Name:       fmt.Sprintf("OONA_service_design_doc_%d.md", i),
-				Dir:        `D:\work\projects\oona\docs`,
-				Path:       filepath.Join(`D:\work\projects\oona\docs`, fmt.Sprintf("OONA_service_design_doc_%d.md", i)),
+				Name:       fmt.Sprintf("cloud_service_design_doc_%d.md", i),
+				Dir:        `D:\work\projects\cloud\docs`,
+				Path:       filepath.Join(`D:\work\projects\cloud\docs`, fmt.Sprintf("cloud_service_design_doc_%d.md", i)),
 				Size:       4096,
 				ModifiedAt: now - int64(i*600),
 			}
@@ -97,12 +97,12 @@ func BenchmarkQuickSnapshotAndSearchHotPaths(b *testing.B) {
 			PriorityDirs: []string{`D:\work\projects`},
 			ExcludeNoise: true,
 			Usage: map[string]winsys.FileUsageStat{
-				`d:\work\projects\oona\docs\oona_service_design_doc_42.md`: {Count: 15, LastUsed: now - 30, Queries: map[string]int{"oonadoc": 8}},
+				`d:\work\projects\cloud\docs\cloud_service_design_doc_42.md`: {Count: 15, LastUsed: now - 30, Queries: map[string]int{"clouddoc": 8}},
 			},
 		}
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = winsys.RankFileSearchItems(items, "oonadoc", rules)
+			_ = winsys.RankFileSearchItems(items, "clouddoc", rules)
 		}
 	})
 }

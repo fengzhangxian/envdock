@@ -3,6 +3,7 @@ import {
   iconButton, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
   sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
+import { renderMarkdownDOM } from './markdown.js';
 
 const ZH_DATETIME_FMT = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 
@@ -1634,10 +1635,289 @@ async function settingsView(ctx) {
   return { sections: [form], restoreAppearance: () => applyPalette(settings) };
 }
 
+function formatUpdateBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function aboutView(ctx) {
+  let state = await ctx.call('update.status');
+  window.dispatchEvent(new CustomEvent('envdock:update-state', { detail: state }));
+
+  let pollTimer = null;
+  const stopPoll = () => {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const versionPills = [
+    h('span', { className: 'about-pill mono' }, `v${state.currentVersion || '0.4.0'}`),
+    h('span', { className: 'about-pill mono' }, `windows/${state.arch || 'amd64'}`),
+    h('span', { className: 'about-pill' }, `${state.license || 'MIT'} 开源协议`),
+  ];
+  if (state.gitCommit) {
+    versionPills.push(h('span', { className: 'about-pill mono' }, state.gitCommit));
+  }
+
+  const openGitHub = (target) => {
+    void ctx.run(() => ctx.call('update.openURL', { target }));
+  };
+
+  const heroPanel = panel('软件信息', h('div', { className: 'section-body about-hero' },
+    h('div', { className: 'about-brand' },
+      h('img', { src: './envdock.svg', width: 52, height: 52, alt: '' }),
+      h('div', { className: 'about-brand-copy' },
+        h('h3', {}, '环境坞 · EnvDock'),
+        h('p', { className: 'muted' }, '面向本地开发与 AI 协作的开源 Windows 工作台'),
+        h('div', { className: 'about-pills' }, versionPills),
+      ),
+    ),
+    h('div', { className: 'actions' },
+      button('GitHub 仓库', () => openGitHub('repo')),
+      button('发行版本', () => openGitHub('releases')),
+      button('反馈问题', () => openGitHub('issues')),
+    ),
+  ));
+
+  const statusBadge = h('span', { className: 'audit-badge' });
+  const statusDetail = h('span', { className: 'muted' });
+  const errorBox = h('div', { className: 'feedback', 'data-state': 'error', role: 'alert', hidden: true });
+  const progressFill = h('div', { className: 'update-progress-fill' });
+  const progressText = h('span', { className: 'muted mono' });
+  const progressWrap = h('div', { className: 'update-progress', hidden: true },
+    h('div', { className: 'update-progress-track' }, progressFill),
+    progressText,
+  );
+  const actionRow = h('div', { className: 'actions' });
+  const notesPanel = h('div', { className: 'update-notes', hidden: true });
+
+  const autoToggle = toggleRow(
+    'autoCheckUpdates',
+    '自动检测更新',
+    '启动及后台定时通过 GitHub Releases 检查新版本。',
+    state.autoCheckUpdates !== false,
+  );
+  const autoInput = autoToggle.querySelector('input');
+  autoInput.addEventListener('change', () => {
+    const enabled = autoInput.checked;
+    autoInput.disabled = true;
+    void ctx.run(async () => {
+      state = await ctx.call('update.setAutoCheck', { enabled });
+      renderUpdate();
+      return state;
+    }, {
+      concurrent: true,
+      success: enabled ? '已开启自动检测更新。' : '已关闭自动检测更新。',
+    }).then((res) => {
+      if (!res) autoInput.checked = !enabled;
+    }).finally(() => {
+      autoInput.disabled = false;
+    });
+  });
+
+  const schedulePoll = () => {
+    stopPoll();
+    if (!ctx.active() || state.status !== 'downloading') return;
+    pollTimer = setTimeout(async () => {
+      if (!ctx.active()) {
+        stopPoll();
+        return;
+      }
+      try {
+        state = await ctx.call('update.status');
+        if (!ctx.active()) return;
+        renderUpdate();
+        if (state.status === 'downloading') {
+          schedulePoll();
+        } else if (state.status === 'downloaded') {
+          ctx.notify(`v${state.latestVersion} 安装包已下载并校验完成，点击「立即安装并重启」完成升级。`);
+        } else if (state.status === 'error' && state.error) {
+          ctx.notify(state.error, true);
+        }
+      } catch {
+        stopPoll();
+      }
+    }, 350);
+  };
+
+  const checkBtn = button('检查更新', () => {
+    void ctx.run(async () => {
+      state = { ...state, status: 'checking', error: '' };
+      renderUpdate();
+      state = await ctx.call('update.check');
+      renderUpdate();
+      return state;
+    }, {
+      success: (st) => {
+        if (!st) return '';
+        if (st.hasUpdate) return `发现新版本 v${st.latestVersion}。`;
+        return `当前 v${st.currentVersion} 已是最新版本。`;
+      },
+    }).catch(() => {}).finally(() => {
+      void ctx.call('update.status').then((fresh) => {
+        if (ctx.active()) {
+          state = fresh;
+          renderUpdate();
+        }
+      }).catch(() => {});
+    });
+  });
+
+  const downloadBtn = button('下载并更新', () => {
+    void ctx.run(async () => {
+      state = await ctx.call('update.download');
+      renderUpdate();
+      if (state.status === 'downloading') schedulePoll();
+      return state;
+    }, { concurrent: true });
+  }, 'primary');
+
+  const cancelDownloadBtn = button('取消下载', () => {
+    stopPoll();
+    void ctx.run(async () => {
+      state = await ctx.call('update.cancelDownload');
+      renderUpdate();
+      return state;
+    }, { concurrent: true, success: '已取消下载。' });
+  });
+
+  const installBtn = button('立即安装并重启', () => {
+    void ctx.run(async () => {
+      state = await ctx.call('update.install');
+      renderUpdate();
+      return state;
+    }, { success: '正在启动安装程序，EnvDock 即将退出并自动重启…' });
+  }, 'primary');
+
+  const githubReleaseBtn = button('前往 GitHub 查看', () => openGitHub('latest'));
+
+  function renderUpdate() {
+    window.dispatchEvent(new CustomEvent('envdock:update-state', { detail: state }));
+    autoInput.checked = state.autoCheckUpdates !== false;
+
+    const checkedText = state.checkedAt ? `上次检查：${formatSyncTime(state.checkedAt)}` : '尚未检查';
+    const sizeText = state.assetSize > 0 ? `安装包：${formatUpdateBytes(state.assetSize)}` : '';
+    const verifiedText = state.verifiedSHA256 ? 'SHA-256 已校验' : '';
+
+    const metaParts = [];
+    if (state.status === 'checking') {
+      statusBadge.className = 'audit-badge audit-badge-warn';
+      statusBadge.textContent = '正在检查 GitHub 更新…';
+    } else if (state.status === 'downloading') {
+      statusBadge.className = 'audit-badge audit-badge-warn';
+      statusBadge.textContent = `正在下载 v${state.latestVersion}`;
+    } else if (state.status === 'downloaded') {
+      statusBadge.className = 'audit-badge audit-badge-ok';
+      statusBadge.textContent = `v${state.latestVersion} 已就绪`;
+    } else if (state.status === 'installing') {
+      statusBadge.className = 'audit-badge audit-badge-warn';
+      statusBadge.textContent = '正在安装并重启…';
+    } else if (state.status === 'error') {
+      statusBadge.className = 'audit-badge audit-badge-err';
+      statusBadge.textContent = '更新异常';
+    } else if (state.hasUpdate) {
+      statusBadge.className = 'audit-badge audit-badge-warn';
+      statusBadge.textContent = `发现新版本 v${state.latestVersion}`;
+    } else if (state.status === 'up-to-date') {
+      statusBadge.className = 'audit-badge audit-badge-ok';
+      statusBadge.textContent = '已是最新版本';
+    } else {
+      statusBadge.className = 'audit-badge';
+      statusBadge.textContent = `当前 v${state.currentVersion || '0.4.0'}`;
+    }
+
+    metaParts.push(checkedText);
+    if (state.hasUpdate && sizeText) metaParts.push(sizeText);
+    if (verifiedText) metaParts.push(verifiedText);
+    statusDetail.textContent = metaParts.join(' · ');
+
+    if (state.status === 'error' && state.error) {
+      errorBox.textContent = state.error;
+      errorBox.hidden = false;
+    } else {
+      errorBox.hidden = true;
+      errorBox.textContent = '';
+    }
+
+    if (state.status === 'downloading' || state.status === 'downloaded') {
+      const pct = Math.min(100, Math.max(0, Number(state.progress) || 0));
+      progressFill.style.width = `${pct}%`;
+      const total = state.totalBytes || state.assetSize || 0;
+      progressText.textContent = total > 0
+        ? `${formatUpdateBytes(state.downloadedBytes)} / ${formatUpdateBytes(total)} · ${pct}%`
+        : `${formatUpdateBytes(state.downloadedBytes)}`;
+      progressWrap.hidden = false;
+    } else {
+      progressWrap.hidden = true;
+    }
+
+    checkBtn.disabled = state.status === 'checking' || state.status === 'downloading' || state.status === 'installing';
+    installBtn.disabled = state.status === 'installing';
+
+    const btns = [];
+    if (state.status === 'downloading') {
+      btns.push(cancelDownloadBtn, githubReleaseBtn);
+    } else if (state.status === 'downloaded') {
+      btns.push(installBtn, checkBtn, githubReleaseBtn);
+    } else if (state.status === 'installing') {
+      btns.push(installBtn);
+    } else if (state.hasUpdate) {
+      if (state.assetURL) btns.push(downloadBtn);
+      btns.push(checkBtn, githubReleaseBtn);
+    } else {
+      btns.push(checkBtn);
+      if (state.releaseURL) btns.push(githubReleaseBtn);
+    }
+    actionRow.replaceChildren(...btns);
+
+    if (state.releaseNotes) {
+      const pubText = state.publishedAt ? `发布于 ${formatSyncTime(state.publishedAt)}` : '';
+      const heading = state.latestVersion ? `v${state.latestVersion} 更新内容` : '版本说明';
+      const mdBody = renderMarkdownDOM(state.releaseNotes, {
+        onOpenURL: (url) => { void ctx.call('quick.openURL', { url }).catch(() => {}); },
+      });
+      notesPanel.replaceChildren(
+        h('div', { className: 'update-notes-head' },
+          h('strong', {}, heading),
+          pubText ? h('span', { className: 'muted' }, pubText) : null,
+        ),
+        h('div', { className: 'update-notes-body' }, mdBody),
+      );
+      notesPanel.hidden = false;
+    } else {
+      notesPanel.hidden = true;
+      notesPanel.replaceChildren();
+    }
+  }
+
+  renderUpdate();
+  if (state.status === 'downloading') schedulePoll();
+
+  const updatePanel = panel('软件更新', h('div', { className: 'section-body update-card' },
+    h('div', { className: 'update-status-line' }, statusBadge, statusDetail),
+    errorBox,
+    progressWrap,
+    actionRow,
+    autoToggle,
+    notesPanel,
+  ));
+
+  return {
+    sections: [h('div', { className: 'about-stack' }, heroPanel, updatePanel)],
+    restoreAppearance: stopPoll,
+  };
+}
+
 export const workspacePages = {
   favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，支持卡片浏览、自动图标、导入与定时同步。', render: favoriteView },
   mcp: { title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
   audit: { list: true, title: '审计日志', description: '查看、筛选和导出 MCP 调用记录；保留期限在设置中调整。', render: auditView },
   backup: { title: '备份', description: '导出受密码保护的备份，或从备份文件恢复。', render: backupView },
   settings: { title: '设置', description: '调整外观、Windows 托盘行为和审计保留规则。', render: settingsView },
+  about: { title: '关于', description: '版本信息、开源仓库与 GitHub 自动更新。', render: aboutView },
 };
