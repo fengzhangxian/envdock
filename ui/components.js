@@ -63,16 +63,33 @@ const iconPaths = {
   chevronLeft: ['M15 18l-6-6 6-6'],
   chevronRight: ['M9 18l6-6-6-6'],
   search: ['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'M21 21l-4.35-4.35'],
+  cloud: ['M17.5 19H9a5 5 0 1 1 .9-9.9A6 6 0 0 1 21 12a4.5 4.5 0 0 1-3.5 7z'],
+  db: ['M5 6c0 1.7 3.1 3 7 3s7-1.3 7-3-3.1-3-7-3-7 1.3-7 3z', 'M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6', 'M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3'],
+  activity: ['M22 12h-4l-3 8-6-16-3 8H2'],
+  radio: ['M4.9 19.1a10 10 0 0 1 0-14.2', 'M7.8 16.2a6 6 0 0 1 0-8.4', 'M16.2 7.8a6 6 0 0 1 0 8.4', 'M19.1 4.9a10 10 0 0 1 0 14.2', 'M12 12h.01'],
+  webhook: ['M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2', 'M6 17l3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06', 'M12 6l3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8'],
+  folder: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z'],
+  layers: ['M12 2L2 7l10 5 10-5-10-5z', 'M2 17l10 5 10-5', 'M2 12l10 5 10-5'],
+  stream: ['M4 6h10', 'M4 12h16', 'M10 18h10', 'M18 4l2 2-2 2', 'M6 16l-2 2 2 2'],
+  compass: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M16.2 7.8l-2.1 6.3-6.3 2.1 2.1-6.3 6.3-2.1z'],
+  shield: ['M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z'],
+  key: ['M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4'],
+  zap: ['M13 2L3 14h7l-1 8 10-12h-7l1-8z'],
+  sparkles: ['M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z', 'M19 3l.8 2.2L22 6l-2.2.8L19 9l-.8-2.2L16 6l2.2-.8L19 3z'],
+  terminal: ['M4 17l6-6-6-6', 'M12 19h8'],
+  globe: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3.6 9h16.8', 'M3.6 15h16.8', 'M12 3a14 14 0 0 1 0 18', 'M12 3a14 14 0 0 0 0 18'],
+  server: ['M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z', 'M3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3z', 'M7 7.5h.01', 'M7 16.5h.01'],
+  x: ['M18 6L6 18', 'M6 6l12 12'],
 };
 
-function iconGlyph(icon) {
+export function iconGlyph(icon, size = 15) {
   const wrap = h('span', { className: 'glyph', 'aria-hidden': 'true' });
   const paths = iconPaths[icon];
   if (!paths) return wrap;
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '15');
-  svg.setAttribute('height', '15');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
   svg.setAttribute('stroke-width', '1.8');
@@ -87,6 +104,25 @@ function iconGlyph(icon) {
   return wrap;
 }
 
+export function entityVisualSpec(typeOrKind = '', envOrName = '') {
+  const t = String(typeOrKind || '').toLowerCase();
+  const n = String(envOrName || '').toLowerCase();
+  const text = `${t} ${n}`;
+  if (/mysql|mariadb|postgres|mongo|oracle|sql|db|库/.test(text)) return { icon: 'db', accent: 'cyan' };
+  if (/redis|memurai|cache|缓存/.test(text)) return { icon: 'layers', accent: 'purple' };
+  if (/mqtt|emqx|broker|网关/.test(text)) return { icon: 'radio', accent: 'emerald' };
+  if (/kafka|rabbit|mq|rocket|队列/.test(text)) return { icon: 'stream', accent: 'cyan' };
+  if (/apollo|nacos|consul|zookeeper|注册|配置中心/.test(text)) return { icon: 'compass', accent: 'blue' };
+  if (/ssh|jump|堡垒|生产|prod|vpn|密钥/.test(text)) return { icon: 'shield', accent: 'purple' };
+  if (/监控|monitor|夜莺|grafana|prometheus|kibana|elastic/.test(text)) return { icon: 'activity', accent: 'purple' };
+  if (/路径|目录|path|dir|本机|local|file|文件夹/.test(text)) return { icon: 'folder', accent: 'violet' };
+  if (/钉钉|ding|webhook|api|开放平台/.test(text)) return { icon: 'webhook', accent: 'blue' };
+  if (/云效|aliyun|codeup|git|ci|jenkins|cloud|云/.test(text)) return { icon: 'cloud', accent: 'blue' };
+  if (/web|http|nginx|apache|站点/.test(text)) return { icon: 'globe', accent: 'blue' };
+  if (/minio|s3|oss|存储/.test(text)) return { icon: 'server', accent: 'cyan' };
+  return { icon: 'server', accent: 'violet' };
+}
+
 export function setButtonIcon(control, icon, label) {
   control.setAttribute('aria-label', label);
   control.title = label;
@@ -99,9 +135,12 @@ export function iconButton(icon, label, onClick, className = '') {
   return control;
 }
 
-export function panel(title, body, actions) {
-  return h('section', { className: 'panel', 'aria-label': title },
-    h('header', { className: 'panel-title' }, h('h2', {}, title), actions), body);
+export function panel(title, body, actions, options = {}) {
+  const ariaLabel = options.ariaLabel || title || '内容面板';
+  const header = (title || actions)
+    ? h('header', { className: 'panel-title' }, title ? h('h2', {}, title) : null, actions)
+    : null;
+  return h('section', { className: 'panel', 'aria-label': ariaLabel }, header, body);
 }
 
 export const empty = (title, body, action) => h('div', { className: 'state' },
@@ -402,13 +441,16 @@ export function table({ title, columns, rows, selection, buttons, sort }) {
 export function batchBar(selection, commands) {
   const label = h('small', { role: 'status' });
   const buttons = commands.map(([name, run, style]) => button(name, () => run(selection.keys()), style));
+  const node = h('div', { className: 'toolbar card-batch-bar' }, label, actions(...buttons));
   const update = () => {
     const count = selection.keys().length;
     label.textContent = `已选 ${count} 项`;
+    node.hidden = count === 0;
+    node.classList.toggle('has-selection', count > 0);
     for (const item of buttons) item.disabled = count === 0;
   };
   update();
-  return { node: h('div', { className: 'toolbar' }, label, actions(...buttons)), update };
+  return { node, update };
 }
 
 export function collection({ title, columns, items, row, selection, commands, emptyTitle, emptyBody, filtered = false }) {
@@ -567,11 +609,19 @@ export const textMatches = (value, fields) => {
 export const safeFavicon = (value) => typeof value === 'string' && /^data:image\/(?:png|jpeg|webp|gif|x-icon|vnd\.microsoft\.icon);base64,[a-z\d+/]+={0,2}$/i.test(value) ? value : '';
 export const isWebAddress = (value) => /^https?:\/\//i.test(String(value || '').trim());
 
+const TRACKING_QUERY_PARAM_RE = /^(?:utm_.*|vfm|fv|r_area|r_source|bkt|vfrm|spm|spm_id_from|vd_source|fbclid|gclid|igshid|mc_cid|mc_eid|from|ref)$/i;
+
 export function siteHostInfo(rawURL) {
   try {
     const u = new URL(rawURL);
     const host = u.hostname.replace(/^www\./i, '');
-    const rest = (u.pathname === '/' ? '' : u.pathname) + u.search + u.hash;
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!TRACKING_QUERY_PARAM_RE.test(k)) cleanParams.append(k, v);
+    }
+    const qs = cleanParams.toString();
+    const pathPart = u.pathname === '/' ? '' : u.pathname;
+    const rest = pathPart + (qs ? `?${qs}` : '') + u.hash;
     return { host, display: host + rest };
   } catch {
     return { host: '', display: String(rawURL || '') };

@@ -253,6 +253,7 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 		return Settings{}, fmt.Errorf("设置未保存，且运行时状态可能已改变，请重启工作台：%w", e)
 	}
 	s.platform.SetTrayBehavior(cfg.MinimizeToTray, cfg.CloseToTray)
+	s.platform.SetWindowTheme(cfg.Theme)
 	s.platform.SetShellAssistantOptions(cfg.QuickSwitchEnabled, cfg.ExplorerTypeToSearchEnabled)
 	if cfg.AuditRetentionDays != old.AuditRetentionDays || cfg.AuditMaxEntries != old.AuditMaxEntries {
 		if e = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries); e != nil {
@@ -544,6 +545,7 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 			return nil, e
 		}
 		s.platform.SetTrayBehavior(restored.MinimizeToTray, restored.CloseToTray)
+		s.platform.SetWindowTheme(restored.Theme)
 		s.platform.SetShellAssistantOptions(restored.QuickSwitchEnabled, restored.ExplorerTypeToSearchEnabled)
 		var hotkeyErr error
 		if restored.Hotkey != previous.Hotkey || restored.QuickSearchHotkey != previous.QuickSearchHotkey || restored.QuickSearchHotkey2 != previous.QuickSearchHotkey2 {

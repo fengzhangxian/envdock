@@ -136,6 +136,7 @@ func (p *fakePlatform) SetHotkeys(_ context.Context, mainH, quickH, quickH2 stri
 func (p *fakePlatform) SetHotkeyRecording(active bool) { p.hotkeyRecording = active }
 func (p *fakePlatform) QuickSearchHotkeyError() string            { return p.quickHotkeyErrText }
 func (p *fakePlatform) SetTrayBehavior(bool, bool)                {}
+func (p *fakePlatform) SetWindowTheme(string)                     {}
 func (p *fakePlatform) SetShellAssistantOptions(bool, bool)       {}
 func (p *fakePlatform) LastExplorerHWND() uintptr                 { return 0 }
 func (p *fakePlatform) ActiveDialogInfo() (winsys.FileDialogInfo, bool) {

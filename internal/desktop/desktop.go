@@ -26,6 +26,7 @@ type Options struct {
 	InitialHotkey               string
 	InitialQuickSearchHotkey    string
 	InitialQuickSearchHotkey2   string
+	InitialTheme                string
 	StartMinimized              bool
 	MinimizeToTray              bool
 	CloseToTray                 bool
@@ -115,7 +116,10 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			vibrancy = mygo.VibrancyUnderWindow
 		}
 		win, err := createWindow(mygo.WindowOptions{
-			Title: "EnvDock", Width: 1200, Height: 800, MinWidth: 800, MinHeight: 560,
+			Title: "EnvDock", Width: 1280, Height: 840, MinWidth: 860, MinHeight: 580,
+			TitleBarStyle:   mygo.TitleBarHidden,
+			TitleBarHeight:  46,
+			BackgroundColor: "#14111e",
 			// Windows 11 使用 Acrylic，macOS 使用原生 UnderWindow 毛玻璃。
 			Vibrancy: vibrancy,
 			Hidden:   true, Page: mygo.PageOptions{PreloadScript: bridgeScript, DevTools: mygo.DevToolsDisabled},
@@ -174,6 +178,7 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 		}
 		tray.OnClick(func() { showWindow(win) })
 		services.window.Store(win)
+		services.setWindowThemeOnMain(options.InitialTheme)
 		if err := createQuickSearchWindow(services, &quitting, icon); err != nil {
 			log.Printf("EnvDock quick search window: %v", err)
 		}

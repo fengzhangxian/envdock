@@ -9,17 +9,79 @@ const title = byId('page-title');
 const pageActions = byId('page-actions');
 const feedback = byId('feedback');
 const connection = byId('host-status');
+const topbarPageName = byId('topbar-page-name');
+const topbarStatusPill = byId('topbar-status-pill');
+const topbarStatusText = byId('topbar-status-text');
+const topbarRefresh = byId('topbar-refresh');
+const topbarMcpPill = byId('topbar-mcp-pill');
+const engineLivePill = byId('engine-live-pill');
+const footerStatusText = byId('footer-status-text');
+const footerUpdatedAt = byId('footer-updated-at');
+const drawerBackdrop = byId('detail-drawer-backdrop');
+const drawerEl = byId('detail-drawer');
 const prompt = makeDialog();
 const stateByPage = Object.create(null);
 let current;
 let globalBusy = false;
 let appearanceVisited = false;
 let feedbackTimer = null;
+let drawerCloseCallback = null;
+
+function formatClockTime() {
+  const now = new Date();
+  return [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+function touchFooterTime() {
+  if (footerUpdatedAt) footerUpdatedAt.textContent = `更新 ${formatClockTime()}`;
+}
+
+function closeDrawer() {
+  if (!drawerEl || !drawerBackdrop) return;
+  drawerBackdrop.hidden = true;
+  drawerEl.classList.remove('open');
+  drawerEl.setAttribute('aria-hidden', 'true');
+  const cb = drawerCloseCallback;
+  drawerCloseCallback = null;
+  cb?.();
+}
+
+function openDrawer(nodes, { onClose } = {}) {
+  if (!drawerEl || !drawerBackdrop) return;
+  drawerCloseCallback = onClose || null;
+  drawerEl.replaceChildren(...(Array.isArray(nodes) ? nodes : [nodes]).filter(Boolean));
+  drawerBackdrop.hidden = false;
+  drawerEl.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => drawerEl.classList.add('open'));
+}
+
+drawerBackdrop?.addEventListener('click', closeDrawer);
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && drawerEl?.classList.contains('open') && !byId('dialog')?.open) {
+    event.preventDefault();
+    closeDrawer();
+  }
+});
 
 function setConnection(state) {
   if (connection.dataset.state === state) return;
   connection.dataset.state = state;
   connection.textContent = { waiting: '正在连接本地应用', connected: '本地应用已连接', offline: '本地应用未连接' }[state];
+  if (engineLivePill) {
+    engineLivePill.dataset.state = state;
+    engineLivePill.textContent = { waiting: '连接中', connected: '运行中', offline: '未连接' }[state];
+  }
+  if (topbarStatusPill && topbarStatusText) {
+    topbarStatusPill.dataset.state = state;
+    topbarStatusText.textContent = { waiting: '正在连接', connected: '本地就绪', offline: '连接断开' }[state];
+  }
+  if (footerStatusText) {
+    footerStatusText.textContent = {
+      waiting: '正在连接本地桌面服务…',
+      connected: '本地服务已连接 · MCP 命名管道就绪 · Windows DPAPI 加密保护',
+      offline: '未检测到 EnvDock 本地桌面服务',
+    }[state];
+  }
 }
 
 async function call(action, payload = {}) {
@@ -112,7 +174,7 @@ function makeContext(session) {
   const state = getState(session.page);
   const active = () => current === session;
   return {
-    state, call, prompt, notify, active,
+    state, call, prompt, notify, active, openDrawer, closeDrawer,
     async list(action, payload) {
       const { items } = await call(action, payload);
       if (!Array.isArray(items)) throw new Error('本地接口未返回有效列表。');
@@ -170,6 +232,7 @@ function makeContext(session) {
 }
 
 async function load(page, { focus = false, keepFeedback = false } = {}) {
+  closeDrawer();
   current?.restoreAppearance?.();
   const session = { page };
   current = session;
@@ -178,6 +241,7 @@ async function load(page, { focus = false, keepFeedback = false } = {}) {
   document.body.classList.toggle('is-list-layout', Boolean(definition.list));
   const ctx = makeContext(session);
   title.textContent = definition.title;
+  if (topbarPageName) topbarPageName.textContent = definition.title;
   byId('page-description').textContent = definition.description;
   for (const item of byId('nav').querySelectorAll('button')) {
     if (item.dataset.page === page) item.setAttribute('aria-current', 'page');
@@ -195,6 +259,7 @@ async function load(page, { focus = false, keepFeedback = false } = {}) {
     session.restoreAppearance = result.restoreAppearance;
     pageActions.replaceChildren(...(result.actions || []));
     view.replaceChildren(...result.sections);
+    touchFooterTime();
   } catch (error) {
     if (!ctx.active()) return;
     view.replaceChildren(h('div', { className: 'panel', role: 'alert' },
@@ -242,7 +307,7 @@ window.addEventListener('envdock:navigate', (event) => {
 function syncUpdateBadge(info) {
   if (!info || typeof info !== 'object') return;
   const verEl = byId('brand-version');
-  if (verEl && info.currentVersion) verEl.textContent = `v${info.currentVersion}`;
+  if (verEl && info.currentVersion) verEl.textContent = `EnvDock ${info.currentVersion}`;
   const dot = byId('nav-update-dot');
   const aboutBtn = dot?.closest('button');
   const hasUpdate = Boolean(info.hasUpdate);
@@ -275,6 +340,19 @@ window.addEventListener('envdock:favorites-synced', (event) => {
 byId('nav').addEventListener('click', (event) => {
   const page = event.target.closest('button')?.dataset.page;
   if (pages[page] && current?.page !== page) void load(page, { focus: true });
+});
+
+topbarMcpPill?.addEventListener('click', () => {
+  if (current?.page !== 'mcp') void load('mcp', { focus: true });
+});
+
+topbarRefresh?.addEventListener('click', () => {
+  if (!current?.page) return;
+  topbarRefresh.classList.remove('is-spinning');
+  void topbarRefresh.offsetWidth;
+  topbarRefresh.classList.add('is-spinning');
+  setTimeout(() => topbarRefresh.classList.remove('is-spinning'), 560);
+  void load(current.page);
 });
 
 void load('middleware');

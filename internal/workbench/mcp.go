@@ -267,20 +267,33 @@ func isGeneratedID(id string) bool {
 	return true
 }
 
+type mcpServerEntry struct {
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+type mcpConfigDoc struct {
+	MCPServers map[string]mcpServerEntry `json:"mcpServers"`
+}
+
 func mcpStdioConfigJSON() (string, error) {
 	command, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	entry := map[string]any{"command": command, "args": []string{"mcp"}}
+	entry := mcpServerEntry{
+		Command: command,
+		Args:    []string{"mcp"},
+	}
 	if dir := os.Getenv("ENVDOCK_DATA_DIR"); dir != "" {
 		abs, err := filepath.Abs(dir)
 		if err != nil {
 			return "", err
 		}
-		entry["env"] = map[string]string{"ENVDOCK_DATA_DIR": abs}
+		entry.Env = map[string]string{"ENVDOCK_DATA_DIR": abs}
 	}
-	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{"envdock": entry}}, "", "  ")
+	b, err := json.MarshalIndent(mcpConfigDoc{MCPServers: map[string]mcpServerEntry{"envdock": entry}}, "", "  ")
 	if err != nil {
 		return "", err
 	}

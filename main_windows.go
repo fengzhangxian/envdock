@@ -157,6 +157,7 @@ func run(args []string) error {
 		InitialHotkey:               settings.Hotkey,
 		InitialQuickSearchHotkey:    settings.QuickSearchHotkey,
 		InitialQuickSearchHotkey2:   settings.QuickSearchHotkey2,
+		InitialTheme:                settings.Theme,
 		Services:                    platform,
 		StartMinimized:              settings.StartMinimized,
 		MinimizeToTray:              settings.MinimizeToTray,

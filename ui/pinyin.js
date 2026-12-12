@@ -474,7 +474,7 @@ function matchEnglishFuzzy(forms, token) {
   const m = token.length;
   const plain = forms.plain;
   const n = plain.length;
-  if (m < 4 || m > 32 || n === 0 || n > 180) return null;
+  if (m < 4 || m > 32 || n === 0 || n > 180 || token.includes('.')) return null;
   if (!hasSubsequenceLetters(plain, token)) return null;
 
   const wordStart = SCRATCH_WORD_START;
@@ -589,6 +589,7 @@ function matchEnglishFuzzy(forms, token) {
   let runsGe3 = 0;
   let singletons = 0;
   let nonBoundarySingletons = 0;
+  let nonBoundaryGapStarts = 0;
   const finishRun = () => {
     if (curRun >= 3) runsGe3++;
     else if (curRun === 1) {
@@ -606,6 +607,7 @@ function matchEnglishFuzzy(forms, token) {
       } else {
         finishRun();
         gaps++;
+        if (!wordStart[pos[k]]) nonBoundaryGapStarts++;
         curRun = 1;
         curRunStart = k;
       }
@@ -614,7 +616,7 @@ function matchEnglishFuzzy(forms, token) {
   finishRun();
 
   if (maxRun < 3) return null;
-  if (nonBoundarySingletons > 0 || singletons > 2) return null;
+  if (nonBoundarySingletons > 0 || nonBoundaryGapStarts > 0 || singletons > 2) return null;
   if (span > m * 7 + 14 && boundaries < 2) return null;
 
   const startBonus = pos[0] === 0 ? 12 : (wordStart[pos[0]] ? 6 : -Math.min(8, Math.floor(pos[0] / 3)));

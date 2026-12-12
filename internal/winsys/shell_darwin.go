@@ -209,6 +209,8 @@ func InspectFileDialog(_ uintptr) (FileDialogInfo, bool) { return FileDialogInfo
 func FileDialogCurrentDir(_ uintptr) string              { return "" }
 func NavigateFileDialog(_ uintptr, _ string) error       { return errors.New("macOS 暂不支持自动跳转系统文件对话框") }
 func ForceForegroundWindow(_ uintptr)                    {}
+func SetWindowDarkTitleBar(_ uintptr, _ bool)            {}
+func SystemPrefersDarkTheme() bool                       { return false }
 func ForegroundWindow() uintptr                          { return 0 }
 func ReleaseMouseCapture()                               {}
 func GetWindowBounds(_ uintptr) (WindowRect, bool)       { return WindowRect{}, false }

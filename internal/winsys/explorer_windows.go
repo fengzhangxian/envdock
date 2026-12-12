@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // ExplorerFolder describes an open File Explorer window or tab.
@@ -64,6 +65,8 @@ type DirectoryItem struct {
 var (
 	dwmapiDLL                = windows.NewLazySystemDLL("dwmapi.dll")
 	procDwmGetWindowAttr     = dwmapiDLL.NewProc("DwmGetWindowAttribute")
+	procDwmSetWindowAttr     = dwmapiDLL.NewProc("DwmSetWindowAttribute")
+	procSetWindowPosWin      = user32DLL.NewProc("SetWindowPos")
 	procSHGetPathFromIDListW = shell32DLL.NewProc("SHGetPathFromIDListW")
 	procGetAncestor          = user32DLL.NewProc("GetAncestor")
 	procIsWindow             = user32DLL.NewProc("IsWindow")
@@ -85,8 +88,15 @@ var (
 )
 
 const (
-	dwmwaExtendedFrameBounds = 9
-	gaRoot                   = 2
+	dwmwaExtendedFrameBounds    = 9
+	dwmwaUseImmersiveDarkMode19 = 19
+	dwmwaUseImmersiveDarkMode20 = 20
+	swpFrameChanged             = 0x0020
+	swpNoMove                   = 0x0002
+	swpNoSize                   = 0x0001
+	swpNoZOrder                 = 0x0004
+	swpNoActivate               = 0x0010
+	gaRoot                      = 2
 	sbspSameBrowser    = 0x0001
 	sbspAbsolute       = 0x0000
 	svsiSelect         = 0x00000001
@@ -990,6 +1000,37 @@ func MonitorInfoForRect(physRect WindowRect) (MonitorPhysInfo, bool) {
 		WorkRect:    WindowRect{Left: mi.rcWork.left, Top: mi.rcWork.top, Right: mi.rcWork.right, Bottom: mi.rcWork.bottom},
 		IsPrimary:   mi.dwFlags&monitorInfoPrimary != 0,
 	}, true
+}
+
+// SetWindowDarkTitleBar toggles the Windows DWM dark/light titlebar attribute
+// so native window chrome matches the active EnvDock theme immediately.
+func SetWindowDarkTitleBar(hwnd uintptr, dark bool) {
+	if hwnd == 0 {
+		return
+	}
+	var val uint32
+	if dark {
+		val = 1
+	}
+	r, _, _ := procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode20, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	if r != 0 {
+		_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode19, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+	}
+	_, _, _ = procSetWindowPosWin.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
+}
+
+// SystemPrefersDarkTheme reads Windows' AppsUseLightTheme preference.
+func SystemPrefersDarkTheme() bool {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	v, _, err := k.GetIntegerValue("AppsUseLightTheme")
+	if err != nil {
+		return false
+	}
+	return v == 0
 }
 
 // ForegroundWindowInfo inspects the current foreground window and reports

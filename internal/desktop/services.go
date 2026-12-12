@@ -65,6 +65,55 @@ func (s *Services) SetTrayBehavior(minimize, close bool) {
 	s.trayBehavior.Store(flags)
 }
 
+func isLightThemeID(theme string) bool {
+	switch strings.ToLower(strings.TrimSpace(theme)) {
+	case "light", "sand", "mint", "sakura", "slate", "lavender":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveDarkTitleBar(theme string) bool {
+	norm := strings.ToLower(strings.TrimSpace(theme))
+	if norm == "" || norm == "system" {
+		return winsys.SystemPrefersDarkTheme()
+	}
+	return !isLightThemeID(norm)
+}
+
+func (s *Services) setWindowThemeOnMain(theme string) {
+	win := s.window.Load()
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	dark := resolveDarkTitleBar(theme)
+	winsys.SetWindowDarkTitleBar(win.NativeHandle(), dark)
+	if dark {
+		win.SetWindowButtonsTheme(mygo.ThemeDark)
+	} else {
+		win.SetWindowButtonsTheme(mygo.ThemeLight)
+	}
+}
+
+// SetWindowTheme syncs the native OS titlebar (e.g. Windows DWM dark/light bar)
+// with the currently active or previewed EnvDock theme.
+func (s *Services) SetWindowTheme(theme string) {
+	dark := resolveDarkTitleBar(theme)
+	go mygo.RunOnMain(func() {
+		win := s.window.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		winsys.SetWindowDarkTitleBar(win.NativeHandle(), dark)
+		if dark {
+			win.SetWindowButtonsTheme(mygo.ThemeDark)
+		} else {
+			win.SetWindowButtonsTheme(mygo.ThemeLight)
+		}
+	})
+}
+
 func (s *Services) liveWindow(ctx context.Context) (*mygo.Window, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

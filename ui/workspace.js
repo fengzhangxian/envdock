@@ -1,6 +1,6 @@
 import {
   actions, button, cardBatchBar, check, checked, comboField, empty, field, filterStatus, formGrid, formSection, h, mutationId,
-  iconButton, isMacPlatform, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
+  iconButton, iconGlyph, isMacPlatform, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
   setPlatform, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
 import { renderMarkdownDOM } from './markdown.js';
@@ -97,12 +97,14 @@ function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChang
   const openBtn = iconButton('open', `打开 ${item.name}`, stopAnd(openFavorite));
   const editBtn = iconButton('edit', `编辑 ${item.name}`, stopAnd(() => edit(item)));
 
-  const allTags = item.tags || [];
+  const groupLower = String(item.group || '').trim().toLowerCase();
+  const allTags = (item.tags || []).filter((tag) => !groupLower || String(tag || '').trim().toLowerCase() !== groupLower);
   const visibleTags = allTags.slice(0, 3);
   const extraTags = allTags.slice(3);
 
   const card = h('article', {
-    className: selection.has(id) ? 'favorite-card is-selected' : 'favorite-card',
+    className: selection.has(id) ? 'favorite-card bookmark-card is-selected' : 'favorite-card bookmark-card',
+    'data-accent': 'blue',
     tabindex: '0',
     role: 'group',
     'aria-label': item.name,
@@ -118,7 +120,7 @@ function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChang
       }
     },
   },
-    glowEl,
+    checkbox,
     h('div', { className: 'favorite-card-body' },
       h('div', { className: 'favorite-card-head' },
         avatarEl,
@@ -126,13 +128,12 @@ function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChang
           h('h3', { className: 'favorite-card-title', title: item.name }, item.name),
           h('div', { className: 'favorite-card-url mono', title: item.url }, display),
         ),
-        checkbox,
       ),
       item.description && h('p', { className: 'favorite-card-desc', title: item.description }, item.description),
       h('div', { className: 'favorite-card-foot' },
         h('div', { className: 'favorite-card-meta' },
           h('span', { className: 'favorite-card-group' }, item.group || '未分组'),
-          ...visibleTags.map((tag) => h('small', { className: 'tag' }, tag)),
+          ...visibleTags.map((tag) => h('small', { className: 'tag tag-subtle' }, tag)),
           extraTags.length ? h('small', { className: 'favorite-card-group', title: allTags.join('、') }, `+${extraTags.length}`) : null,
         ),
         h('div', { className: 'favorite-card-actions' }, openBtn, editBtn),
@@ -680,7 +681,7 @@ async function favoriteView(ctx) {
   const clearFilters = () => {
     Object.assign(ctx.state, { query: '', group: '', tag: '', favoriteSort: '', favoritePage: 0 });
     selection.clear();
-    for (const control of toolbar.querySelectorAll('input, select')) control.value = '';
+    for (const control of favRibbon.querySelectorAll('input, select')) control.value = '';
     update(0);
     searchControl.querySelector('input').focus();
   };
@@ -759,8 +760,10 @@ async function favoriteView(ctx) {
   sortSelect.value = ctx.state.favoriteSort || '';
   const searchControl = search('搜索', ctx.state.query || '', (value) => { ctx.state.query = value; ctx.state.favoritePage = 0; selection.clear(); update(0); });
   const favFilterStatus = filterStatus(clearFilters);
-  const toolbar = h('div', { className: 'toolbar' }, searchControl,
-    actions(filter('group', '分组', groups), filter('tag', '标签', tags), h('label', {}, '排序', sortSelect), favFilterStatus.node));
+  const favRibbon = h('div', { className: 'stage-control-ribbon' },
+    searchControl,
+    actions(filter('group', '分组', groups), filter('tag', '标签', tags), h('label', {}, '排序', sortSelect), favFilterStatus.node),
+  );
   update(ctx.state.favoritePage || 0);
   const clear = () => ctx.prompt({
     title: '清空图标缓存',
@@ -777,37 +780,183 @@ async function favoriteView(ctx) {
   const syncLabel = syncStatus?.enabled
     ? (syncStatus.mode === 'interval' ? `自动同步（${syncStatus.intervalMinutes}m）` : '自动同步（实时）')
     : '自动同步';
+  const syncBtn = h('button', {
+    type: 'button',
+    className: syncStatus?.enabled ? 'is-sync-active' : '',
+    onClick: () => { void favoriteSyncDialog(ctx); },
+  }, syncStatus?.enabled && h('span', { className: 'btn-live-dot', 'aria-hidden': 'true' }), syncLabel);
   return {
     actions: [
-      button('清空图标缓存', clear),
-      button(syncLabel, () => { void favoriteSyncDialog(ctx); }),
+      button('清空图标缓存', clear, 'subtle-action-btn'),
+      syncBtn,
       button('导入', () => importFavoritesDialog(ctx)),
       button('新增收藏', add, 'primary'),
     ],
-    sections: [panel('网页收藏', h('div', { className: 'list-stack' }, toolbar, content))],
+    sections: [favRibbon, panel('', h('div', { className: 'list-stack' }, content), null, { ariaLabel: '网页收藏' })],
   };
+}
+
+function renderJSONHighlighted(raw) {
+  const frag = document.createDocumentFragment();
+  const str = String(raw || '');
+  const tokenRE = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\],:]/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = tokenRE.exec(str)) !== null) {
+    if (match.index > lastIdx) {
+      frag.append(document.createTextNode(str.slice(lastIdx, match.index)));
+    }
+    const [full, quoted, colon, boolNull] = match;
+    if (quoted) {
+      if (colon) {
+        frag.append(h('span', { className: 'json-key' }, quoted));
+        frag.append(h('span', { className: 'json-punct' }, colon));
+      } else {
+        frag.append(h('span', { className: 'json-str' }, quoted));
+      }
+    } else if (boolNull) {
+      frag.append(h('span', { className: 'json-bool' }, full));
+    } else if (/^[{}\[\],:]$/.test(full)) {
+      frag.append(h('span', { className: 'json-punct' }, full));
+    } else {
+      frag.append(h('span', { className: 'json-num' }, full));
+    }
+    lastIdx = match.index + full.length;
+  }
+  if (lastIdx < str.length) {
+    frag.append(document.createTextNode(str.slice(lastIdx)));
+  }
+  return frag;
+}
+
+function buildMcpTopologyCard(items, ctx) {
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('class', 'mcp-topo-svg');
+
+  const navigate = (page) => window.dispatchEvent(new CustomEvent('envdock:navigate', { detail: { page } }));
+  const firstId = items[0]?.id;
+
+  const wrap = h('div', { className: 'mcp-topo-stage' },
+    h('div', { className: 'mcp-topo-wrap' },
+      svg,
+      h('div', { className: 'mcp-topo-col-title', style: 'grid-column:1;grid-row:1' }, '本地数据源'),
+      h('div', { className: 'mcp-topo-col-title', style: 'grid-column:2;grid-row:1' }, '安全通信桥'),
+      h('div', { className: 'mcp-topo-col-title', style: 'grid-column:3;grid-row:1' }, '受信任 AI 客户端'),
+      h('div', { className: 'mcp-topo-col', style: 'grid-column:1;grid-row:2' },
+        h('button', { type: 'button', className: 'mcp-node', 'data-node': 'n-cfg', 'data-accent': 'blue', onClick: () => navigate('config') },
+          h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('shield', 15)),
+          h('div', { className: 'mcp-node-copy' }, h('strong', {}, '环境配置与加密凭据'), h('span', {}, 'DPAPI 保护 · 独立 AI 隔离')),
+        ),
+        h('button', { type: 'button', className: 'mcp-node', 'data-node': 'n-mw', 'data-accent': 'cyan', onClick: () => navigate('middleware') },
+          h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('db', 15)),
+          h('div', { className: 'mcp-node-copy' }, h('strong', {}, '本地中间件与环境变量'), h('span', {}, '按需探活与受控读写')),
+        ),
+      ),
+      h('div', { className: 'mcp-topo-col', style: 'grid-column:2;grid-row:2' },
+        h('div', { className: 'mcp-node is-hub is-no-left-bar', 'data-node': 'n-hub', 'data-accent': 'purple' },
+          h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('sparkles', 15)),
+          h('div', { className: 'mcp-node-copy' }, h('strong', {}, 'EnvDock MCP 命名管道'), h('span', {}, '仅限本机进程 · 全程审计记录')),
+        ),
+      ),
+      h('div', { className: 'mcp-topo-col', style: 'grid-column:3;grid-row:2' },
+        h('button', {
+          type: 'button',
+          className: 'mcp-node is-no-left-bar',
+          'data-node': 'n-ai',
+          'data-accent': 'emerald',
+          onClick: () => firstId && ctx.run(() => ctx.call('mcp.copy', { id: firstId }), { success: 'MCP 配置已复制到剪贴板。' }),
+        },
+          h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('terminal', 15)),
+          h('div', { className: 'mcp-node-copy' }, h('strong', {}, 'Claude · Codex · Antigravity'), h('span', {}, '点击一键复制 Stdio 接入配置')),
+          h('span', { className: 'mcp-node-tail', 'aria-hidden': 'true' }, iconGlyph('copy', 14)),
+        ),
+      ),
+    ),
+    h('div', { className: 'mcp-topo-foot' },
+      h('div', { className: 'mcp-topo-legend' },
+        h('span', { className: 'mcp-leg-item' }, h('span', { className: 'mcp-leg-line', style: 'background:#60a5fa' }), '配置与凭据'),
+        h('span', { className: 'mcp-leg-item' }, h('span', { className: 'mcp-leg-line', style: 'background:#c084fc' }), '中间件与变量'),
+        h('span', { className: 'mcp-leg-item' }, h('span', { className: 'mcp-leg-line', style: 'background:#34d399' }), 'Stdio 通道'),
+      ),
+      h('span', { className: 'mono' }, '本地命名管道 · 零网络端口暴露'),
+    ),
+  );
+
+  const drawEdges = () => {
+    const inner = wrap.querySelector('.mcp-topo-wrap');
+    if (!inner || !inner.isConnected) return;
+    const wr = inner.getBoundingClientRect();
+    if (!wr.width || !wr.height) return;
+    svg.setAttribute('viewBox', `0 0 ${wr.width} ${wr.height}`);
+    svg.replaceChildren();
+    const pt = (key, side, yBias = 0.5) => {
+      const el = inner.querySelector(`[data-node="${key}"]`);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: (side === 'right' ? r.right : r.left) - wr.left, y: (r.top + r.height * yBias) - wr.top };
+    };
+    const links = [
+      { from: 'n-cfg', to: 'n-hub', color: '#60a5fa', fy: 0.5, ty: 0.36 },
+      { from: 'n-mw', to: 'n-hub', color: '#c084fc', fy: 0.5, ty: 0.64 },
+      { from: 'n-hub', to: 'n-ai', color: '#34d399', fy: 0.5, ty: 0.5 },
+    ];
+    for (const lk of links) {
+      const p1 = pt(lk.from, 'right', lk.fy);
+      const p2 = pt(lk.to, 'left', lk.ty);
+      if (!p1 || !p2) continue;
+      const dx = Math.max(24, (p2.x - p1.x) * 0.5);
+      const d = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
+      const glow = document.createElementNS(svgNS, 'path');
+      glow.setAttribute('d', d); glow.setAttribute('fill', 'none');
+      glow.setAttribute('stroke', lk.color); glow.setAttribute('stroke-width', '5'); glow.setAttribute('stroke-opacity', '0.2');
+      svg.append(glow);
+      const line = document.createElementNS(svgNS, 'path');
+      line.setAttribute('d', d); line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', lk.color); line.setAttribute('stroke-width', '2');
+      svg.append(line);
+      for (const p of [p1, p2]) {
+        const dot = document.createElementNS(svgNS, 'circle');
+        dot.setAttribute('cx', String(p.x)); dot.setAttribute('cy', String(p.y));
+        dot.setAttribute('r', '3.5'); dot.setAttribute('fill', lk.color);
+        dot.setAttribute('stroke', '#14111f'); dot.setAttribute('stroke-width', '1.5');
+        svg.append(dot);
+      }
+    }
+  };
+  requestAnimationFrame(() => requestAnimationFrame(drawEdges));
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(drawEdges);
+    ro.observe(wrap);
+  }
+  return wrap;
 }
 
 async function mcpView(ctx) {
   const items = await ctx.list('mcp.list');
-  const cards = items.map((item) => h('article', { className: 'feature-card' },
+  const cards = items.map((item) => h('article', { className: 'feature-card', 'data-accent': 'purple' },
     h('div', { className: 'feature-card-head' },
-      h('div', {},
-        h('h3', {}, item.name),
-        h('p', { className: 'muted' }, item.description || '通过本地命名管道与已提权工作台通信。'),
+      h('div', { className: 'feature-card-title-group' },
+        h('div', { className: 'feature-card-title-row' },
+          h('h3', {}, item.name),
+          h('span', { className: 'audit-badge audit-badge-ok' }, '本地服务就绪'),
+        ),
+        h('p', { className: 'muted' }, '通过本地命名管道与工作台安全通信，退出托盘后连接自动关闭。'),
       ),
       h('div', { className: 'actions' },
-        h('span', { className: 'audit-badge audit-badge-ok' }, '本地服务就绪'),
         button('复制 MCP 配置', () => ctx.run(() => ctx.call('mcp.copy', { id: item.id }), { success: 'MCP 配置已复制到剪贴板。' }), 'primary'),
       ),
     ),
-    item.snippet && h('pre', { className: 'mcp-snippet' }, item.snippet),
-    h('small', { className: 'muted' }, '仅粘贴到受信任的本机 AI 客户端（如 Claude Code、Codex、Antigravity 等）；工作台退出托盘后连接自动关闭。'),
+    item.snippet && h('pre', { className: 'mcp-snippet' }, renderJSONHighlighted(item.snippet)),
+    h('small', { className: 'muted' }, '粘贴到 Claude Code、Codex、Antigravity、Cursor 等受信任的本机 AI 客户端配置文件中即可使用。'),
   ));
   return {
-    sections: [panel('客户端接入', cards.length
-      ? h('div', { className: 'mcp-card-grid' }, cards)
-      : empty('没有可用的 MCP 配置', '本地应用提供配置后，可复制到受信任的本机客户端。'))],
+    sections: [
+      buildMcpTopologyCard(items, ctx),
+      cards.length
+        ? h('div', { className: 'mcp-card-grid is-standalone' }, cards)
+        : panel('', empty('没有可用的 MCP 配置', '本地应用提供配置后，可复制到受信任的本机客户端。'), null, { ariaLabel: '客户端接入' }),
+    ],
   };
 }
 
@@ -890,9 +1039,9 @@ function auditCallerMeta(item) {
   };
 }
 
-function formatDetails(details) {
-  if (!details) return '';
-  if (typeof details === 'string') return details;
+function formatDetailSegments(details) {
+  if (!details) return [];
+  if (typeof details === 'string') return [details];
   const parts = [];
   if (details.reason) parts.push(`原因：${details.reason}`);
   if (details.operation) parts.push(details.operation === 'start' ? '动作：启动' : details.operation === 'stop' ? '动作：停止' : `动作：${details.operation}`);
@@ -919,7 +1068,11 @@ function formatDetails(details) {
   for (const [k, v] of Object.entries(details)) {
     if (!known.has(k) && v != null && v !== '') parts.push(`${k}：${v}`);
   }
-  return parts.join(' · ');
+  return parts;
+}
+
+function formatDetails(details) {
+  return formatDetailSegments(details).join(' · ');
 }
 
 const auditTimeFull = (value) => {
@@ -957,6 +1110,7 @@ async function auditView(ctx) {
     ctx.state.auditOffset = 0;
     return auditView(ctx);
   }
+  if (!ctx.state.sort) ctx.state.sort = { key: 'time', direction: 'desc' };
   const content = h('div', { className: 'list-stack audit-table' });
   const columns = [{ label: '时间', key: 'time' }, { label: '调用方', key: 'caller' }, { label: '操作', key: 'action' },
     { label: '涉及对象', key: 'target' }, { label: '结果', key: 'result' }, { label: '详情', key: 'details' }];
@@ -994,13 +1148,17 @@ async function auditView(ctx) {
               callerMeta.secondary && h('span', { className: 'audit-caller-sub' }, callerMeta.secondary.replace(/\s*→\s*/g, ' › ')),
             );
         const actionCell = h('div', { className: 'audit-action-cell', title: item.action },
-          h('small', { className: 'tag' }, meta.categoryLabel),
+          h('small', { className: 'tag', 'data-cat': meta.category || 'other' }, meta.categoryLabel),
           h('span', { className: 'audit-action-label' }, meta.label),
         );
         const targetCell = h('span', { className: targetLabel === '—' || targetLabel === '全部' ? 'muted' : 'audit-target-text', title: item.target || targetLabel }, targetLabel);
         const resultCell = h('span', { className: `audit-badge audit-badge-${resMeta.state}` }, resMeta.label);
-        const detailText = formatDetails(item.details) || '—';
-        return { key: item.id, label: meta.label, cells: [timeCell, callerCell, actionCell, targetCell, resultCell, h('span', { className: 'audit-detail-text' }, detailText)] };
+        const detailSegs = formatDetailSegments(item.details);
+        const detailCell = detailSegs.length
+          ? h('div', { className: 'audit-detail-list', title: detailSegs.join(' · ') },
+              detailSegs.map((seg) => h('span', { className: 'audit-detail-seg' }, seg)))
+          : h('span', { className: 'audit-detail-text' }, '—');
+        return { key: item.id, label: meta.label, cells: [timeCell, callerCell, actionCell, targetCell, resultCell, detailCell] };
       }),
     }) : empty(query.trim() || category || resultFilter || hideReadOnly ? '没有匹配的记录' : '没有审计记录',
       query.trim() || category || resultFilter || hideReadOnly ? '尝试放宽搜索词或筛选条件。' : 'AI 客户端通过 MCP 调用 EnvDock 时，操作记录会自动显示在这里。'));
@@ -1011,11 +1169,12 @@ async function auditView(ctx) {
   const resSelect = h('select', { 'aria-label': '执行结果', onChange: (e) => { ctx.state.auditResult = e.target.value; ctx.state.auditOffset = 0; void ctx.reload(); } },
     [['', '全部结果'], ['ok', '仅成功'], ['err', '仅失败/部分失败']].map(([v, l]) => h('option', { value: v }, l)));
   resSelect.value = resultFilter;
-  const hideReadOnlyBox = h('input', {
-    type: 'checkbox',
-    checked: hideReadOnly,
-    onChange: (e) => { ctx.state.auditHideReadOnly = e.target.checked; ctx.state.auditOffset = 0; void ctx.reload(); },
-  });
+  const hideReadOnlyBtn = h('button', {
+    type: 'button',
+    className: `audit-toggle-pill${hideReadOnly ? ' is-active' : ''}`,
+    'aria-pressed': String(hideReadOnly),
+    onClick: () => { ctx.state.auditHideReadOnly = !hideReadOnly; ctx.state.auditOffset = 0; void ctx.reload(); },
+  }, h('span', { className: 'ef-dot', 'aria-hidden': 'true' }), '隐藏只读查询');
   update();
   const totalPages = Math.max(1, Math.ceil(total / AUDIT_LIMIT));
   const currentPage = Math.floor(offset / AUDIT_LIMIT) + 1;
@@ -1034,20 +1193,26 @@ async function auditView(ctx) {
       await ctx.call('audit.clear');
       ctx.state.auditOffset = 0;
     }, { reload: true, success: '审计日志已清空。' }),
-  }), 'danger');
+  }), 'danger danger-soft-btn');
   clear.disabled = total === 0 && offset === 0 && !category && !resultFilter && !hideReadOnly;
   const exportAll = button('导出全部日志', () => ctx.run(() => ctx.call('audit.export'), { success: '审计日志已导出。' }));
   exportAll.title = '导出全部保留的日志，不受当前页或筛选条件限制。';
+  const auditSearch = search('搜索调用进程、操作、对象或详情', ctx.state.query || '', (value) => { ctx.state.query = value; update(); });
+  auditSearch.classList.add('search-wide');
+  const auditRibbon = h('div', { className: 'stage-control-ribbon' },
+    auditSearch,
+    actions(
+      hideReadOnlyBtn,
+      h('label', {}, '分类', catSelect),
+      h('label', {}, '结果', resSelect),
+    ),
+  );
+  const auditFooter = h('footer', { className: 'panel-footer' },
+    h('small', { className: 'mono' }, totalPages > 1 ? `第 ${currentPage} / ${totalPages} 页 · 共 ${total} 条记录` : `共 ${total} 条记录`),
+    totalPages > 1 ? actions(previous, next) : null,
+  );
   return { actions: [exportAll, clear],
-    sections: [panel('MCP 调用记录', h('div', { className: 'list-stack' },
-      h('div', { className: 'toolbar' },
-        search('搜索调用进程、操作、对象或详情', ctx.state.query || '', (value) => { ctx.state.query = value; update(); }),
-        actions(
-          h('label', { className: 'audit-toggle' }, hideReadOnlyBox, '隐藏只读查询'),
-          h('label', {}, '分类', catSelect),
-          h('label', {}, '结果', resSelect),
-        )),
-      content, h('footer', { className: 'panel-footer' }, h('small', {}, `第 ${currentPage} / ${totalPages} 页，共 ${total} 条`), actions(previous, next))))] };
+    sections: [auditRibbon, panel('', h('div', { className: 'list-stack' }, content, auditFooter), null, { ariaLabel: 'MCP 调用记录' })] };
 }
 
 function formatImportSummary(result) {
@@ -1062,7 +1227,13 @@ function formatImportSummary(result) {
   return `备份已导入：${parts.join('，')}。`;
 }
 
-function backupView(ctx) {
+async function backupView(ctx) {
+  const [configs, middlewares, scenes, favorites] = await Promise.all([
+    ctx.list('config.list').catch(() => []),
+    ctx.list('middleware.list').catch(() => []),
+    ctx.list('scene.list').catch(() => []),
+    ctx.list('favorite.list').catch(() => []),
+  ]);
   const open = (operation) => {
     const exporting = operation === 'export';
     const label = exporting ? '导出备份' : '导入备份';
@@ -1108,17 +1279,42 @@ function backupView(ctx) {
       }, { success: exporting ? '备份已导出。' : formatImportSummary }),
     });
   };
+  const summaryGrid = h('section', { className: 'status-grid', 'aria-label': '本机数据概览' },
+    h('div', { className: 'metric metric-tone-accent' }, h('span', { className: 'metric-label' }, '环境配置'), h('strong', { className: 'metric-value' }, configs.length), h('span', { className: 'metric-detail' }, '含加密凭据与字段')),
+    h('div', { className: 'metric metric-tone-ready' }, h('span', { className: 'metric-label' }, '已登记中间件'), h('strong', { className: 'metric-value' }, middlewares.length), h('span', { className: 'metric-detail' }, '服务与进程配置')),
+    h('div', { className: 'metric metric-tone-violet' }, h('span', { className: 'metric-label' }, '组合场景'), h('strong', { className: 'metric-value' }, scenes.length), h('span', { className: 'metric-detail' }, '一键启停分组')),
+    h('div', { className: 'metric metric-tone-cyan' }, h('span', { className: 'metric-label' }, '网页收藏'), h('strong', { className: 'metric-value' }, favorites.length), h('span', { className: 'metric-detail' }, '书签与标签分类')),
+  );
   return {
-    sections: [panel('迁移与恢复', h('div', { className: 'backup-card-grid' },
-      h('article', { className: 'feature-card' },
-        h('div', { className: 'feature-card-head' }, h('h3', {}, '导出加密备份'), h('small', { className: 'tag' }, '离线文件')),
-        h('p', { className: 'muted' }, '将环境配置（含加密凭据）、已登记中间件、场景、网页收藏及桌面外观设置打包为密码保护的 `.envdock` 文件，不上传云端。'),
-        h('div', { className: 'actions' }, button('导出备份', () => open('export'), 'primary')),
+    sections: [summaryGrid, panel('迁移与恢复', h('div', { className: 'backup-stage-body' },
+      h('div', { className: 'backup-card-grid' },
+        h('article', { className: 'feature-card', 'data-accent': 'purple' },
+          h('div', { className: 'feature-card-head' },
+            h('div', { className: 'feature-card-id' },
+              h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('shield', 16)),
+              h('div', {}, h('h3', {}, '导出加密备份'), h('small', { className: 'muted' }, '完整打包本地工作台数据')),
+            ),
+            h('small', { className: 'tag' }, '离线加密'),
+          ),
+          h('p', { className: 'muted' }, '将环境配置（含加密凭据）、已登记中间件、场景、网页收藏及桌面外观设置打包为密码保护的 ', h('code', { className: 'inline-pill-code' }, '.envdock'), ' 文件，不上传云端。'),
+          h('div', { className: 'actions' }, button('导出备份', () => open('export'), 'primary')),
+        ),
+        h('article', { className: 'feature-card', 'data-accent': 'cyan' },
+          h('div', { className: 'feature-card-head' },
+            h('div', { className: 'feature-card-id' },
+              h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('refresh', 16)),
+              h('div', {}, h('h3', {}, '从备份恢复'), h('small', { className: 'muted' }, '跨设备迁移或灾备回滚')),
+            ),
+            h('small', { className: 'tag', 'data-cat': 'env' }, '原子事务'),
+          ),
+          h('p', { className: 'muted' }, '支持「跳过已存在」「覆盖已存在」「遇冲突中止」三种重复记录策略；如校验或写入出错，整批事务自动回滚。'),
+          h('div', { className: 'actions' }, button('导入备份', () => open('import'))),
+        ),
       ),
-      h('article', { className: 'feature-card' },
-        h('div', { className: 'feature-card-head' }, h('h3', {}, '从备份恢复'), h('small', { className: 'tag' }, '原子事务')),
-        h('p', { className: 'muted' }, '支持「跳过已存在」「覆盖已存在」「遇冲突中止」三种重复记录策略；如校验或写入出错，整批事务自动回滚。'),
-        h('div', { className: 'actions' }, button('导入备份', () => open('import'))),
+      h('div', { className: 'backup-trust-strip' },
+        h('div', { className: 'trust-item' }, h('strong', {}, 'AES-256-GCM 端到端加密'), h('span', {}, '密文与完整性标签校验，篡改即拒绝恢复')),
+        h('div', { className: 'trust-item' }, h('strong', {}, '原子级事务写入'), h('span', {}, '任一记录冲突或失败自动回滚，零脏数据')),
+        h('div', { className: 'trust-item' }, h('strong', {}, '100% 本地离线'), h('span', {}, '备份文件仅保存至您指定的本机路径')),
       ),
     ))],
   };
@@ -1151,10 +1347,10 @@ const themeGroups = [
   {
     label: '深色主题',
     items: [
-      ['dark', '极夜深色'],
+      ['dark', '极夜星云'],
       ['midnight', '午夜蓝'],
       ['forest', '松林绿'],
-      ['violet', '暮紫'],
+      ['violet', '暮紫星云'],
       ['obsidian', '黑曜石'],
       ['nord', '北欧冰蓝'],
       ['tokyo', '东京夜色'],
@@ -1168,14 +1364,25 @@ const themes = themeGroups.flatMap((group) => group.items);
 const themeId = (value) => themes.some(([id]) => id === value) ? value : 'system';
 const glassLevel = (value) => Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
 
+const lightThemeSet = new Set(['light', 'sand', 'mint', 'sakura', 'slate', 'lavender']);
+let lastSyncedTitlebarTheme = '';
+
 function applyPalette({ theme, glass, glassTransparency = glass }) {
   const root = document.documentElement;
+  const resolved = themeId(theme);
   const transparency = glassLevel(glassTransparency);
   const blur = glassLevel(glass);
-  root.dataset.theme = themeId(theme);
-  root.dataset.glass = transparency > 0 ? 'on' : 'off';
-  root.style.setProperty('--glass-mix', `${transparency}%`);
+  const isLight = lightThemeSet.has(resolved)
+    || (resolved === 'system' && window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
+  const effectiveMix = isLight ? Math.min(18, Math.round(transparency * 0.45)) : transparency;
+  root.dataset.theme = resolved;
+  root.dataset.glass = effectiveMix > 0 ? 'on' : 'off';
+  root.style.setProperty('--glass-mix', `${effectiveMix}%`);
   root.style.setProperty('--glass-filter', blur ? `blur(${blur * .24}px)` : 'none');
+  if (resolved !== lastSyncedTitlebarTheme && typeof window !== 'undefined' && typeof window.envdockCall === 'function') {
+    lastSyncedTitlebarTheme = resolved;
+    void window.envdockCall('settings.previewTheme', { theme: resolved }).catch(() => {});
+  }
 }
 
 export function applyAppearance(settings) {
@@ -1200,27 +1407,44 @@ function glassSlider(name, label, value) {
   const intensity = glassLevel(value);
   const id = `${name}-slider`;
   const output = h('output', { className: 'glass-value', for: id }, `${intensity}%`);
-  const slider = h('input', { type: 'range', name, id, min: 0, max: 100, step: 1, value: intensity,
-    'aria-valuetext': `${intensity}%`, onInput: ({ target }) => {
+  const slider = h('input', {
+    type: 'range', name, id, min: 0, max: 100, step: 1, value: intensity,
+    style: `--pct: ${intensity}%`,
+    'aria-valuetext': `${intensity}%`,
+    onInput: ({ target }) => {
       output.value = `${target.value}%`;
+      target.style.setProperty('--pct', `${target.value}%`);
       target.setAttribute('aria-valuetext', output.value);
-    } });
-  return h('div', { className: 'glass-setting' }, h('label', { htmlFor: id }, label),
-    h('div', { className: 'glass-slider' }, slider, output));
+    },
+  });
+  return h('div', { className: 'glass-setting' },
+    h('div', { className: 'glass-slider-head' }, h('label', { htmlFor: id }, label), output),
+    h('div', { className: 'glass-slider' }, slider));
 }
 
 function paletteFields(settings) {
   const selected = themeId(settings.theme);
-  const themeOptions = h('fieldset', { className: 'theme-options full' }, h('legend', {}, '主题（共 17 套，实时预览）'),
-    themeGroups.map((group) => h('div', { className: 'theme-group' },
+  const systemGroup = themeGroups[0];
+  const colorGroups = themeGroups.slice(1);
+  const makeOption = ([id, label]) => h('label', { className: 'theme-option' },
+    h('input', { type: 'radio', name: 'theme', value: id, checked: id === selected }),
+    h('span', { className: 'theme-swatch', 'data-theme': id, 'aria-hidden': 'true' }),
+    h('span', { className: 'theme-option-label' }, label));
+
+  const themeOptions = h('div', { className: 'settings-subblock theme-options full', role: 'radiogroup', 'aria-label': '主题配色' },
+    h('div', { className: 'settings-subhead theme-head-row' },
+      h('span', { style: 'display:inline-flex;align-items:baseline;gap:.6rem' }, '主题配色', h('small', { className: 'muted' }, '共 16 套精选配色 · 点击实时预览')),
+      h('div', { className: 'theme-auto-slot' }, ...systemGroup.items.map(makeOption)),
+    ),
+    colorGroups.map((group) => h('div', { className: 'theme-group' },
       h('span', { className: 'theme-group-title' }, group.label),
-      h('div', { className: 'theme-group-grid' }, group.items.map(([id, label]) =>
-        h('label', { className: 'theme-option' }, h('input', { type: 'radio', name: 'theme', value: id, checked: id === selected }),
-          h('span', { className: 'theme-swatch', 'data-theme': id, 'aria-hidden': 'true' }), label))),
+      h('div', { className: `theme-group-grid ${group.items.length === 6 ? 'cols-6' : 'cols-5'}` }, group.items.map(makeOption)),
     )));
-  return [themeOptions, h('fieldset', { className: 'glass-options' }, h('legend', {}, '侧栏毛玻璃'),
-    glassSlider('glassTransparency', '透明度', settings.glassTransparency ?? settings.glass),
-    glassSlider('glass', '模糊强度', settings.glass))];
+  return [themeOptions, h('div', { className: 'settings-subblock glass-options full' },
+    h('div', { className: 'settings-subhead' }, '侧栏毛玻璃', h('small', { className: 'muted' }, '调节窗口透明材质与背景模糊')),
+    h('div', { className: 'glass-options-grid' },
+      glassSlider('glassTransparency', '透明度', settings.glassTransparency ?? settings.glass),
+      glassSlider('glass', '模糊强度', settings.glass)))];
 }
 
 const CODE_PUNCTUATION = {
@@ -1306,9 +1530,11 @@ function hotkeyRecorderSlot(name, initialValue, {
     lastCtrlUpAt = 0;
   };
 
+  let clearBtn = null;
   const setValue = (val, message = '', isError = false) => {
     hiddenInput.value = val;
     display.textContent = formatHotkeyDisplay(val, emptyText);
+    if (clearBtn) clearBtn.disabled = !String(val || '').trim();
     if (onStatus) onStatus(message, isError);
     hiddenInput.dispatchEvent(new Event('change', { bubbles: true }));
   };
@@ -1425,20 +1651,25 @@ function hotkeyRecorderSlot(name, initialValue, {
     },
   }, display, tip);
 
+  clearBtn = button(emptyText === '未设置' ? '清空' : '禁用', () => { stopRecording(); setValue('', `已清空${slotLabel || '快捷键'}，点击「保存设置」生效。`); });
+  clearBtn.disabled = !String(initialValue || '').trim();
+
   return h('div', { className: 'hotkey-recorder-row' },
     hiddenInput,
     slotLabel ? h('span', { className: 'hotkey-slot-label muted' }, slotLabel) : null,
     recorder,
-    defaultValue ? button('恢复默认', () => {
-      stopRecording();
-      const conflict = checkConflict(defaultValue);
-      if (conflict) {
-        if (onStatus) onStatus(`不能与${conflict.label}（${conflict.display}）重复，请先修改另一组快捷键。`, true);
-        return;
-      }
-      setValue(defaultValue, `已恢复默认 ${formatHotkeyDisplay(defaultValue)}，点击「保存设置」生效。`);
-    }) : null,
-    button(emptyText === '未设置' ? '清空' : '禁用', () => { stopRecording(); setValue('', `已清空${slotLabel || '快捷键'}，点击「保存设置」生效。`); }),
+    h('div', { className: 'hotkey-slot-actions' },
+      defaultValue ? button('恢复默认', () => {
+        stopRecording();
+        const conflict = checkConflict(defaultValue);
+        if (conflict) {
+          if (onStatus) onStatus(`不能与${conflict.label}（${conflict.display}）重复，请先修改另一组快捷键。`, true);
+          return;
+        }
+        setValue(defaultValue, `已恢复默认 ${formatHotkeyDisplay(defaultValue)}，点击「保存设置」生效。`);
+      }) : null,
+      clearBtn,
+    ),
   );
 }
 
@@ -1480,7 +1711,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
   const isMac = isMacPlatform(runtime?.platform);
   const engineName = isMac ? 'Spotlight' : 'Everything';
   const numbers = (key, label, min, max, step = 1, help) => field(key, label, {
-    type: 'number', required: true, min, max, step, value: settings[key], help,
+    type: 'number', min, max, step, value: settings[key], help,
   });
   const fontChoices = fonts.some(([key]) => key === settings.font) || !settings.font ? fonts : [...fonts, [settings.font, settings.font]];
   const group = (title, ...fields) => panel(title, h('div', { className: 'section-body setting-grid' }, fields));
@@ -1603,8 +1834,12 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     );
   };
 
-  return [group('外观', ...paletteFields(settings), field('font', '字体', { choices: fontChoices, value: settings.font || 'system' }),
-    numbers('fontSize', '字号（px）', 11, 28), numbers('lineHeight', '行高', 1.1, 2.2, 'any')),
+  return [group('外观', ...paletteFields(settings),
+    h('div', { className: 'settings-typo-row full' },
+      field('font', '字体', { choices: fontChoices, value: settings.font || 'system' }),
+      numbers('fontSize', '字号（px）', 11, 28),
+      numbers('lineHeight', '行高', 1.1, 2.2, 'any'),
+    )),
   group('启动与托盘',
     h('div', { className: 'settings-toggles full' },
       toggleRow('autostart', '开机启动', isMac ? '登录 macOS 后自动打开 EnvDock（LaunchAgents）。' : '登录 Windows 后自动打开 EnvDock。', settings.autostart),
@@ -1660,13 +1895,18 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       !isMac && toggleRow('quickSwitchEnabled', '打开/保存对话框快速跳转（Ctrl+G）', '在系统文件对话框按 Ctrl+G 选择跳转目录，Ctrl+Shift+G 直跳最近资源管理器。', settings.quickSwitchEnabled !== false),
       toggleRow('fileSearchExcludeNoise', '自动排除系统缓存与依赖目录', isMac ? '默认过滤 Library/Caches、.Trash、node_modules、.git 对象等噪声路径。' : '默认过滤 WinSxS、Temp、回收站、node_modules、.git 对象等噪声路径。', settings.fileSearchExcludeNoise !== false),
     ),
-    !isMac && field('everythingInstance', 'Everything 实例名（可选）', {
-      value: settings.everythingInstance || '',
-      placeholder: '留空自动识别 1.4 / 1.5a',
-    }),
-    h('div', { className: 'field field-wide' },
-      h('label', {}, '索引与连接状态'),
-      h('div', { className: 'actions' }, appCountSpan, refreshAppsBtn, evBadge, !isMac && evActionBtn, detectEvBtn),
+    h('div', { className: 'settings-ev-row full' },
+      !isMac && field('everythingInstance', 'Everything 实例名（可选）', {
+        value: settings.everythingInstance || '',
+        placeholder: '留空自动识别 1.4 / 1.5a',
+      }),
+      h('div', { className: 'field' },
+        h('label', {}, '索引与连接状态'),
+        h('div', { className: 'actions settings-index-status' },
+          h('span', { className: 'settings-status-pair' }, appCountSpan, refreshAppsBtn),
+          h('span', { className: 'settings-status-pair' }, evBadge, !isMac && evActionBtn, detectEvBtn),
+        ),
+      ),
     ),
     dirRuleField('fileSearchPriorityDirs', '优先目录（搜索与快速跳转优先展示）', settings.fileSearchPriorityDirs, { allowRestoreDefaults: true }),
     dirRuleField('fileSearchExcludeDirs', '自定义排除目录', settings.fileSearchExcludeDirs)),
@@ -1727,6 +1967,7 @@ async function settingsView(ctx) {
     });
     saveBar.classList.toggle('is-dirty', dirty);
     discardBtn.hidden = !dirty;
+    submitBtn.disabled = !dirty;
     statusText.textContent = dirty ? '有未保存的设置修改，切离本页前请记得保存' : '所有设置均已保存';
   };
   const preview = () => {
@@ -1779,7 +2020,7 @@ async function aboutView(ctx) {
 
   const platLabel = state.platform === 'darwin' ? 'macOS' : (state.platform || 'windows');
   const versionPills = [
-    h('span', { className: 'about-pill mono' }, `v${state.currentVersion || '0.4.0'}`),
+    h('span', { className: 'about-pill is-version mono' }, `v${state.currentVersion || '0.4.0'}`),
     h('span', { className: 'about-pill mono' }, `${platLabel}/${state.arch || 'amd64'}`),
     h('span', { className: 'about-pill' }, `${state.license || 'MIT'} 开源协议`),
   ];
@@ -1791,21 +2032,25 @@ async function aboutView(ctx) {
     void ctx.run(() => ctx.call('update.openURL', { target }));
   };
 
-  const heroPanel = panel('软件信息', h('div', { className: 'section-body about-hero' },
-    h('div', { className: 'about-brand' },
-      h('img', { src: './envdock.svg', width: 52, height: 52, alt: '' }),
-      h('div', { className: 'about-brand-copy' },
-        h('h3', {}, '环境坞 · EnvDock'),
-        h('p', { className: 'muted' }, '面向本地开发与 AI 协作的开源跨平台工作台'),
-        h('div', { className: 'about-pills' }, versionPills),
+  const heroPanel = h('section', { className: 'panel about-hero-panel', 'aria-label': '软件信息' },
+    h('div', { className: 'section-body about-hero' },
+      h('div', { className: 'about-brand' },
+        h('div', { className: 'brand-mark about-brand-mark', 'aria-hidden': 'true' },
+          h('img', { src: './envdock.svg', width: 54, height: 54, alt: '' }),
+        ),
+        h('div', { className: 'about-brand-copy' },
+          h('h3', {}, '环境坞 · EnvDock'),
+          h('p', { className: 'muted' }, '面向本地开发与 AI 协作的开源跨平台工作台'),
+          h('div', { className: 'about-pills' }, versionPills),
+        ),
+      ),
+      h('div', { className: 'actions' },
+        button('GitHub 仓库', () => openGitHub('repo')),
+        button('发行版本', () => openGitHub('releases')),
+        button('反馈问题', () => openGitHub('issues')),
       ),
     ),
-    h('div', { className: 'actions' },
-      button('GitHub 仓库', () => openGitHub('repo')),
-      button('发行版本', () => openGitHub('releases')),
-      button('反馈问题', () => openGitHub('issues')),
-    ),
-  ));
+  );
 
   const statusBadge = h('span', { className: 'audit-badge' });
   const statusDetail = h('span', { className: 'muted' });
@@ -1981,6 +2226,8 @@ async function aboutView(ctx) {
 
     checkBtn.disabled = state.status === 'checking' || state.status === 'downloading' || state.status === 'installing';
     installBtn.disabled = state.status === 'installing';
+    const isPrimaryCheck = !state.hasUpdate && state.status !== 'downloaded' && state.status !== 'downloading' && state.status !== 'installing';
+    checkBtn.className = isPrimaryCheck ? 'primary' : '';
 
     const btns = [];
     if (state.status === 'downloading') {
@@ -1994,14 +2241,15 @@ async function aboutView(ctx) {
       btns.push(checkBtn, githubReleaseBtn);
     } else {
       btns.push(checkBtn);
-      if (state.releaseURL) btns.push(githubReleaseBtn);
     }
     actionRow.replaceChildren(...btns);
 
     if (state.releaseNotes) {
       const pubText = state.publishedAt ? `发布于 ${formatSyncTime(state.publishedAt)}` : '';
-      const heading = state.latestVersion ? `v${state.latestVersion} 更新内容` : '版本说明';
-      const mdBody = renderMarkdownDOM(state.releaseNotes, {
+      const heading = state.latestVersion ? `最新发行说明 · v${state.latestVersion}` : '版本说明';
+      const cleanedNotes = String(state.releaseNotes || '')
+        .replace(/^\uFEFF?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+/i, '');
+      const mdBody = renderMarkdownDOM(cleanedNotes, {
         onOpenURL: (url) => { void ctx.call('quick.openURL', { url }).catch(() => {}); },
       });
       notesPanel.replaceChildren(
@@ -2022,10 +2270,12 @@ async function aboutView(ctx) {
   if (state.status === 'downloading') schedulePoll();
 
   const updatePanel = panel('软件更新', h('div', { className: 'section-body update-card' },
-    h('div', { className: 'update-status-line' }, statusBadge, statusDetail),
+    h('div', { className: 'update-status-head' },
+      h('div', { className: 'update-status-line' }, statusBadge, statusDetail),
+      actionRow,
+    ),
     errorBox,
     progressWrap,
-    actionRow,
     autoToggle,
     notesPanel,
   ));

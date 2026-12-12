@@ -28,6 +28,7 @@ type Platform interface {
 	SetHotkeyRecording(bool)
 	QuickSearchHotkeyError() string
 	SetTrayBehavior(bool, bool)
+	SetWindowTheme(theme string)
 	SetShellAssistantOptions(quickSwitchEnabled, explorerTypeEnabled bool)
 	LastExplorerHWND() uintptr
 	ActiveDialogInfo() (winsys.FileDialogInfo, bool)
@@ -236,6 +237,15 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 			return nil, err
 		}
 		s.platform.SetHotkeyRecording(p.Active)
+		return done, nil
+	case "settings.previewTheme":
+		p, err := decode[struct {
+			Theme string `json:"theme"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		s.platform.SetWindowTheme(p.Theme)
 		return done, nil
 	case "settings.save":
 		return s.saveSettings(ctx, raw)

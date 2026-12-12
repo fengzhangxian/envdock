@@ -63,6 +63,14 @@ const mermaidModal = $('mermaid-modal');
 const toastEl = $('toast');
 
 const DEFAULT_PLACEHOLDER = '搜索应用、文件、配置或服务…';
+const CATEGORY_PLACEHOLDERS = {
+  app: '搜索本机应用…',
+  file: '搜索本机文件（支持拼音与 *.pdf 等语法）…',
+  config: '搜索环境配置…',
+  middleware: '搜索中间件与场景…',
+  env: '搜索环境变量…',
+  favorite: '搜索书签与网站收藏…',
+};
 
 const state = {
   mode: 'launcher', // 'launcher' | 'explorer-filter' | 'quick-switch' | 'dialog-dock'
@@ -309,11 +317,17 @@ function applyAppearance(settings) {
     'obsidian', 'nord', 'tokyo', 'rosepine', 'ember', 'ocean',
     'mint', 'sakura', 'slate', 'lavender',
   ];
-  root.dataset.theme = themes.includes(settings.theme) ? settings.theme : 'dark';
+  const resolvedTheme = themes.includes(settings.theme) ? settings.theme : 'dark';
+  root.dataset.theme = resolvedTheme;
+  const lightThemes = new Set(['light', 'sand', 'mint', 'sakura', 'slate', 'lavender']);
+  const isLight = lightThemes.has(resolvedTheme)
+    || (resolvedTheme === 'system' && window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
   const transparency = Number.isFinite(settings.glassTransparency)
     ? Math.min(100, Math.max(0, settings.glassTransparency))
     : Number.isFinite(settings.glass) ? Math.min(100, Math.max(0, settings.glass)) : 36;
-  const alpha = Math.max(0.36, Math.min(0.92, 0.88 - transparency * 0.005));
+  const alpha = isLight
+    ? Math.max(0.89, Math.min(0.97, 0.96 - transparency * 0.0018))
+    : Math.max(0.36, Math.min(0.92, 0.88 - transparency * 0.005));
   root.style.setProperty('--glass-alpha', alpha.toFixed(2));
   const font = settings.font;
   if (font === 'mono' || font === 'JetBrains Mono' || font === 'EnvDock Mono') {
@@ -392,8 +406,15 @@ const FILE_ICON_EXT_MAP = {
 
 const NATIVE_FILE_ICON_EXTS = new Set(['exe', 'lnk', 'ico', 'scr', 'appref-ms']);
 
+function isEmailLikeName(name) {
+  const s = String(name || '').trim();
+  const base = s.split(/[\\/]/).pop() || s;
+  return /^[^\s@\\/]+@[^\s@\\/]+\.[a-z]{2,}$/i.test(base);
+}
+
 function fileLowerExt(name) {
   const s = String(name || '');
+  if (isEmailLikeName(s)) return '';
   const dot = s.lastIndexOf('.');
   if (dot <= 0 || dot >= s.length - 1) return '';
   return s.slice(dot + 1).toLowerCase();
@@ -402,6 +423,7 @@ function fileLowerExt(name) {
 function classifyFileIcon(file) {
   if (!file) return 'file';
   if (file.isDir) return 'folder';
+  if (isEmailLikeName(file.name || file.path)) return 'text';
   const ext = fileLowerExt(file.name || file.path);
   if (ext && FILE_ICON_EXT_MAP[ext]) return FILE_ICON_EXT_MAP[ext];
   const base = String(file.name || '').toLowerCase();
@@ -677,26 +699,44 @@ function formatFileTime(unixSec) {
 }
 
 function fileExtensionLabel(name) {
+  if (isEmailLikeName(name)) return '';
   const idx = String(name || '').lastIndexOf('.');
   if (idx <= 0 || idx === name.length - 1) return '';
   const ext = name.slice(idx + 1).toUpperCase();
   return ext.length <= 8 ? ext : '';
 }
 
+function canonicalURLKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    const path = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol}//${u.host.toLowerCase()}${path}${u.search}`;
+  } catch {
+    return s.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
 function buildItems(snapshot) {
   const list = [];
   for (const app of snapshot.apps || []) {
+    const cleanLaunch = String(app.launch || '').toLowerCase().startsWith('shell:') ? 'Windows 应用' : app.launch;
     list.push({
       key: `app:${app.id}`,
       id: app.id,
       category: 'app',
       title: app.name,
-      subtitle: app.targetPath || (app.kind === 'store' ? 'Windows 应用' : app.launch),
+      subtitle: app.targetPath || (app.kind === 'store' ? 'Windows 应用' : cleanLaunch),
       extraFields: [app.keywords, app.targetPath, app.kind === 'store' ? '商店 应用 store' : '桌面 应用 app'].filter(Boolean),
       data: app,
     });
   }
+  const seenFavorites = new Set();
   for (const fav of snapshot.favorites || []) {
+    const favSig = `${String(fav.name || '').trim().toLowerCase()}|${canonicalURLKey(fav.url)}`;
+    if (seenFavorites.has(favSig)) continue;
+    seenFavorites.add(favSig);
     const { display } = siteHostInfo(fav.url);
     list.push({
       key: `favorite:${fav.id}`,
@@ -814,6 +854,12 @@ function currentUsageQuery() {
 
 function sortFileEntriesByUsage(entries, text) {
   if (entries.length <= 1) return entries;
+  if (text) {
+    return entries.slice().sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      return a._origIdx - b._origIdx;
+    });
+  }
   let anyUsed = false;
   for (let i = 0; i < entries.length; i++) {
     if (entries[i]._used) {
@@ -1085,6 +1131,7 @@ function shouldShowDropdown() {
   if (state.mode === 'dialog-dock') return false;
   if (state.actionTarget) return true;
   if (state.mode === 'explorer-filter' || state.mode === 'quick-switch') return true;
+  if (state.mode === 'launcher' && state.category !== 'all') return true;
   if (state.mode === 'launcher' && state.showRecentOnEmpty && !state.query.trim()) return true;
   return state.query.trim().length > 0 || Boolean(state.scopedFileDir);
 }
@@ -1103,6 +1150,7 @@ function buildActionsForItem(item) {
     if (state.activeDialog?.hwnd) {
       actions.push({
         id: 'navigateDialog',
+        icon: 'dialog',
         label: isDir ? '跳转到当前文件对话框' : '在当前文件对话框中选中',
         sub: state.activeDialog.title || '打开/保存对话框',
         hint: 'Ctrl+G',
@@ -1116,6 +1164,7 @@ function buildActionsForItem(item) {
     if (state.mode === 'explorer-filter' && isDir && state.explorerHwnd) {
       actions.push({
         id: 'navigateExplorer',
+        icon: 'folder',
         label: `在当前${fileMgr}进入目录`,
         sub: path,
         hint: 'Enter',
@@ -1125,6 +1174,7 @@ function buildActionsForItem(item) {
     }
     actions.push({
       id: 'open',
+      icon: isDir ? 'folder' : 'open',
       label: isDir ? '打开文件夹' : '打开文件',
       sub: path,
       hint: 'Enter',
@@ -1134,6 +1184,7 @@ function buildActionsForItem(item) {
     if (state.mode === 'explorer-filter' && state.explorerHwnd) {
       actions.push({
         id: 'selectInExplorer',
+        icon: 'locate',
         label: `在${fileMgr}中选中此项`,
         sub: item.title,
         hint: isMac ? '⌘+Enter' : 'Ctrl+Enter',
@@ -1143,6 +1194,7 @@ function buildActionsForItem(item) {
     } else {
       actions.push({
         id: 'reveal',
+        icon: 'locate',
         label: isMac ? '在访达中显示' : '在资源管理器中定位',
         sub: file.dir || path,
         run: () => call('quick.fileAction', { action: 'reveal', path }),
@@ -1152,6 +1204,7 @@ function buildActionsForItem(item) {
     if (isDir) {
       actions.push({
         id: 'searchInside',
+        icon: 'search',
         label: '在此目录内搜索文件',
         sub: path,
         run: async () => {
@@ -1171,6 +1224,7 @@ function buildActionsForItem(item) {
     }
     actions.push({
       id: 'openTerminal',
+      icon: 'terminal',
       label: isDir ? '在终端打开此目录' : '在终端打开所在目录',
       sub: isMac ? '终端 / iTerm / Ghostty' : 'Windows Terminal / PowerShell',
       run: () => call('quick.fileAction', { action: 'openTerminal', path }),
@@ -1178,9 +1232,11 @@ function buildActionsForItem(item) {
     });
     for (const ed of state.editors || []) {
       if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae', 'zed'].includes(ed.id)) continue;
+      const isCJK = /[\u4e00-\u9fff]/.test(ed.name || '');
       actions.push({
         id: `editor:${ed.id}`,
-        label: `用 ${ed.name} 打开`,
+        icon: 'editor',
+        label: isCJK ? `用${ed.name}打开` : `用 ${ed.name} 打开`,
         sub: ed.path,
         run: () => call('quick.fileAction', { action: 'openEditor', path, editorId: ed.id }),
         hideAfter: true,
@@ -1189,6 +1245,7 @@ function buildActionsForItem(item) {
     if (!isDir && !isMac) {
       actions.push({
         id: 'openWith',
+        icon: 'openWith',
         label: '打开方式…',
         sub: '选择其他本机应用打开',
         run: () => call('quick.fileAction', { action: 'openWith', path }),
@@ -1197,6 +1254,7 @@ function buildActionsForItem(item) {
     }
     actions.push({
       id: 'copyFile',
+      icon: 'copy',
       label: isDir ? '复制文件夹' : '复制文件',
       sub: '可直接粘贴到聊天窗口或文件夹',
       hint: isMac ? '⌘+C' : 'Ctrl+C',
@@ -1209,6 +1267,7 @@ function buildActionsForItem(item) {
     });
     actions.push({
       id: 'copyPath',
+      icon: 'path',
       label: '复制完整路径',
       sub: path,
       group: 'copy',
@@ -1220,6 +1279,7 @@ function buildActionsForItem(item) {
     });
     actions.push({
       id: 'copyName',
+      icon: 'name',
       label: '复制名称',
       sub: item.title,
       group: 'copy',
@@ -1232,6 +1292,7 @@ function buildActionsForItem(item) {
     if (file.dir) {
       actions.push({
         id: 'copyDir',
+        icon: 'folder',
         label: '复制所在目录路径',
         sub: file.dir,
         group: 'copy',
@@ -1245,6 +1306,7 @@ function buildActionsForItem(item) {
     if (!isMac) {
       actions.push({
         id: 'contextMenu',
+        icon: 'menu',
         label: '系统右键菜单',
         sub: '含压缩、Git 等全部资源管理器扩展',
         group: 'system',
@@ -1254,6 +1316,7 @@ function buildActionsForItem(item) {
     }
     actions.push({
       id: 'properties',
+      icon: 'info',
       label: isMac ? '显示简介' : '属性',
       sub: isMac ? '打开访达简介窗口' : '打开系统文件属性窗口',
       group: 'system',
@@ -1262,6 +1325,7 @@ function buildActionsForItem(item) {
     });
     actions.push({
       id: 'recycle',
+      icon: 'trash',
       label: `移至${trashName}`,
       sub: `安全删除到系统${trashName}（可还原）`,
       group: 'system',
@@ -1286,6 +1350,7 @@ function buildActionsForItem(item) {
     const isShellApp = String(app.launch || '').toLowerCase().startsWith('shell:');
     actions.push({
       id: 'launch',
+      icon: 'launch',
       label: '启动应用',
       sub: item.title,
       hint: 'Enter',
@@ -1295,6 +1360,7 @@ function buildActionsForItem(item) {
     if (!isMac && !isShellApp) {
       actions.push({
         id: 'launchAdmin',
+        icon: 'shield',
         label: '以管理员身份运行',
         sub: targetPath || app.launch,
         run: () => call('quick.launchApp', { id: item.id, asAdmin: true }),
@@ -1304,6 +1370,7 @@ function buildActionsForItem(item) {
     if (targetPath) {
       actions.push({
         id: 'revealApp',
+        icon: 'locate',
         label: isMac ? '在访达中显示应用' : '打开应用所在位置',
         sub: targetPath,
         run: () => call('quick.fileAction', { action: 'reveal', path: targetPath }),
@@ -1311,8 +1378,10 @@ function buildActionsForItem(item) {
       });
       actions.push({
         id: 'copyAppPath',
+        icon: 'path',
         label: '复制程序路径',
         sub: targetPath,
+        group: 'copy',
         run: async () => {
           await call('quick.fileAction', { action: 'copyPath', path: targetPath });
           showToast('已复制程序路径');
@@ -1321,8 +1390,10 @@ function buildActionsForItem(item) {
       });
       actions.push({
         id: 'appProperties',
+        icon: 'info',
         label: isMac ? '显示简介' : '属性',
         sub: isMac ? '打开应用简介窗口' : '打开程序文件属性',
+        group: 'system',
         run: () => call('quick.fileAction', { action: 'properties', path: targetPath }),
         hideAfter: true,
       });
@@ -1395,6 +1466,8 @@ function updatePlaceholderForMode() {
     input.placeholder = '选择资源管理器窗口 / 常用目录，或输入拼音搜任意目录…';
   } else if (state.scopedFileDir) {
     input.placeholder = `在「${state.scopedFileDir}」中搜索文件…`;
+  } else if (state.mode === 'launcher' && state.category !== 'all' && CATEGORY_PLACEHOLDERS[state.category]) {
+    input.placeholder = CATEGORY_PLACEHOLDERS[state.category];
   } else {
     input.placeholder = DEFAULT_PLACEHOLDER;
   }
@@ -1552,7 +1625,7 @@ function computeMatches() {
   const { prefix, text } = parseQueryInput(state.query);
   const activeCat = state.scopedFileDir ? 'file' : (prefix ? prefix.category : state.category);
   const counts = { all: 0, app: 0, file: 0, config: 0, middleware: 0, env: 0, favorite: 0 };
-  if (!text && !prefix && !state.scopedFileDir) {
+  if (!text && !prefix && activeCat === 'all' && !state.scopedFileDir) {
     if (!state.showRecentOnEmpty) {
       return { prefix, text, activeCat, counts, entries: [] };
     }
@@ -3050,6 +3123,9 @@ function updateSelectedRowInPlace() {
   } else {
     state.selectedRowEl = null;
   }
+  if (!state.actionTarget && state.mode === 'launcher') {
+    renderFooterKeys(state.visibleEntries.length > 0, true, curItem);
+  }
 }
 
 function measureChromeHeight() {
@@ -3386,7 +3462,13 @@ function ensureRenderedUpTo(targetCount) {
   }
 }
 
+function syncListScrollFade() {
+  const hasMore = resultList.scrollHeight - resultList.scrollTop - resultList.clientHeight > 6;
+  resultList.classList.toggle('has-more-below', hasMore);
+}
+
 resultList.addEventListener('scroll', () => {
+  syncListScrollFade();
   if (state.ctxMenuOpen) closeContextMenu(false);
   if (resultList.scrollTop + resultList.clientHeight >= resultList.scrollHeight - 180) {
     if (state.renderedRows < state.visibleEntries.length) {
@@ -3400,32 +3482,61 @@ resultList.addEventListener('scroll', () => {
 function switchCategory(targetCatId) {
   const { prefix, text } = parseQueryInput(state.query);
   if (prefix) {
-    if (text) {
-      state.query = text;
-      input.value = text;
-      state.category = targetCatId;
-    } else {
-      const catDef = CATEGORIES.find((c) => c.id === targetCatId);
-      if (catDef && catDef.prefix) {
-        state.query = catDef.prefix;
-        input.value = catDef.prefix;
-        state.category = targetCatId;
-      } else {
-        // 切回「全部」且无词时，维持全部浏览（用空格保持展开或显示全部前 100 项）
-        state.query = '';
-        input.value = '';
-        state.category = 'all';
-      }
-    }
-  } else {
-    state.category = targetCatId;
+    state.query = text;
+    input.value = text;
   }
+  state.category = targetCatId;
   state.selectedIndex = 0;
+  updatePlaceholderForMode();
   render();
   input.focus();
 }
 
-function buildEmptyStateNode(activeCat, text) {
+const actionIconSVGCache = new Map();
+function makeActionIconSVG(kind) {
+  const key = kind || 'open';
+  const cached = actionIconSVGCache.get(key);
+  if (cached) return cached.cloneNode(true);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const paths = {
+    open: ['M9 2.5h4.5V7', 'M7 9l6.5-6.5', 'M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3'],
+    folder: ['M2 4.2a1 1 0 0 1 1-1h3.1l1.4 1.4H13a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.2z'],
+    locate: ['M8 2v2', 'M8 12v2', 'M2 8h2', 'M12 8h2', 'M8 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6z'],
+    search: ['M7.2 2.5a4.7 4.7 0 1 0 0 9.4a4.7 4.7 0 1 0 0-9.4z', 'M10.7 10.7l3 3'],
+    terminal: ['M2.5 3.5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9z', 'M5 6.2L7.2 8 5 9.8', 'M8.5 10h2.5'],
+    editor: ['M5.5 4.8L2.5 8l3 3.2', 'M10.5 4.8l3 3.2-3 3.2', 'M9 3.8l-2 8.4'],
+    openWith: ['M3 3h4v4H3z', 'M9 3h4v4H9z', 'M3 9h4v4H3z', 'M9.5 11h3.5', 'M11.25 9.25v3.5'],
+    copy: ['M5.5 5.5h7.5v8H5.5z', 'M3.5 10.5H3a.8.8 0 0 1-.8-.8V3.3a.8.8 0 0 1 .8-.8h6.4a.8.8 0 0 1 .8.8v.7'],
+    path: ['M6.5 9.5l3-3', 'M8.2 4.2l1.4-1.4a2.2 2.2 0 0 1 3.1 3.1l-1.4 1.4', 'M7.8 11.8l-1.4 1.4a2.2 2.2 0 0 1-3.1-3.1l1.4-1.4'],
+    name: ['M3 4.2h10', 'M8 4.2v8.3', 'M5.8 12.5h4.4'],
+    menu: ['M3 4.5h10', 'M3 8h10', 'M3 11.5h6.5'],
+    info: ['M8 2.2a5.8 5.8 0 1 0 0 11.6a5.8 5.8 0 1 0 0-11.6z', 'M8 7.2v3.6', 'M8 5.1h.01'],
+    trash: ['M3 4.5h10', 'M6 4.5V3.2h4v1.3', 'M12 4.5l-.7 8.3a1 1 0 0 1-1 .9H5.7a1 1 0 0 1-1-.9L4 4.5'],
+    launch: ['M4.5 3.2l8.2 4.8-8.2 4.8V3.2z'],
+    shield: ['M8 2.2l5 2v3.6c0 3.1-2.1 5.3-5 6.2-2.9-.9-5-3.1-5-6.2V4.2l5-2z'],
+    dialog: ['M2.5 4.2a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v7.6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V4.2z', 'M5.5 8h5', 'M8.5 6l2 2-2 2'],
+  };
+  for (const d of (paths[key] || paths.open)) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', '1.4');
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.append(p);
+  }
+  actionIconSVGCache.set(key, svg);
+  return svg.cloneNode(true);
+}
+
+function buildEmptyStateNode(activeCat, text, counts = null) {
+  const emptyIcon = () => h('div', { className: 'empty-state-icon', 'aria-hidden': 'true' }, makeActionIconSVG('search'));
   if (state.mode === 'launcher' && state.showRecentOnEmpty && !text) {
     return h('div', { className: 'empty-state' },
       h('strong', {}, activeCat === 'all' ? '暂无最近常用记录' : '该分类暂无最近常用记录'),
@@ -3566,21 +3677,37 @@ function buildEmptyStateNode(activeCat, text) {
   if (activeCat === 'all' && state.fileError) {
     return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
   }
+  const hasOtherTabResults = Boolean(counts && counts.all > 0);
+  const scopedCatLabel = CATEGORIES.find((c) => c.id === activeCat)?.label || '';
+  const emptyHint = hasOtherTabResults
+    ? '当前分类下无结果，可按 Tab 切换其他分类，或调整关键词。'
+    : (activeCat !== 'all' && scopedCatLabel
+      ? `按 Backspace 退出「${scopedCatLabel}」范围搜索全部，或尝试其他关键词。`
+      : '试试更换关键词、拼音首字母，或输入完整网址直接访问。');
   return h('div', { className: 'empty-state' },
+    emptyIcon(),
     h('strong', {}, '没有匹配的结果'),
-    '试试全拼、首字母、空格组合，或按 Tab 切换分类；输入完整网址也可直接打开。',
+    emptyHint,
   );
 }
 
-function renderFooterKeys() {
+function renderFooterKeys(hasResults = true, hasOtherTabs = true, selectedItem = null) {
   const keySpan = (keys, label) => h('span', {}, ...keys.map((k) => h('kbd', {}, k)), ` ${label}`);
   if (state.actionTarget) {
     footerKeys.replaceChildren(
       keySpan(['↑', '↓'], '选择'),
       keySpan(['Enter'], '执行'),
-      keySpan(['←'], '返回'),
-      keySpan(['Esc'], '关闭'),
+      h('span', {}, h('kbd', {}, '←'), ' / ', h('kbd', {}, 'Esc'), ' 返回'),
     );
+    return;
+  }
+  if (!hasResults) {
+    const items = [];
+    if (state.mode === 'launcher' && hasOtherTabs && !state.scopedFileDir) {
+      items.push(keySpan(['Tab'], '切换分类'));
+    }
+    items.push(keySpan(['Esc'], '收起'));
+    footerKeys.replaceChildren(...items);
     return;
   }
   if (state.mode === 'explorer-filter') {
@@ -3588,7 +3715,7 @@ function renderFooterKeys() {
       keySpan(['Enter'], '打开'),
       keySpan(['Ctrl+Enter'], '定位'),
       keySpan(['→'], '动作'),
-      keySpan(['Esc'], '关闭'),
+      keySpan(['Esc'], '收起'),
     );
     return;
   }
@@ -3597,16 +3724,22 @@ function renderFooterKeys() {
       keySpan(['↑', '↓'], '选择'),
       keySpan(['Enter'], '跳转对话框'),
       keySpan(['→'], '动作'),
-      keySpan(['Esc'], '关闭'),
+      keySpan(['Esc'], '收起'),
     );
     return;
   }
+  const activeItem = selectedItem || state.visibleEntries[state.selectedIndex]?.item || null;
+  const thirdHint = canOpenActionMenu(activeItem)
+    ? keySpan(['→'], '动作菜单')
+    : (activeItem && activeItem.category !== 'direct' ? keySpan(['Alt+Enter'], '详情') : null);
   footerKeys.replaceChildren(
-    keySpan(['↑', '↓'], '选择'),
-    keySpan(['Enter'], '打开'),
-    keySpan(['→'], '动作菜单'),
-    keySpan([state.platform === 'darwin' ? '⌘+C' : 'Ctrl+C'], '复制'),
-    keySpan(['Esc'], '收起'),
+    ...[
+      keySpan(['↑', '↓'], '选择'),
+      keySpan(['Enter'], '打开'),
+      thirdHint,
+      keySpan([state.platform === 'darwin' ? '⌘+C' : 'Ctrl+C'], '复制'),
+      keySpan(['Esc'], '收起'),
+    ].filter(Boolean),
   );
 }
 
@@ -3832,6 +3965,7 @@ function renderActionMenu({ resetScroll = true } = {}) {
         },
       },
         h('div', { className: 'action-row-main' },
+          h('span', { className: 'action-row-icon', 'aria-hidden': 'true' }, makeActionIconSVG(act.icon)),
           titleNode,
           act.sub ? h('span', { className: 'action-row-sub' }, act.sub) : null,
         ),
@@ -3843,6 +3977,7 @@ function renderActionMenu({ resetScroll = true } = {}) {
     resultListInner.querySelector('.action-row.selected')?.scrollIntoView({ block: 'nearest' });
   }
   dropdown.hidden = false;
+  requestAnimationFrame(syncListScrollFade);
   scheduleWindowResize(true);
 }
 
@@ -3857,10 +3992,12 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   const { prefix, text, activeCat, counts, entries } = computeMatches();
   const hasInput = state.query.trim().length > 0;
   clearBtn.hidden = !hasInput;
-  renderFooterKeys();
 
-  if (state.mode === 'launcher' && prefix && !state.scopedFileDir) {
-    prefixBadge.textContent = prefix.label;
+  const activeCatDef = CATEGORIES.find((c) => c.id === activeCat);
+  if (state.mode === 'launcher' && !state.scopedFileDir && activeCat !== 'all' && activeCatDef) {
+    const badgeLabel = prefix ? prefix.label : activeCatDef.label;
+    prefixBadge.textContent = badgeLabel;
+    prefixBadge.setAttribute('aria-label', `退出${badgeLabel}筛选`);
     prefixBadge.hidden = false;
   } else {
     prefixBadge.hidden = true;
@@ -3887,6 +4024,8 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   renderModeStrip();
   const showTabs = state.mode === 'launcher' && !state.scopedFileDir;
   filterStrip.hidden = !showTabs;
+  const tabTipEl = filterStrip.querySelector('.tab-tip');
+  if (tabTipEl) tabTipEl.hidden = (counts.all || 0) === 0;
   if (showTabs) {
     const tabNodes = CATEGORIES.map((c) => {
       const cnt = counts[c.id] || 0;
@@ -3909,6 +4048,7 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   if (state.selectedIndex >= state.visibleEntries.length) {
     state.selectedIndex = Math.max(0, state.visibleEntries.length - 1);
   }
+  renderFooterKeys(state.visibleEntries.length > 0, (counts.all || 0) > 0, state.visibleEntries[state.selectedIndex]?.item || null);
 
   if (state.mode === 'explorer-filter') {
     resultSummary.textContent = state.explorerLoading || state.fileLoading
@@ -3942,7 +4082,7 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
     } else if (state.mode === 'quick-switch' && state.quickSwitchLoading) {
       resultListInner.replaceChildren(h('div', { className: 'empty-state' }, h('strong', {}, '正在读取已打开目录…')));
     } else {
-      resultListInner.replaceChildren(buildEmptyStateNode(activeCat, text));
+      resultListInner.replaceChildren(buildEmptyStateNode(activeCat, text, counts));
     }
     state.detailKey = null;
     renderDetail(null);
@@ -3991,6 +4131,7 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   }
 
   dropdown.hidden = false;
+  requestAnimationFrame(syncListScrollFade);
   scheduleWindowResize();
 }
 
@@ -4107,12 +4248,35 @@ const handleInputCommit = (value) => {
     return;
   }
   clearMultiSelection(false);
+  if (state.mode === 'launcher' && !state.scopedFileDir) {
+    const parsed = parseQueryInput(value);
+    if (parsed.prefix) {
+      state.category = parsed.prefix.category;
+      state.query = parsed.text;
+      input.value = parsed.text;
+      state.showRecentOnEmpty = false;
+      state.selectedIndex = 0;
+      state.detailKey = null;
+      updatePlaceholderForMode();
+      render();
+      return;
+    }
+  }
   state.query = value;
   if (value.trim()) state.showRecentOnEmpty = false;
   state.selectedIndex = 0;
   state.detailKey = null;
   render();
 };
+
+prefixBadge.addEventListener('click', () => {
+  if (state.mode !== 'launcher' || state.actionTarget) return;
+  state.category = 'all';
+  state.selectedIndex = 0;
+  updatePlaceholderForMode();
+  render();
+  input.focus();
+});
 
 input.addEventListener('input', (e) => {
   if (e.isComposing) return;
@@ -4255,6 +4419,11 @@ window.addEventListener('keydown', (e) => {
       updatePlaceholderForMode();
       render({ resetScroll: true });
       input.focus();
+    } else if (state.category !== 'all' && !state.query.trim()) {
+      state.category = 'all';
+      updatePlaceholderForMode();
+      render({ resetScroll: true, skipFileSchedule: true });
+      input.focus();
     } else if (state.showRecentOnEmpty && !state.query.trim()) {
       state.showRecentOnEmpty = false;
       state.category = 'all';
@@ -4268,6 +4437,23 @@ window.addEventListener('keydown', (e) => {
 
   if (state.mermaidModalOpen) {
     return;
+  }
+
+  if (e.key === 'Backspace' && state.mode === 'launcher' && !input.value && input.selectionStart === 0 && input.selectionEnd === 0) {
+    if (state.scopedFileDir) {
+      e.preventDefault();
+      state.scopedFileDir = '';
+      updatePlaceholderForMode();
+      render({ resetScroll: true });
+      return;
+    }
+    if (state.category !== 'all') {
+      e.preventDefault();
+      state.category = 'all';
+      updatePlaceholderForMode();
+      render({ resetScroll: true, skipFileSchedule: true });
+      return;
+    }
   }
 
   // Empty-input ArrowDown expands recent/frequently-used items cleanly.

@@ -1,6 +1,6 @@
 import {
-  actions, batchBar, button, cardBatchBar, check, checked, collection, comboField, empty, field, filterStatus, formGrid, formSection, h,
-  iconButton, isMacPlatform, isWebAddress, loadTwoPhaseFavicons, mutationId, pageSlice, pagination, panel, passwordField, requiredText, safeFavicon, search,
+  actions, batchBar, button, cardBatchBar, check, checked, collection, comboField, empty, entityVisualSpec, field, filterStatus, formGrid, formSection, h,
+  iconButton, iconGlyph, isMacPlatform, isWebAddress, loadTwoPhaseFavicons, mutationId, pageSlice, pagination, panel, passwordField, requiredText, safeFavicon, search,
   secretFieldCard, segmentedField, setButtonIcon, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, valueOf,
 } from './components.js';
 
@@ -185,10 +185,10 @@ function scenesPanel(ctx, items, result) {
       const statusState = operation
         ? (operation === 'start' ? 'starting' : 'stopping')
         : (runningCount > 0 ? 'running' : 'stopped');
-      return h('article', { className: allRunning ? 'favorite-card is-running is-static' : 'favorite-card is-static', role: 'group', 'aria-label': item.name },
+      return h('article', { className: allRunning ? 'favorite-card is-running is-static' : 'favorite-card is-static', 'data-accent': allRunning ? 'emerald' : 'purple', role: 'group', 'aria-label': item.name },
         h('div', { className: 'favorite-card-body' },
           h('div', { className: 'favorite-card-head' },
-            h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph),
+            h('div', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('zap', 16)),
             h('div', { className: 'favorite-card-titles' },
               h('h3', { className: 'favorite-card-title', title: item.name }, item.name),
               h('div', { className: 'entity-card-status' },
@@ -246,8 +246,9 @@ function detectPanel(ctx, candidates, area, registered) {
     const existing = mode === 'service'
       ? Boolean(item.service && registeredServices.has(item.service.toLowerCase()))
       : Boolean(item.executable && registeredExecs.has(`${item.executable.toLowerCase()}|${JSON.stringify(item.args || [])}`));
-    const save = button(existing ? '已登记' : '登记', () => saveMiddleware(ctx, item, true), existing ? '' : 'primary', `登记 ${item.name}`);
-    save.disabled = existing;
+    const actionControl = existing
+      ? h('span', { className: 'badge-registered' }, '✓ 已登记')
+      : button('登记', () => saveMiddleware(ctx, item, true), 'primary', `登记 ${item.name}`);
     const label = item.version && !String(item.name).includes(item.version) ? `${item.name} ${item.version}` : item.name;
     const entryName = item.entry ? String(item.entry).split(/[\\/]/).pop() : '';
     const running = item.state === 'running';
@@ -255,12 +256,12 @@ function detectPanel(ctx, candidates, area, registered) {
       ? (running ? '服务运行中' : item.state === 'stopped' ? '服务已停止' : '服务状态未知')
       : (running ? '程序运行中' : item.state === 'stopped' ? '程序未运行' : '未确认');
     const kindLabel = kindName(item.kind);
-    const { glyph, tone } = siteAvatarSpec(kindLabel || item.name, kindLabel || item.name, true);
+    const visual = entityVisualSpec(kindLabel || item.kind, item.name);
     const sourceText = item.service || item.executable || '';
-    return h('article', { className: running ? 'favorite-card is-running is-static' : 'favorite-card is-static', role: 'group', 'aria-label': item.name },
+    return h('article', { className: running ? 'favorite-card is-running is-static' : 'favorite-card is-static', 'data-accent': running ? 'emerald' : visual.accent, role: 'group', 'aria-label': item.name },
       h('div', { className: 'favorite-card-body' },
         h('div', { className: 'favorite-card-head' },
-          h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph),
+          h('div', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph(visual.icon, 16)),
           h('div', { className: 'favorite-card-titles' },
             h('h3', { className: 'favorite-card-title', title: label }, label),
             h('div', { className: 'favorite-card-url mono', title: sourceText }, sourceText || '未提供路径'),
@@ -275,16 +276,16 @@ function detectPanel(ctx, candidates, area, registered) {
             kindLabel && h('span', { className: 'favorite-card-group' }, kindLabel),
             item.unregisteredService && h('small', { className: 'tag', title: '程序位于 Program Files，但没有注册为 Windows 服务。' }, '未注册服务'),
           ),
-          h('div', { className: 'favorite-card-actions' }, save),
+          h('div', { className: 'favorite-card-actions' }, actionControl),
         ),
       ),
     );
   });
-  area.replaceChildren(panel('检测结果', cards.length ? h('div', { className: 'list-stack' },
+  area.replaceChildren(panel('', cards.length ? h('div', { className: 'list-stack' },
     h('div', { className: 'favorite-grid-scroll', tabindex: '0', role: 'region', 'aria-label': '检测结果卡片列表' },
       h('div', { className: 'favorite-grid' }, cards)),
     pagination(page, candidates.length, update)) :
-    empty('未发现候选实例', `可以手动登记已知的 ${serviceModeLabel()}或本地进程。`)));
+    empty('未发现候选实例', `可以手动登记已知的 ${serviceModeLabel()}或本地进程。`), null, { ariaLabel: '检测结果' }));
 }
 
 function middlewareSummary(items, scenes) {
@@ -292,16 +293,16 @@ function middlewareSummary(items, scenes) {
   const reachable = running.filter(({ health }) => health === 'reachable').length;
   const stopped = items.filter(({ status }) => status === 'stopped').length;
   const scenesLoaded = scenes.status === 'fulfilled';
-  const metric = (label, value, detail) => h('div', { className: 'metric' },
+  const metric = (label, value, detail, tone = 'accent') => h('div', { className: `metric metric-tone-${tone}` },
     h('span', { className: 'metric-label' }, label),
     h('strong', { className: 'metric-value' }, value),
-    detail && h('span', { className: 'metric-detail' }, detail));
+    h('span', { className: 'metric-detail' }, detail || '\u00A0'));
 
   return h('section', { className: 'status-grid', 'aria-label': '中间件概览' },
-    metric('已登记', items.length),
-    metric('TCP 可达', reachable, `运行中 ${running.length} 个`),
-    metric('已停止', stopped),
-    metric('场景', scenesLoaded ? scenes.value.length : '不可用', scenesLoaded ? null : '读取失败'));
+    metric('已登记', items.length, '受管实例总数', 'accent'),
+    metric('TCP 可达', reachable, `运行中 ${running.length} 个`, reachable > 0 ? 'ready' : 'muted'),
+    metric('已停止', stopped, stopped > 0 ? '可一键启动' : '全部已启动', 'muted'),
+    metric('场景', scenesLoaded ? scenes.value.length : '不可用', scenesLoaded ? '组合批量启停' : '读取失败', 'violet'));
 }
 
 function listFilter(label, choices, value, change) {
@@ -419,7 +420,7 @@ function registeredPanel(ctx, items, detect, refreshSummary) {
               return running ? `${base} · ${healthNames[item.health] || healthNames.notProbed}` : base;
             })();
         const kindText = kindName(item.kind);
-        const { glyph, tone } = siteAvatarSpec(kindText || item.name, kindText || item.name, true);
+        const visual = entityVisualSpec(kindText || item.kind, item.name);
         const sourceText = item.service || item.executable || '';
 
         const checkbox = h('input', {
@@ -440,12 +441,14 @@ function registeredPanel(ctx, items, detect, refreshSummary) {
         actionBtn.disabled = Boolean(transitioning);
         const editBtn = iconButton('edit', `编辑 ${item.name}`, stopAnd(() => saveMiddleware(ctx, item)));
 
-        const classes = ['favorite-card'];
+        const classes = ['favorite-card', 'mw-card'];
         if (running) classes.push('is-running');
+        else classes.push('is-stopped');
         if (selection.has(id)) classes.push('is-selected');
 
         const card = h('article', {
           className: classes.join(' '),
+          'data-accent': running ? 'emerald' : 'muted',
           tabindex: '0',
           role: 'group',
           'aria-label': item.name,
@@ -461,26 +464,31 @@ function registeredPanel(ctx, items, detect, refreshSummary) {
             }
           },
         },
+          checkbox,
           h('div', { className: 'favorite-card-body' },
             h('div', { className: 'favorite-card-head' },
-              h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph),
+              h('div', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph(visual.icon, 16)),
               h('div', { className: 'favorite-card-titles' },
                 h('h3', { className: 'favorite-card-title', title: item.name }, item.name),
                 h('div', { className: 'favorite-card-url mono', title: sourceText }, sourceText || '未配置路径'),
               ),
-              checkbox,
             ),
             h('div', { className: 'entity-card-status' },
               h('span', { className: 'status', 'data-state': statusState }, statusLabel),
               item.ports?.length ? h('div', { className: 'entity-card-ports' },
-                item.ports.map((port) => h('span', { className: 'entity-port-pill mono' }, `:${port}`))) : null,
+                item.ports.map((port) => h('button', {
+                  type: 'button',
+                  className: 'entity-port-pill mono',
+                  title: `点击复制端口 ${port}`,
+                  onClick: stopAnd(() => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: String(port) }), { success: `已复制端口 ${port}。` })),
+                }, `:${port}`))) : null,
             ),
             (item.detail || (item.mode === 'service' && entryName)) && h('p', { className: 'favorite-card-desc', title: item.detail || entryName },
               [item.mode === 'service' && entryName ? `程序入口：${entryName}` : '', item.detail].filter(Boolean).join(' · ')),
             h('div', { className: 'favorite-card-foot' },
               h('div', { className: 'favorite-card-meta' },
                 h('span', { className: 'favorite-card-group' }, typeVersion(item) || '未分类'),
-                h('small', { className: 'tag' }, normalizeMode(item.mode) === 'service' ? '服务' : '进程'),
+                h('small', { className: 'tag tag-subtle' }, normalizeMode(item.mode) === 'service' ? '服务' : '进程'),
               ),
               h('div', { className: 'favorite-card-actions' }, actionBtn, editBtn),
             ),
@@ -496,7 +504,14 @@ function registeredPanel(ctx, items, detect, refreshSummary) {
       bodyNode = empty('没有匹配的项目', '更改搜索词或筛选条件后重试。');
     }
 
-    content.replaceChildren(...[bar?.node, bodyNode, page.last && pagination(page, sorted.length, update)].filter(Boolean));
+    const runningNow = items.filter((it) => it.status === 'running').length;
+    const footerNode = page.last
+      ? pagination(page, sorted.length, update)
+      : h('footer', { className: 'stage-inline-footer' },
+          h('span', {}, `共 ${items.length} 个已登记实例 · 运行中 ${runningNow} · 已停止 ${items.length - runningNow}`),
+          h('span', { className: 'mono' }, `当前显示 ${sorted.length} 项`),
+        );
+    content.replaceChildren(...[bar?.node, bodyNode, footerNode].filter(Boolean));
   };
   const change = (key, value) => {
     state[key] = value;
@@ -522,30 +537,35 @@ function registeredPanel(ctx, items, detect, refreshSummary) {
     searchCtrl.querySelector('input').focus();
   };
   const mwFilterStatus = filterStatus(clearRegisteredFilters);
-  const toolbar = h('div', { className: 'toolbar' },
+  const filterControls = [
+    h('span', { className: 'ribbon-divider', 'aria-hidden': 'true' }),
     searchCtrl,
     actions(
       statusFilter,
       h('label', {}, '排序', sortSelect),
       mwFilterStatus.node,
-    ));
+    ),
+  ];
   update(state.registeredPage || 0);
-  return panel('已登记实例', [toolbar, content]);
+  return { panel: panel('', [content], null, { ariaLabel: '已登记实例' }), filterControls };
 }
 
-function middlewareLists(state, panels) {
+function middlewareLists(state, panels, registeredControls = []) {
   const buttons = {
     registered: button('已登记实例', () => show('registered')),
     detect: button('检测结果', () => show('detect')),
     scenes: button('场景', () => show('scenes')),
   };
   const group = h('div', { className: 'actions list-switch', role: 'group', 'aria-label': '中间件列表' }, buttons.registered, buttons.scenes);
-  const body = h('div', { className: 'list-stack middleware-lists' }, group);
+  const regWrap = h('div', { style: 'display:contents' }, ...registeredControls);
+  const ribbon = h('div', { className: 'stage-control-ribbon' }, group, regWrap);
+  const body = h('div', { className: 'list-stack middleware-lists' }, ribbon);
   let mounted;
   const show = (key) => {
     if (state.candidates && !buttons.detect.parentNode) group.insertBefore(buttons.detect, buttons.scenes);
     state.middlewareList = key;
     for (const [name, control] of Object.entries(buttons)) control.setAttribute('aria-pressed', String(name === key));
+    for (const node of registeredControls) node.hidden = key !== 'registered';
     if (mounted === panels[key]) return;
     const moveFocus = mounted?.contains(document.activeElement);
     mounted?.remove();
@@ -583,8 +603,9 @@ async function middlewareView(ctx) {
     summary.replaceWith(next);
     summary = next;
   };
-  const lists = middlewareLists(ctx.state, { registered: registeredPanel(ctx, items, detect, refreshSummary), detect: detectArea, scenes: scenesPanel(ctx, items, scenes) });
-  return { actions: [iconButton('refresh', '刷新状态', ctx.reload), button('检测本机', detect), button('登记中间件', () => saveMiddleware(ctx), 'primary')],
+  const reg = registeredPanel(ctx, items, detect, refreshSummary);
+  const lists = middlewareLists(ctx.state, { registered: reg.panel, detect: detectArea, scenes: scenesPanel(ctx, items, scenes) }, reg.filterControls);
+  return { actions: [button('检测本机', detect), button('登记中间件', () => saveMiddleware(ctx), 'primary')],
     sections: [summary, lists.body] };
 }
 
@@ -784,11 +805,11 @@ async function configView(ctx) {
       const hasWebURL = web && isWebAddress(item.address);
       const cacheKey = hasWebURL ? `${id}|${item.address}` : '';
       const { host, display } = web ? siteHostInfo(item.address) : { host: '', display: item.address || '' };
-      const { glyph, tone } = web
-        ? siteAvatarSpec(item.name, host)
-        : siteAvatarSpec(item.type || item.name, item.type || item.name, true);
+      const visual = entityVisualSpec(item.type, `${item.name} ${item.environment}`);
+      const cardAccent = item.aiBlocked ? 'purple' : visual.accent;
       const glowEl = h('div', { className: 'favorite-card-glow', 'aria-hidden': 'true' });
-      const avatarEl = h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph);
+      const vectorNode = iconGlyph(visual.icon, 16);
+      const avatarEl = h('div', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, vectorNode);
       const applyFavicon = (raw) => {
         const src = safeFavicon(raw);
         if (!src) return;
@@ -799,10 +820,12 @@ async function configView(ctx) {
           decoding: 'async',
           onError: () => {
             avatarEl.classList.remove('has-icon');
-            avatarEl.replaceChildren(glyph);
+            avatarEl.classList.add('is-vector');
+            avatarEl.replaceChildren(iconGlyph(visual.icon, 16));
             glowEl.replaceChildren();
           },
         });
+        avatarEl.classList.remove('is-vector');
         avatarEl.classList.add('has-icon');
         avatarEl.replaceChildren(iconImg);
         glowEl.replaceChildren(h('img', { className: 'favorite-card-glow-img', src, alt: '', decoding: 'async' }));
@@ -824,62 +847,164 @@ async function configView(ctx) {
         },
       });
       const stopAnd = (fn) => (event) => { event.stopPropagation(); return fn(event); };
-      const primaryAction = () => (web ? openConfigSite(item) : editConfig(ctx, item, items));
-      const copyAddress = () => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: String(item.address || '') }), {
-        success: `已复制 ${item.name} 的地址。`,
+      const copyPlain = (label, text) => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: String(text || '') }), {
+        success: `已复制 ${label}。`,
       });
-      const descText = [item.username ? `账号：${item.username}` : '', item.note].filter(Boolean).join(' · ');
+      const copyAddress = () => copyPlain(`${item.name} 的地址`, item.address);
 
+      const openConfigDrawer = () => {
+        let secretData = null;
+        let secretRevealed = false;
+        const renderDrawerContent = () => {
+          const kvRows = [
+            h('div', { className: 'drawer-kv-row' },
+              h('div', { className: 'drawer-kv-head' }, '连接地址', item.address && h('button', { type: 'button', className: 'drawer-mini-btn', onClick: () => copyAddress() }, '复制')),
+              h('div', { className: 'drawer-kv-val mono' }, item.address || '未填写'),
+            ),
+            item.username && h('div', { className: 'drawer-kv-row' },
+              h('div', { className: 'drawer-kv-head' }, '账号', h('button', { type: 'button', className: 'drawer-mini-btn', onClick: () => copyPlain('账号', item.username) }, '复制')),
+              h('div', { className: 'drawer-kv-val mono' }, item.username),
+            ),
+            item.hasSecret && h('div', { className: 'drawer-kv-row' },
+              h('div', { className: 'drawer-kv-head' },
+                isMacPlatform() ? '加密秘密 (Keychain)' : '加密秘密 (Windows DPAPI)',
+                h('span', { style: 'display:inline-flex;gap:5px' },
+                  h('button', {
+                    type: 'button',
+                    className: 'drawer-mini-btn',
+                    onClick: async () => {
+                      if (!secretRevealed) {
+                        if (!secretData) {
+                          secretData = await ctx.run(() => ctx.call('config.get', { id: item.id }));
+                          if (!secretData) return;
+                        }
+                        secretRevealed = true;
+                      } else {
+                        secretRevealed = false;
+                      }
+                      renderDrawerContent();
+                    },
+                  }, secretRevealed ? '隐藏' : '解密查看'),
+                  secretRevealed && secretData?.password && h('button', {
+                    type: 'button',
+                    className: 'drawer-mini-btn',
+                    onClick: () => copyPlain('密码', secretData.password),
+                  }, '复制'),
+                ),
+              ),
+              h('div', { className: `drawer-kv-val mono${secretRevealed ? ' is-secret-live' : ''}` },
+                secretRevealed ? (secretData?.password || '无主密码（见下方敏感字段）') : '••••••••••••'),
+            ),
+          ].filter(Boolean);
+
+          const fieldsToRender = (secretRevealed && Array.isArray(secretData?.fields) ? secretData.fields : item.fields) || [];
+          const fieldsCard = fieldsToRender.length
+            ? h('div', { className: 'drawer-kv-card' }, ...fieldsToRender.map((entry) => h('div', { className: 'drawer-kv-row' },
+                h('div', { className: 'drawer-kv-head' },
+                  entry.name,
+                  (!entry.secret || secretRevealed) && entry.value
+                    ? h('button', { type: 'button', className: 'drawer-mini-btn', onClick: () => copyPlain(entry.name, entry.value) }, '复制')
+                    : null,
+                ),
+                h('div', { className: `drawer-kv-val mono${entry.secret && secretRevealed ? ' is-secret-live' : ''}` },
+                  entry.secret && !secretRevealed ? '••••••••••••' : (entry.value || '—')),
+              )))
+            : null;
+
+          const nodes = [
+            h('div', { className: 'drawer-head' },
+              h('div', { className: 'drawer-title-group' },
+                h('div', { className: 'favorite-card-avatar is-vector drawer-avatar', 'data-accent': cardAccent, 'aria-hidden': 'true' }, iconGlyph(visual.icon, 18)),
+                h('div', { className: 'drawer-title-copy' },
+                  h('h2', {}, item.name),
+                  h('span', { className: 'muted' }, [item.environment, item.type].filter(Boolean).join(' · ') || '环境配置'),
+                ),
+              ),
+              iconButton('x', '关闭抽屉', () => ctx.closeDrawer(), 'drawer-close-btn'),
+            ),
+            item.note && h('p', { className: 'drawer-note' }, item.note),
+            h('div', { className: 'drawer-kv-card' }, ...kvRows),
+            fieldsCard && h('div', { className: 'drawer-section-label' }, `扩展字段 (${fieldsToRender.length})`),
+            fieldsCard,
+            h('div', { className: 'drawer-kv-card' },
+              h('div', { className: 'drawer-kv-row drawer-guard-row' },
+                h('div', {},
+                  h('div', { className: 'drawer-guard-title' }, 'MCP AI 读取保护'),
+                  h('div', { className: 'muted', style: 'font-size:.78rem' }, item.aiBlocked ? '已禁止 AI 读取此配置的任何信息' : '已授权受信任本机 AI 客户端读取非敏感元数据'),
+                ),
+                h('span', { className: item.aiBlocked ? 'tag entity-card-badge-warn' : 'tag entity-card-badge-ready' }, item.aiBlocked ? 'AI 隔离' : '允许读取'),
+              ),
+            ),
+            h('div', { className: 'drawer-foot' },
+              h('div', { className: 'drawer-foot-left' },
+                web && button('打开站点', () => openConfigSite(item)),
+                button('AI 引用', () => ctx.run(() => ctx.call('config.copy', { id: item.id }), { success: '无秘密引用已复制。' })),
+                button('副本', () => { ctx.closeDrawer(); void duplicate(item); }),
+              ),
+              button('编辑配置', () => { ctx.closeDrawer(); editConfig(ctx, item, items); }, 'primary'),
+            ),
+          ];
+          ctx.openDrawer(nodes, { onClose: () => { secretData = null; secretRevealed = false; } });
+        };
+        renderDrawerContent();
+      };
+
+      const displayType = String(item.type || '').toLowerCase() === 'web' ? 'Web' : (item.type || '');
+      const subtitleText = [displayType, item.fields?.length ? `${item.fields.length} 扩展字段` : ''].filter(Boolean).join(' · ') || '配置项';
       const card = h('article', {
-        className: selection.has(id) ? 'favorite-card is-selected' : 'favorite-card',
+        className: selection.has(id) ? 'favorite-card config-card is-selected' : 'favorite-card config-card',
+        'data-accent': cardAccent,
         tabindex: '0',
         role: 'group',
         'aria-label': item.name,
         onClick: (event) => {
           if (event.target.closest('button, input, label, a')) return;
-          void primaryAction();
+          openConfigDrawer();
         },
         onKeydown: (event) => {
           if (event.target !== card) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            void primaryAction();
+            openConfigDrawer();
           }
         },
       },
         glowEl,
+        checkbox,
         h('div', { className: 'favorite-card-body' },
           h('div', { className: 'favorite-card-head' },
             avatarEl,
             h('div', { className: 'favorite-card-titles' },
-              h('h3', { className: 'favorite-card-title', title: item.name }, item.name),
-              item.address
-                ? h('button', {
-                    type: 'button',
-                    className: 'favorite-card-url mono is-copyable',
-                    title: `${item.address}（点击复制地址）`,
-                    onClick: stopAnd(() => copyAddress()),
-                  }, display)
-                : h('div', { className: 'favorite-card-url mono' }, '未填写地址'),
+              h('button', {
+                type: 'button',
+                className: 'favorite-card-title-btn',
+                title: `${item.name}（点击查看完整详情）`,
+                onClick: stopAnd(() => openConfigDrawer()),
+              }, item.name),
+              h('div', { className: 'config-card-sub' }, subtitleText),
             ),
-            checkbox,
+            item.environment && h('span', { className: 'env-pill-badge', title: item.environment }, item.environment),
           ),
-          descText && h('p', { className: 'favorite-card-desc', title: descText }, descText),
-          h('div', { className: 'favorite-card-foot' },
+          h('div', { className: 'host-line' },
+            h('button', {
+              type: 'button',
+              className: 'favorite-card-url mono is-copyable',
+              title: item.address ? `${item.address}（点击复制地址）` : '未填写地址',
+              onClick: stopAnd(() => item.address && copyAddress()),
+            }, display || '未填写地址'),
+            item.address && iconButton('copy', `复制 ${item.name} 的地址`, stopAnd(() => copyAddress()), 'host-copy-btn'),
+          ),
+          h('div', { className: 'favorite-card-foot config-card-foot' },
             h('div', { className: 'favorite-card-meta' },
-              item.environment && h('span', { className: 'favorite-card-group' }, item.environment),
-              item.type && h('small', { className: 'tag' }, item.type),
-              item.hasSecret && h('small', { className: 'tag entity-card-badge-ready' }, '已加密'),
-              item.aiBlocked && h('small', { className: 'tag entity-card-badge-warn' }, 'AI 禁用'),
-              item.fields?.length ? h('small', { className: 'favorite-card-group' }, `${item.fields.length} 字段`) : null,
+              item.username && h('span', { className: 'config-cred-user mono', title: item.username }, item.username),
+              item.hasSecret && h('span', { className: 'config-flag is-ready', title: '已加密保存密码' }, '● 已加密'),
+              item.aiBlocked && h('span', { className: 'config-flag is-lock', title: '禁止 AI 读取此配置' }, 'AI 隔离'),
+              !item.username && !item.hasSecret && !item.aiBlocked && h('span', { className: 'config-cred-user' }, '点击查看详情'),
             ),
             h('div', { className: 'favorite-card-actions' },
-              web
-                ? iconButton('open', `打开 ${item.name}`, stopAnd(() => openConfigSite(item)))
-                : (item.address && iconButton('copy', `复制 ${item.name} 的地址`, stopAnd(() => copyAddress()))),
+              web && iconButton('open', `打开 ${item.name}`, stopAnd(() => openConfigSite(item))),
               item.hasSecret && iconButton('eye', `查看 ${item.name} 的秘密`, stopAnd(() => viewConfigSecret(ctx, item))),
               iconButton('link', `复制 ${item.name} 的 AI 引用`, stopAnd(() => ctx.run(() => ctx.call('config.copy', { id: item.id }), { success: '无秘密引用已复制。' }))),
-              iconButton('clone', `创建 ${item.name} 的副本`, stopAnd(() => duplicate(item))),
               iconButton('edit', `编辑 ${item.name}`, stopAnd(() => editConfig(ctx, item, items))),
             ),
           ),
@@ -902,7 +1027,13 @@ async function configView(ctx) {
 
     const gridScroll = h('div', { className: 'favorite-grid-scroll', tabindex: '0', role: 'region', 'aria-label': '环境配置卡片列表' },
       h('div', { className: 'favorite-grid' }, cardEntries.map((entry) => entry.card)));
-    content.replaceChildren(...[bar.node, gridScroll, page.last && pagination(page, sorted.length, update)].filter(Boolean));
+    const cfgFooter = page.last
+      ? pagination(page, sorted.length, update)
+      : h('footer', { className: 'stage-inline-footer' },
+          h('span', {}, `共 ${items.length} 条环境配置 · 点按卡片查看完整凭据与扩展字段`),
+          h('span', { className: 'mono' }, `当前显示 ${sorted.length} 项`),
+        );
+    content.replaceChildren(...[bar.node, gridScroll, cfgFooter].filter(Boolean));
   };
   const change = (key, value) => {
     state[key] = value;
@@ -919,7 +1050,28 @@ async function configView(ctx) {
     }
     return listFilter(label, values.map((value) => [value, value]), state[key] || '', (value) => change(key, value));
   };
-  const environment = configFilter('环境', 'environment', 'configEnvironment');
+  const envValues = suggestions(items.map((item) => item.environment), []).filter((v) => items.some((it) => it.environment === v));
+  if (state.configEnvironment && !envValues.includes(state.configEnvironment)) {
+    state.configEnvironment = '';
+    selection.clear();
+  }
+  const envPillGroup = h('div', { className: 'env-pill-ribbon', role: 'group', 'aria-label': '按环境筛选' });
+  const renderEnvPills = () => {
+    const pills = ['', ...envValues].map((val) => {
+      const active = (state.configEnvironment || '') === val;
+      return h('button', {
+        type: 'button',
+        className: `env-filter-pill${active ? ' is-active' : ''}`,
+        'aria-pressed': String(active),
+        onClick: () => {
+          change('configEnvironment', val);
+          renderEnvPills();
+        },
+      }, h('span', { className: 'ef-dot', 'aria-hidden': 'true' }), val || '全部');
+    });
+    envPillGroup.replaceChildren(...pills);
+  };
+  renderEnvPills();
   const type = configFilter('类型', 'type', 'configType');
   const sortSelect = h('select', {
     'aria-label': '排序',
@@ -928,15 +1080,21 @@ async function configView(ctx) {
   sortSelect.value = state.configSortKey || '';
   const clearFilters = () => {
     const input = filter.querySelector('input');
-    input.value = environment.querySelector('select').value = type.querySelector('select').value = sortSelect.value = '';
+    input.value = type.querySelector('select').value = sortSelect.value = '';
     state.configEnvironment = state.configType = state.configSortKey = '';
+    renderEnvPills();
     change('query', '');
     input.focus();
   };
   const cfgFilterStatus = filterStatus(clearFilters);
   update(state.configPage || 0);
-  return { actions: [button('新建配置', add, 'primary')], sections: [panel('环境配置', h('div', { className: 'list-stack' },
-    h('div', { className: 'toolbar' }, filter, actions(environment, type, h('label', {}, '排序', sortSelect), cfgFilterStatus.node)), content))] };
+  const topRibbon = h('div', { className: 'stage-control-ribbon' },
+    envPillGroup,
+    h('span', { className: 'ribbon-divider', 'aria-hidden': 'true' }),
+    filter,
+    actions(type, h('label', {}, '排序', sortSelect), cfgFilterStatus.node),
+  );
+  return { actions: [button('新建配置', add, 'primary')], sections: [topRibbon, panel('', h('div', { className: 'list-stack' }, content), null, { ariaLabel: '环境配置' })] };
 }
 
 const envPathSeparator = () => (isMacPlatform() ? ':' : ';');
@@ -1083,10 +1241,30 @@ function editEnv(ctx, scope, item) {
   });
 }
 
-function envValueCell(value, showValues) {
+function envValueCell(value, visible, name = '', onCopySeg = null) {
   if (typeof value !== 'string') return h('span', { className: 'muted' }, '值不可用');
   if (value === '') return h('span', { className: 'muted' }, '空值');
-  if (!showValues) return h('span', { className: 'muted' }, '已隐藏');
+  if (!visible) {
+    const isPath = isPathListEnv(name, value);
+    const hint = isPath
+      ? `路径列表 · ${value.split(envPathSeparator()).filter(Boolean).length} 项`
+      : `${value.length} 字符`;
+    return h('span', { className: 'env-masked-wrap' },
+      h('span', { className: 'env-masked-pill', title: '点击右侧眼睛图标查看变量值' }, '••••••'),
+      h('span', { className: 'env-masked-meta mono' }, hint),
+    );
+  }
+  if (isPathListEnv(name, value)) {
+    const segs = value.split(envPathSeparator()).map((s) => s.trim()).filter(Boolean);
+    if (segs.length > 1) {
+      return h('div', { className: 'env-path-chips' }, ...segs.map((seg) => h('button', {
+        type: 'button',
+        className: 'env-path-chip mono',
+        title: `${seg}（点击复制单条路径）`,
+        onClick: () => onCopySeg?.(seg),
+      }, seg)));
+    }
+  }
   const text = h('code', { className: 'credential-value' }, value);
   return value.trim() ? text : h('span', {}, h('small', {}, '仅空白字符'), text);
 }
@@ -1101,6 +1279,7 @@ async function envView(ctx) {
   const add = () => editEnv(ctx, scope);
   let showValues = false;
   let systemValuesConfirmed = false;
+  const revealedRows = new Set();
   const remove = (names) => ctx.remove({ title: '删除环境变量', description: `从${scope === 'system' ? '系统' : '当前用户'}环境删除 ${names.length} 个变量。`,
     action: 'env.delete', payload: { scope, names }, after: selection.clear });
   const switchScope = (nextScope) => {
@@ -1117,7 +1296,7 @@ async function envView(ctx) {
   const content = h('div', { className: 'list-stack' });
   const update = () => {
     const { envQuery = '', envPage = 0 } = state;
-    const filtered = items.filter(({ name, value }) => textMatches(envQuery, showValues ? [name, value] : [name]));
+    const filtered = items.filter(({ name, value }) => textMatches(envQuery, (showValues || revealedRows.has(name)) ? [name, value] : [name]));
     const sort = tableSort(state, 'envSort', () => { state.envPage = 0; update(); });
     const sorted = sortBy(filtered, sort.key, sort.direction, { name: (item) => item.name, value: (item) => item.value });
     const page = pageSlice(sorted, envPage);
@@ -1126,15 +1305,45 @@ async function envView(ctx) {
       content.replaceChildren(empty('此范围没有环境变量', '选择另一作用范围，或新增一个变量。', button('新增变量', add)));
       return;
     }
+    const envFooter = page.last
+      ? pagination(page, filtered.length, (index) => { state.envPage = index; update(); })
+      : h('footer', { className: 'stage-inline-footer' },
+          h('span', {}, `${scope === 'system' ? '系统级' : '当前用户'}环境变量 · 共 ${items.length} 项`),
+          h('span', { className: 'mono' }, `当前显示 ${filtered.length} 项`),
+        );
     content.replaceChildren(...sortableCollection({ title: '变量列表', items: page.rows, sort,
       columns: [{ label: '名称', key: 'name' }, { label: '值', key: 'value' }, '操作'],
-      row: (item) => ({ key: item.name, label: item.name, cells: [h('code', {}, item.name), envValueCell(item.value, showValues)],
-        controls: [
-          iconButton('copy', `复制 ${item.name} 的值`, () => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: String(item.value ?? '') }), { success: `已复制 ${item.name} 的变量值。` })),
-          editButton(item, () => editEnv(ctx, scope, item)),
-        ] }),
+      row: (item) => {
+        const rowVisible = showValues || revealedRows.has(item.name);
+        const toggleRowBtn = iconButton(rowVisible ? 'eyeOff' : 'eye', `${rowVisible ? '隐藏' : '查看'} ${item.name} 的值`, () => {
+          if (showValues) {
+            showValues = false;
+            revealedRows.clear();
+            for (const entry of items) {
+              if (entry.name !== item.name) revealedRows.add(entry.name);
+            }
+            syncVisibility();
+          } else if (revealedRows.has(item.name)) {
+            revealedRows.delete(item.name);
+          } else {
+            revealedRows.add(item.name);
+          }
+          update();
+        });
+        toggleRowBtn.setAttribute('aria-pressed', String(rowVisible));
+        return {
+          key: item.name,
+          label: item.name,
+          cells: [h('code', {}, item.name), envValueCell(item.value, rowVisible, item.name, (seg) => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: seg }), { success: '已复制路径条目。' }))],
+          controls: [
+            toggleRowBtn,
+            iconButton('copy', `复制 ${item.name} 的值`, () => ctx.run(() => ctx.call('quick.copy', { kind: 'plain', text: String(item.value ?? '') }), { success: `已复制 ${item.name} 的变量值。` })),
+            editButton(item, () => editEnv(ctx, scope, item)),
+          ],
+        };
+      },
       selection, commands: [['删除', remove, 'danger']], filtered: Boolean(envQuery.trim()),
-    }).filter(Boolean), ...(page.last ? [pagination(page, filtered.length, (index) => { state.envPage = index; update(); })] : []));
+    }).filter(Boolean), envFooter);
   };
   const filter = search('搜索', state.envQuery || '', (value) => {
     state.envQuery = value;
@@ -1142,9 +1351,10 @@ async function envView(ctx) {
     selection.clear();
     update();
   });
-  const label = '显示变量值';
+  const label = '显示全部变量值';
   const setVisibility = (visible) => {
     showValues = visible;
+    revealedRows.clear();
     if (state.envQuery?.trim()) {
       state.envPage = 0;
       selection.clear();
@@ -1152,7 +1362,7 @@ async function envView(ctx) {
     syncVisibility();
     update();
   };
-  const visibility = iconButton('eye', label, () => {
+  const visibility = button('显示全部', () => {
     if (scope === 'system' && !showValues && !systemValuesConfirmed) {
       ctx.prompt({
         title: '显示系统变量值',
@@ -1169,17 +1379,22 @@ async function envView(ctx) {
       return;
     }
     setVisibility(!showValues);
-  });
+  }, 'env-reveal-all-btn');
   const syncVisibility = () => {
-    setButtonIcon(visibility, showValues ? 'eyeOff' : 'eye', label);
+    visibility.textContent = showValues ? '隐藏全部' : '显示全部';
     visibility.setAttribute('aria-pressed', String(showValues));
-    visibility.title = showValues ? '隐藏变量值' : label;
-    filter.querySelector('input').placeholder = showValues ? '变量名或变量值' : '变量名';
+    visibility.title = showValues ? '隐藏全部变量值' : '明文显示全部变量值';
+    filter.querySelector('input').placeholder = showValues ? '搜索变量名或变量值' : '搜索变量名';
   };
   syncVisibility();
   update();
-  return { actions: [button('新增变量', add, 'primary')], sections: [panel('变量列表', h('div', { className: 'list-stack' },
-    h('div', { className: 'toolbar env-toolbar' }, scopeSwitch, filter, actions(visibility)), content))] };
+  const envRibbon = h('div', { className: 'stage-control-ribbon' },
+    scopeSwitch,
+    h('span', { className: 'ribbon-divider', 'aria-hidden': 'true' }),
+    filter,
+    actions(visibility),
+  );
+  return { actions: [button('新增变量', add, 'primary')], sections: [envRibbon, panel('', h('div', { className: 'list-stack' }, content), null, { ariaLabel: '变量列表' })] };
 }
 
 export const environmentPages = {
