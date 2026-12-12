@@ -85,6 +85,9 @@ type Service struct {
 	evStatusAt             time.Time
 	evStatusInst           string
 	evStatusCache          winsys.EverythingStatus
+	fileSearchMu           sync.Mutex
+	fileSearchGen          uint64
+	fileSearchCancel       context.CancelFunc
 	mwListCacheMu          sync.Mutex
 	mwListCacheAt          time.Time
 	mwListCacheSeq         uint64

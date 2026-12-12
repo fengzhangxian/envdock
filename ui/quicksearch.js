@@ -1014,13 +1014,34 @@ function loadMoreFiles() {
     });
 }
 
+const COMMON_LOCAL_FILE_EXTS = new Set([
+  'exe', 'dll', 'msi', 'bat', 'cmd', 'ps1', 'lnk', 'scr', 'sys', 'drv', 'ocx', 'cpl',
+  'ini', 'cfg', 'conf', 'log', 'txt', 'md', 'mdx', 'rst', 'rtf', 'pdf', 'csv', 'tsv',
+  'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'wps', 'epub',
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso', 'dmg', 'apk', 'ipa', 'deb', 'rpm',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'icns', 'psd', 'tif', 'tiff',
+  'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'mp4', 'mkv', 'avi', 'mov', 'wmv', 'webm',
+  'go', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'java', 'kt', 'class', 'jar', 'war',
+  'c', 'cpp', 'cc', 'h', 'hpp', 'cs', 'rs', 'rb', 'php', 'lua', 'swift', 'scala', 'vue',
+  'css', 'scss', 'less', 'html', 'htm', 'xml', 'json', 'jsonc', 'yaml', 'yml', 'toml', 'sql',
+  'sh', 'bash', 'zsh', 'vbs', 'reg', 'tmp', 'dmp', 'bak', 'old', 'db', 'sqlite', 'lock', 'env',
+]);
+
 function looksLikeDirectURL(text) {
   const s = text.trim();
   if (!s || /\s/.test(s)) return null;
   if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(s)) return s;
   if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$/i.test(s)) return `http://${s}`;
   if (/^(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}(?::\d+)?(?:[/?#].*)?$/.test(s)) return `http://${s}`;
-  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#].*)?$/i.test(s) && /\.[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(s)) return `https://${s}`;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#].*)?$/i.test(s) && /\.[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(s)) {
+    // Do not misclassify local filenames like "geek.exe", "config.json", or "main.go" as web URLs.
+    if (!/[/?#:]/.test(s)) {
+      const dot = s.lastIndexOf('.');
+      const ext = dot >= 0 ? s.slice(dot + 1).toLowerCase() : '';
+      if (COMMON_LOCAL_FILE_EXTS.has(ext)) return null;
+    }
+    return `https://${s}`;
+  }
   return null;
 }
 
@@ -3542,6 +3563,9 @@ function buildEmptyStateNode(activeCat, text) {
       return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
     }
   }
+  if (activeCat === 'all' && state.fileError) {
+    return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
+  }
   return h('div', { className: 'empty-state' },
     h('strong', {}, '没有匹配的结果'),
     '试试全拼、首字母、空格组合，或按 Tab 切换分类；输入完整网址也可直接打开。',
@@ -3901,9 +3925,13 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   } else if (entries.length > maxVisible) {
     resultSummary.textContent = `显示前 ${maxVisible} / 共 ${entries.length} 条`;
   } else {
-    resultSummary.textContent = state.fileLoading && (activeCat === 'all' || activeCat === 'file')
-      ? `找到 ${entries.length} 条（文件检索中…）`
-      : `找到 ${entries.length} 条结果`;
+    if (state.fileLoading && (activeCat === 'all' || activeCat === 'file')) {
+      resultSummary.textContent = `找到 ${entries.length} 条（文件检索中…）`;
+    } else if (state.fileError && activeCat === 'all') {
+      resultSummary.textContent = `找到 ${entries.length} 条（文件搜索失败：${state.fileError}）`;
+    } else {
+      resultSummary.textContent = `找到 ${entries.length} 条结果`;
+    }
   }
 
   if (!state.visibleEntries.length) {

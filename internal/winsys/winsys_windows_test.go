@@ -600,6 +600,75 @@ func TestEverythingIPCEncodeDecodeAndWindowRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEverythingLiveGeekAndSpeedIfRunning(t *testing.T) {
+	if os.Getenv("CI") != "" {
+		t.Skip("live Everything benchmark runs on local Windows host")
+	}
+	st := DetectEverything("")
+	if !st.Available {
+		t.Skip("Everything not running on test machine")
+	}
+
+	WarmEverythingIndex("")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		everythingHanziIdx.mu.RLock()
+		ready := everythingHanziIdx.ready
+		everythingHanziIdx.mu.RUnlock()
+		if ready {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	rules := FileSearchRules{
+		PriorityDirs: DefaultPriorityDirs(),
+		ExcludeNoise: true,
+	}
+
+	InvalidateEverythingCache()
+	for _, q := range []string{"geek.exe", "geek", "geek64.exe", "zhoubao", "zb", "zhoub", "zb docx", "code"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2000*time.Millisecond)
+		t0 := time.Now()
+		res, err := QueryEverythingWithRules(ctx, q, 0, 25, "", rules)
+		dur := time.Since(t0)
+		cancel()
+		if err != nil {
+			t.Fatalf("QueryEverythingWithRules(%q) failed in %v: %v", q, dur, err)
+		}
+		top := ""
+		if len(res.Items) > 0 {
+			top = res.Items[0].Path
+		}
+		t.Logf("COLD %-12q -> total=%-6d items=%-2d time=%-8v top=%q", q, res.Total, len(res.Items), dur.Round(time.Microsecond), top)
+	}
+
+	InvalidateEverythingCache()
+	for _, q := range []string{"gee", "geek", "geek.exe", "zhoubao", "zb"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2000*time.Millisecond)
+		t0 := time.Now()
+		res, err := QueryEverythingWithRules(ctx, q, 0, 25, "", rules)
+		dur := time.Since(t0)
+		cancel()
+		if err != nil {
+			t.Fatalf("incremental QueryEverythingWithRules(%q) failed: %v", q, err)
+		}
+		t.Logf("INCR %-12q -> total=%-6d items=%-2d time=%-8v", q, res.Total, len(res.Items), dur.Round(time.Microsecond))
+	}
+
+	for _, q := range []string{"geek.exe", "zhoubao"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2000*time.Millisecond)
+		t0 := time.Now()
+		res, err := QueryEverythingWithRules(ctx, q, 0, 25, "", rules)
+		dur := time.Since(t0)
+		cancel()
+		if err != nil {
+			t.Fatalf("cached QueryEverythingWithRules(%q) failed: %v", q, err)
+		}
+		t.Logf("HOT  %-12q -> total=%-6d items=%-2d time=%-8v", q, res.Total, len(res.Items), dur.Round(time.Microsecond))
+	}
+}
+
 func TestShellFileDataObjectAndDropFilesPayload(t *testing.T) {
 	// 1. Verify DROPFILES binary encoding (20-byte header + UTF-16LE + double NUL).
 	samplePath := `D:\Docs\周报 2026.docx`

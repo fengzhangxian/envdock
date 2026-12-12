@@ -118,6 +118,36 @@ func TestExpandEverythingPinyinQuery(t *testing.T) {
 			in:           "chrome",
 			wantUnchange: true,
 		},
+		{
+			name:         "english_geek_unchanged",
+			in:           "geek",
+			wantUnchange: true,
+		},
+		{
+			name:         "english_geek_exe_unchanged",
+			in:           "geek.exe",
+			wantUnchange: true,
+		},
+		{
+			name:         "english_code_exe_unchanged",
+			in:           "code.exe",
+			wantUnchange: true,
+		},
+		{
+			name:         "english_bin_exe_unchanged",
+			in:           "bin.exe",
+			wantUnchange: true,
+		},
+		{
+			name:         "english_4letter_words_unchanged",
+			in:           "node",
+			wantUnchange: true,
+		},
+		{
+			name:         "english_tool_unchanged",
+			in:           "tool",
+			wantUnchange: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -302,5 +332,86 @@ func TestEverythingLiveEnglishFuzzyQueryIfRunning(t *testing.T) {
 		if !found {
 			t.Errorf("live English fuzzy %q did not find expected %q in top %d items: %v", tc.query, tc.wantSubstr, len(res.Items), top3)
 		}
+	}
+}
+
+func TestInMemoryHanziPinyinMatcherAndAnchorHelpers(t *testing.T) {
+	rawFiles := []FileSearchItem{
+		{Name: "周报_2026.docx", Dir: `D:\work`, Path: `D:\work\周报_2026.docx`},
+		{Name: "项目方案.pdf", Dir: `D:\work`, Path: `D:\work\项目方案.pdf`},
+		{Name: "反感记录.txt", Dir: `D:\work`, Path: `D:\work\反感记录.txt`},
+		{Name: "赢他IoT架构.md", Dir: `D:\work`, Path: `D:\work\赢他IoT架构.md`},
+		{Name: "绿色主题配置.json", Dir: `D:\work`, Path: `D:\work\绿色主题配置.json`},
+		{Name: "重启服务脚本.ps1", Dir: `D:\work`, Path: `D:\work\重启服务脚本.ps1`},
+		{Name: "微信开发者工具.lnk", Dir: `D:\work`, Path: `D:\work\微信开发者工具.lnk`},
+	}
+	indexed := make([]IndexedHanziFile, 0, len(rawFiles))
+	for _, it := range rawFiles {
+		idx, ok := PrepareIndexedHanziFile(it)
+		if !ok {
+			t.Fatalf("PrepareIndexedHanziFile(%q) returned false", it.Name)
+		}
+		indexed = append(indexed, idx)
+	}
+
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"zhoubao", "周报_2026.docx"},
+		{"zb", "周报_2026.docx"},
+		{"zhoub", "周报_2026.docx"},
+		{"zhb", "周报_2026.docx"},
+		{"zb docx", "周报_2026.docx"},
+		{"zhoubao.docx", "周报_2026.docx"},
+		{"zb2026", "周报_2026.docx"},
+		{"fangan", "项目方案.pdf"},
+		{"fangan", "反感记录.txt"},
+		{"ext:pdf fangan", "项目方案.pdf"},
+		{"yinta", "赢他IoT架构.md"},
+		{"luse", "绿色主题配置.json"},
+		{"chongqi", "重启服务脚本.ps1"},
+		{"wxkfgj", "微信开发者工具.lnk"},
+		{"项目fa", "项目方案.pdf"},
+	}
+	for _, tc := range cases {
+		compiled, ok := CompileHanziPinyinQuery(tc.query)
+		if !ok {
+			t.Fatalf("CompileHanziPinyinQuery(%q) = false, want true", tc.query)
+		}
+		found := false
+		for i := range indexed {
+			if compiled.Match(&indexed[i]) && indexed[i].Item.Name == tc.want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("in-memory Hanzi matcher for %q did not match %q", tc.query, tc.want)
+		}
+	}
+
+	// English filenames must NOT trigger Pinyin compilation.
+	for _, nonPinyin := range []string{"geek", "geek.exe", "code.exe", "node", "docker", "chrome"} {
+		if _, ok := CompileHanziPinyinQuery(nonPinyin); ok {
+			t.Errorf("CompileHanziPinyinQuery(%q) = true, want false", nonPinyin)
+		}
+	}
+
+	// Anchor query helper checks.
+	if q, ok := BuildEverythingAnchorQuery("geek.exe", FileSearchRules{ExcludeNoise: true}); !ok || !strings.HasPrefix(q, "wfn:geek.exe ") {
+		t.Fatalf("BuildEverythingAnchorQuery(geek.exe) = (%q, %v)", q, ok)
+	}
+	if q, ok := BuildEverythingAnchorQuery("geek", FileSearchRules{ExcludeNoise: true}); !ok || !strings.HasPrefix(q, "startwith:geek ") {
+		t.Fatalf("BuildEverythingAnchorQuery(geek) = (%q, %v)", q, ok)
+	}
+
+	// Prefix narrowing must refuse narrowing when child newly exempts a noise keyword.
+	rules := FileSearchRules{ExcludeNoise: true}
+	if canNarrowFromParent("te", "temp", rules) {
+		t.Fatal("canNarrowFromParent(te -> temp) must be false when ExcludeNoise is active")
+	}
+	if !canNarrowFromParent("gee", "geek.exe", rules) {
+		t.Fatal("canNarrowFromParent(gee -> geek.exe) must be true")
 	}
 }

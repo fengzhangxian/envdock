@@ -186,6 +186,7 @@ func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, e
 		return nil, err
 	}
 	// 释放 settingsMu 后异步通知快速搜索窗口，避免持锁期间阻塞或重入 UI 消息循环。
+	winsys.InvalidateEverythingCache()
 	s.platform.NotifyQuickSearchSettingsChanged()
 	s.wakeFavoriteSync()
 	s.wakeUpdateCheck()

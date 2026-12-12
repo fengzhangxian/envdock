@@ -17,13 +17,25 @@ const (
 )
 
 var (
-	pinyinInitOnce    sync.Once
-	pinyinExactSyl    map[string]string
-	pinyinFuzzySyl    map[string]string
-	pinyinInitialMap  [26]string
-	pinyinConsonant2  map[string]string
-	pinyinValidFuzzy  map[string]bool
-	pinyinMaxSylLen   int
+	pinyinInitOnce   sync.Once
+	pinyinExactSyl   map[string]string
+	pinyinFuzzySyl   map[string]string
+	pinyinInitialMap [26]string
+	pinyinConsonant2 map[string]string
+	pinyinValidFuzzy map[string]bool
+	pinyinMaxSylLen  int
+
+	// Reverse lookup tables for sub-millisecond in-memory Hanzi pinyin matching.
+	hanziFuzzySyls   map[rune][]string
+	hanziInitMask    map[rune]uint32
+	hanziFuzzyIMask  map[rune]uint32
+	hanziCons2Mask   map[rune]uint8
+)
+
+const (
+	hanziCons2ZH uint8 = 1 << 0
+	hanziCons2CH uint8 = 1 << 1
+	hanziCons2SH uint8 = 1 << 2
 )
 
 // commonFileExtWords are 3-4 letter non-pinyin extensions that should remain
@@ -64,6 +76,10 @@ func initPinyinTables() {
 			"ch": make(map[rune]struct{}),
 			"sh": make(map[rune]struct{}),
 		}
+		revFuzzy := make(map[rune]map[string]struct{}, 7000)
+		revInit := make(map[rune]uint32, 7000)
+		revFuzzyInit := make(map[rune]uint32, 7000)
+		revCons2 := make(map[rune]uint8, 7000)
 
 		addReading := func(syl string, ch rune) {
 			if syl == "" {
@@ -82,6 +98,13 @@ func initPinyinTables() {
 				fuzzySets[fz] = make(map[rune]struct{})
 			}
 			fuzzySets[fz][ch] = struct{}{}
+			if revFuzzy[ch] == nil {
+				revFuzzy[ch] = make(map[string]struct{}, 2)
+			}
+			revFuzzy[ch][fz] = struct{}{}
+			if len(fz) > 0 && fz[0] >= 'a' && fz[0] <= 'z' {
+				revFuzzyInit[ch] |= 1 << (fz[0] - 'a')
+			}
 
 			c0 := syl[0]
 			if c0 >= 'a' && c0 <= 'z' {
@@ -90,14 +113,19 @@ func initPinyinTables() {
 					initSets[idx] = make(map[rune]struct{})
 				}
 				initSets[idx][ch] = struct{}{}
+				revInit[ch] |= 1 << idx
+				revFuzzyInit[ch] |= 1 << idx
 			}
 			switch {
 			case strings.HasPrefix(syl, "zh") || strings.HasPrefix(syl, "z"):
 				cons2Sets["zh"][ch] = struct{}{}
+				revCons2[ch] |= hanziCons2ZH
 			case strings.HasPrefix(syl, "ch") || strings.HasPrefix(syl, "c"):
 				cons2Sets["ch"][ch] = struct{}{}
+				revCons2[ch] |= hanziCons2CH
 			case strings.HasPrefix(syl, "sh") || strings.HasPrefix(syl, "s"):
 				cons2Sets["sh"][ch] = struct{}{}
+				revCons2[ch] |= hanziCons2SH
 			}
 		}
 
@@ -145,6 +173,18 @@ func initPinyinTables() {
 		for k, v := range cons2Sets {
 			pinyinConsonant2[k] = toSortedString(v)
 		}
+		hanziFuzzySyls = make(map[rune][]string, len(revFuzzy))
+		for ch, set := range revFuzzy {
+			list := make([]string, 0, len(set))
+			for s := range set {
+				list = append(list, s)
+			}
+			sort.Strings(list)
+			hanziFuzzySyls[ch] = list
+		}
+		hanziInitMask = revInit
+		hanziFuzzyIMask = revFuzzyInit
+		hanziCons2Mask = revCons2
 	})
 }
 
@@ -261,15 +301,32 @@ func expandTokenForEverything(tok string) (string, bool) {
 
 	// Support mixed tokens such as "zhoubao.docx", "zb2026", or "项目fa" by
 	// splitting at ASCII-letter vs non-letter boundaries while keeping ".ext" literal.
+	// Guard: dotted filenames like "geek.exe", "code.exe", "bin.exe", "main.go"
+	// only expand when the stem is a valid multi-syllable full Pinyin phrase (e.g.
+	// "zhoubao.docx" -> [zhou, bao]); English filenames stay intact and literal.
 	parts := splitMixedToken(tok)
 	if len(parts) <= 1 {
 		return tok, false
+	}
+	hasDotSuffix := false
+	for _, p := range parts {
+		if strings.HasPrefix(p.text, ".") {
+			hasDotSuffix = true
+			break
+		}
 	}
 	out := make([]string, 0, len(parts))
 	expanded := false
 	for _, p := range parts {
 		if p.expandable && !expanded {
-			if branches := buildPinyinRegexBranches(strings.ToLower(p.text)); len(branches) > 0 {
+			low := strings.ToLower(p.text)
+			var branches []string
+			if hasDotSuffix {
+				branches = buildFullPinyinOnlyBranches(low, 2)
+			} else {
+				branches = buildPinyinRegexBranches(low)
+			}
+			if len(branches) > 0 {
 				out = append(out, formatEverythingOrGroup(p.text, branches))
 				expanded = true
 				continue
@@ -281,6 +338,41 @@ func expandTokenForEverything(tok string) (string, bool) {
 		return tok, false
 	}
 	return strings.Join(out, " "), true
+}
+
+func buildFullPinyinOnlyBranches(low string, minSyllables int) []string {
+	if len(low) < 2 || len(low) > 20 {
+		return nil
+	}
+	fullSegs := segmentFullPinyin(low, 2)
+	if len(fullSegs) == 0 {
+		return nil
+	}
+	var branches []string
+	seen := make(map[string]bool, 2)
+	for _, seg := range fullSegs {
+		if len(seg) < minSyllables || len(seg) > maxPinyinFullSyllables {
+			continue
+		}
+		classes := make([]string, 0, len(seg))
+		ok := true
+		for _, syl := range seg {
+			chars := pinyinFuzzySyl[normalizeFuzzyPinyinSyllable(syl)]
+			if chars == "" {
+				ok = false
+				break
+			}
+			classes = append(classes, chars)
+		}
+		if ok {
+			rx := joinCharClasses(classes, ".{0,2}")
+			if rx != "" && !seen[rx] {
+				seen[rx] = true
+				branches = append(branches, rx)
+			}
+		}
+	}
+	return branches
 }
 
 type tokenPart struct {
@@ -414,11 +506,12 @@ func buildPinyinRegexBranches(low string) []string {
 	// 3. Pure initials (e.g. "zb" -> 周报/准备, "yt" -> 云台, "wxkfgj" -> 微信开发者工具).
 	// Include alongside full-syllable match for 2-3 letter tokens (e.g. "ba" -> 把 / 备案)
 	// or whenever full-syllable segmentation did not match.
-	// Guard: 5-6 letter English words containing vowels (docker, chrome, readme,
-	// report, deploy, target, format, kernel, schema, socket, thread) should NOT
-	// expand into 5-6 giant initial character classes.
+	// Guard: 4-6 letter English words containing vowels like e/o (geek, code, node,
+	// test, tool, note, file, word, host, port) or 5-6 letter words containing a/e/o
+	// (docker, chrome, readme, report, deploy, target, format, kernel, schema, socket)
+	// should NOT expand into giant multi-hundred-Hanzi initial character classes.
 	allowInitials := n <= maxPinyinInitialLen && (len(fullSegs) == 0 || n <= 3)
-	if allowInitials && n >= 5 && strings.ContainsAny(low, "aeo") {
+	if allowInitials && ((n >= 4 && strings.ContainsAny(low, "eo")) || (n >= 5 && strings.ContainsAny(low, "aeo"))) {
 		allowInitials = false
 	}
 	if allowInitials {
@@ -463,7 +556,7 @@ func joinCharClasses(classes []string, gap string) string {
 }
 
 func isValidPinyinPiece(piece string) bool {
-	if piece == "" {
+	if piece == "" || piece == "n" {
 		return false
 	}
 	if _, ok := pinyinExactSyl[piece]; ok {
@@ -590,6 +683,20 @@ func segmentMixedPinyin(low string) []string {
 		if len(headPieces) == 0 || len(headPieces)+trailLen > maxPinyinMixedPieces {
 			continue
 		}
+		// Reject English double-vowel false splits like "geek" -> [ge, e] + k,
+		// "book" -> [bo, o] + k, "tool" -> [to, o] + l, "feed" -> [fe, e] + d.
+		if len(headPieces) >= 2 {
+			hasTrailingSoloVowel := false
+			for _, hp := range headPieces[1:] {
+				if len(hp) == 1 {
+					hasTrailingSoloVowel = true
+					break
+				}
+			}
+			if hasTrailingSoloVowel {
+				continue
+			}
+		}
 		out := make([]string, 0, len(headPieces)+trailLen)
 		out = append(out, headPieces...)
 		for i := 0; i < len(suffix); i++ {
@@ -618,5 +725,408 @@ func charsForMixedPiece(piece string) string {
 			return chars
 		}
 		return ""
+	}
+}
+
+// ============================================================================
+// Sub-millisecond in-memory Hanzi Pinyin Matcher
+// ============================================================================
+
+type hanziCharInfo struct {
+	pos       int16 // rune index in original filename
+	fuzzySyls []string
+	initMask  uint32
+	cons2Mask uint8
+}
+
+// IndexedHanziFile stores a pre-indexed Chinese filename for ultra-fast (<0.2ms)
+// in-memory Pinyin matching without running heavy PCRE regexes inside Everything.
+type IndexedHanziFile struct {
+	Item       FileSearchItem
+	NameLower  string
+	PathLower  string
+	ExtLower   string
+	AllInit    uint32 // union of exact initial bits across Hanzi in Name
+	AllFInit   uint32 // union of fuzzy initial bits across Hanzi in Name
+	HanziChars []hanziCharInfo
+}
+
+// PrepareIndexedHanziFile precomputes compact Pinyin metadata for a file whose
+// name contains at least one Hanzi character.
+func PrepareIndexedHanziFile(item FileSearchItem) (IndexedHanziFile, bool) {
+	initPinyinTables()
+	var chars []hanziCharInfo
+	var allInit, allFInit uint32
+	runeIdx := 0
+	for _, r := range item.Name {
+		if syls, ok := hanziFuzzySyls[r]; ok {
+			im := hanziInitMask[r]
+			fim := hanziFuzzyIMask[r]
+			chars = append(chars, hanziCharInfo{
+				pos:       int16(runeIdx),
+				fuzzySyls: syls,
+				initMask:  im,
+				cons2Mask: hanziCons2Mask[r],
+			})
+			allInit |= im
+			allFInit |= fim
+		}
+		runeIdx++
+	}
+	if len(chars) == 0 {
+		return IndexedHanziFile{}, false
+	}
+	nameLow := strings.ToLower(item.Name)
+	extLow := ""
+	if dot := strings.LastIndexByte(nameLow, '.'); dot >= 0 && dot+1 < len(nameLow) {
+		extLow = nameLow[dot+1:]
+	}
+	return IndexedHanziFile{
+		Item:       item,
+		NameLower:  nameLow,
+		PathLower:  strings.ToLower(item.Path),
+		ExtLower:   extLow,
+		AllInit:    allInit,
+		AllFInit:   allFInit,
+		HanziChars: chars,
+	}, true
+}
+
+type pinyinUnitKind uint8
+
+const (
+	pinyinUnitFuzzySyl pinyinUnitKind = iota
+	pinyinUnitInit1
+	pinyinUnitCons2
+)
+
+type pinyinUnit struct {
+	kind  pinyinUnitKind
+	syl   string // normalized fuzzy syllable
+	bit   uint32 // 1 << (c-'a')
+	cons2 uint8  // hanziCons2*
+}
+
+type pinyinBranchSpec struct {
+	units      []pinyinUnit
+	maxGap     int16
+	reqInit    uint32 // required exact init bits (for init1 units)
+	reqFInit   uint32 // required fuzzy init bits (for syl/cons2 units)
+}
+
+type compiledPinyinClause struct {
+	literal  string
+	branches []pinyinBranchSpec
+}
+
+// CompiledHanziQuery represents a parsed user query ready to run against an
+// in-memory slice of IndexedHanziFile entries in microseconds.
+type CompiledHanziQuery struct {
+	clauses    []compiledPinyinClause
+	extFilters []string // from ext:pdf;docx
+	hasPinyin  bool
+}
+
+// CompileHanziPinyinQuery compiles a raw user query into an in-memory matcher
+// whose semantics mirror ExpandEverythingPinyinQuery. Returns (q, true) only
+// when at least one token expands to Pinyin branches.
+func CompileHanziPinyinQuery(rawQuery string) (CompiledHanziQuery, bool) {
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return CompiledHanziQuery{}, false
+	}
+	if strings.ContainsAny(trimmed, `|<>"*?\/`) || strings.Contains(strings.ToLower(trimmed), "regex:") {
+		return CompiledHanziQuery{}, false
+	}
+	initPinyinTables()
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return CompiledHanziQuery{}, false
+	}
+
+	var q CompiledHanziQuery
+	expandedCount := 0
+	for _, tok := range fields {
+		low := strings.ToLower(tok)
+		if strings.HasPrefix(low, "ext:") {
+			rawExts := strings.TrimPrefix(low, "ext:")
+			for _, e := range strings.Split(rawExts, ";") {
+				e = strings.TrimPrefix(strings.TrimSpace(e), ".")
+				if e != "" {
+					q.extFilters = append(q.extFilters, e)
+				}
+			}
+			continue
+		}
+		// Other Everything modifiers (dm:, size:, file:, folder:, !negate) are
+		// not evaluated in-memory; bail out so Everything handles them natively.
+		if strings.ContainsRune(tok, ':') || strings.HasPrefix(tok, "!") {
+			return CompiledHanziQuery{}, false
+		}
+		if strings.HasPrefix(tok, ".") || (len(fields) > 1 && commonFileExtWords[low]) {
+			q.clauses = append(q.clauses, compiledPinyinClause{literal: low})
+			continue
+		}
+		if expandedCount >= maxPinyinExpandedTokens {
+			q.clauses = append(q.clauses, compiledPinyinClause{literal: low})
+			continue
+		}
+		if isASCIIWord(tok) {
+			specs := buildPinyinBranchSpecs(low, false)
+			if len(specs) > 0 {
+				q.clauses = append(q.clauses, compiledPinyinClause{literal: low, branches: specs})
+				q.hasPinyin = true
+				expandedCount++
+			} else {
+				q.clauses = append(q.clauses, compiledPinyinClause{literal: low})
+			}
+			continue
+		}
+		parts := splitMixedToken(tok)
+		if len(parts) <= 1 {
+			q.clauses = append(q.clauses, compiledPinyinClause{literal: low})
+			continue
+		}
+		hasDotSuffix := false
+		for _, p := range parts {
+			if strings.HasPrefix(p.text, ".") {
+				hasDotSuffix = true
+				break
+			}
+		}
+		partExpanded := false
+		for _, p := range parts {
+			pl := strings.ToLower(p.text)
+			if p.expandable && !partExpanded {
+				specs := buildPinyinBranchSpecs(pl, hasDotSuffix)
+				if len(specs) > 0 {
+					q.clauses = append(q.clauses, compiledPinyinClause{literal: pl, branches: specs})
+					q.hasPinyin = true
+					partExpanded = true
+					expandedCount++
+					continue
+				}
+			}
+			q.clauses = append(q.clauses, compiledPinyinClause{literal: pl})
+		}
+		if !partExpanded {
+			// Replace split parts with single literal token to match contiguous substring.
+			q.clauses = q.clauses[:len(q.clauses)-len(parts)]
+			q.clauses = append(q.clauses, compiledPinyinClause{literal: low})
+		}
+	}
+	return q, q.hasPinyin
+}
+
+func buildPinyinBranchSpecs(low string, fullOnlyMulti bool) []pinyinBranchSpec {
+	n := len(low)
+	if n < 2 || n > 20 {
+		return nil
+	}
+	var specs []pinyinBranchSpec
+
+	// 1. Full-syllable segmentations.
+	fullSegs := segmentFullPinyin(low, 2)
+	for _, seg := range fullSegs {
+		if fullOnlyMulti && len(seg) < 2 {
+			continue
+		}
+		if len(seg) == 0 || len(seg) > maxPinyinFullSyllables {
+			continue
+		}
+		units := make([]pinyinUnit, 0, len(seg))
+		var reqF uint32
+		ok := true
+		for _, syl := range seg {
+			fz := normalizeFuzzyPinyinSyllable(syl)
+			if pinyinFuzzySyl[fz] == "" {
+				ok = false
+				break
+			}
+			var bit uint32
+			if len(fz) > 0 && fz[0] >= 'a' && fz[0] <= 'z' {
+				bit = 1 << (fz[0] - 'a')
+			}
+			units = append(units, pinyinUnit{kind: pinyinUnitFuzzySyl, syl: fz, bit: bit})
+			reqF |= bit
+		}
+		if ok {
+			specs = append(specs, pinyinBranchSpec{units: units, maxGap: 2, reqFInit: reqF})
+		}
+	}
+	if fullOnlyMulti {
+		return specs
+	}
+
+	// 2. Mixed full-syllable + consonant/initial segmentation.
+	if len(fullSegs) == 0 {
+		if mixed := segmentMixedPinyin(low); len(mixed) >= 2 && len(mixed) <= maxPinyinMixedPieces {
+			units := make([]pinyinUnit, 0, len(mixed))
+			var reqI, reqF uint32
+			ok := true
+			for _, piece := range mixed {
+				switch {
+				case len(piece) == 1 && piece[0] >= 'a' && piece[0] <= 'z':
+					if pinyinInitialMap[piece[0]-'a'] == "" {
+						ok = false
+						break
+					}
+					bit := uint32(1) << (piece[0] - 'a')
+					units = append(units, pinyinUnit{kind: pinyinUnitInit1, bit: bit})
+					reqI |= bit
+				case isValidPinyinPiece(piece):
+					fz := normalizeFuzzyPinyinSyllable(piece)
+					if pinyinFuzzySyl[fz] == "" {
+						ok = false
+						break
+					}
+					var bit uint32
+					if len(fz) > 0 && fz[0] >= 'a' && fz[0] <= 'z' {
+						bit = 1 << (fz[0] - 'a')
+					}
+					units = append(units, pinyinUnit{kind: pinyinUnitFuzzySyl, syl: fz, bit: bit})
+					reqF |= bit
+				case piece == "zh":
+					units = append(units, pinyinUnit{kind: pinyinUnitCons2, cons2: hanziCons2ZH})
+					reqF |= 1 << ('z' - 'a')
+				case piece == "ch":
+					units = append(units, pinyinUnit{kind: pinyinUnitCons2, cons2: hanziCons2CH})
+					reqF |= 1 << ('c' - 'a')
+				case piece == "sh":
+					units = append(units, pinyinUnit{kind: pinyinUnitCons2, cons2: hanziCons2SH})
+					reqF |= 1 << ('s' - 'a')
+				default:
+					ok = false
+				}
+				if !ok {
+					break
+				}
+			}
+			if ok {
+				specs = append(specs, pinyinBranchSpec{units: units, maxGap: 2, reqInit: reqI, reqFInit: reqF})
+			}
+		}
+	}
+
+	// 3. Pure initials.
+	allowInitials := n <= maxPinyinInitialLen && (len(fullSegs) == 0 || n <= 3)
+	if allowInitials && ((n >= 4 && strings.ContainsAny(low, "eo")) || (n >= 5 && strings.ContainsAny(low, "aeo"))) {
+		allowInitials = false
+	}
+	if allowInitials {
+		units := make([]pinyinUnit, 0, n)
+		var reqI uint32
+		ok := true
+		for i := 0; i < n; i++ {
+			c := low[i]
+			if c < 'a' || c > 'z' || pinyinInitialMap[c-'a'] == "" {
+				ok = false
+				break
+			}
+			bit := uint32(1) << (c - 'a')
+			units = append(units, pinyinUnit{kind: pinyinUnitInit1, bit: bit})
+			reqI |= bit
+		}
+		if ok {
+			gap := int16(2)
+			if n >= 4 {
+				gap = 1
+			}
+			specs = append(specs, pinyinBranchSpec{units: units, maxGap: gap, reqInit: reqI})
+		}
+	}
+
+	return specs
+}
+
+// Match reports whether an indexed Hanzi file satisfies every clause in q.
+func (q *CompiledHanziQuery) Match(f *IndexedHanziFile) bool {
+	if len(q.extFilters) > 0 {
+		matchedExt := false
+		for _, e := range q.extFilters {
+			if f.ExtLower == e {
+				matchedExt = true
+				break
+			}
+		}
+		if !matchedExt {
+			return false
+		}
+	}
+	for i := range q.clauses {
+		cl := &q.clauses[i]
+		if cl.literal != "" && strings.Contains(f.NameLower, cl.literal) {
+			continue
+		}
+		if len(cl.branches) == 0 {
+			return false
+		}
+		matchedBranch := false
+		for j := range cl.branches {
+			if matchPinyinBranch(f, &cl.branches[j]) {
+				matchedBranch = true
+				break
+			}
+		}
+		if !matchedBranch {
+			return false
+		}
+	}
+	return true
+}
+
+func matchPinyinBranch(f *IndexedHanziFile, br *pinyinBranchSpec) bool {
+	if (f.AllInit&br.reqInit) != br.reqInit || (f.AllFInit&br.reqFInit) != br.reqFInit {
+		return false
+	}
+	chars := f.HanziChars
+	nChars := len(chars)
+	nUnits := len(br.units)
+	if nChars < nUnits {
+		return false
+	}
+	var dfs func(ui, startIdx int, prevPos int16) bool
+	dfs = func(ui, startIdx int, prevPos int16) bool {
+		if ui == nUnits {
+			return true
+		}
+		u := br.units[ui]
+		limit := nChars - (nUnits - ui)
+		for ci := startIdx; ci <= limit; ci++ {
+			hc := &chars[ci]
+			if ui > 0 {
+				gap := hc.pos - prevPos - 1
+				if gap < 0 {
+					continue
+				}
+				if gap > br.maxGap {
+					// Positions are strictly increasing, so no later Hanzi can fit.
+					return false
+				}
+			}
+			if hanziMatchesUnit(hc, u) && dfs(ui+1, ci+1, hc.pos) {
+				return true
+			}
+		}
+		return false
+	}
+	return dfs(0, 0, -1)
+}
+
+func hanziMatchesUnit(hc *hanziCharInfo, u pinyinUnit) bool {
+	switch u.kind {
+	case pinyinUnitInit1:
+		return (hc.initMask & u.bit) != 0
+	case pinyinUnitCons2:
+		return (hc.cons2Mask & u.cons2) != 0
+	case pinyinUnitFuzzySyl:
+		for _, s := range hc.fuzzySyls {
+			if s == u.syl {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
 }

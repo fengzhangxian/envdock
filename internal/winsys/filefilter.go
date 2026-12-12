@@ -46,6 +46,21 @@ var defaultNoiseExclusions = []noiseRule{
 	{keyword: "pycache", pattern: `!"\__pycache__\"`},
 }
 
+var defaultNoisePathParts = []struct {
+	keyword string
+	substr  string
+}{
+	{keyword: "recycle", substr: `\$recycle.bin\`},
+	{keyword: "winsxs", substr: `\windows\winsxs\`},
+	{keyword: "prefetch", substr: `\windows\prefetch\`},
+	{keyword: "temp", substr: `\windows\temp\`},
+	{keyword: "temp", substr: `\appdata\local\temp\`},
+	{keyword: "inetcache", substr: `\appdata\local\microsoft\windows\inetcache\`},
+	{keyword: "node_modules", substr: `\node_modules\`},
+	{keyword: ".git", substr: `\.git\objects\`},
+	{keyword: "pycache", substr: `\__pycache__\`},
+}
+
 var demotedArtifactExts = map[string]int{
 	".tmp":    -18,
 	".etl":    -18,
@@ -85,6 +100,159 @@ func BuildEverythingFilteredQuery(rawQuery string, rules FileSearchRules) string
 		return expanded
 	}
 	return appendEverythingExclusions(expanded, trimmed, rules)
+}
+
+// isAdvancedEverythingQuery reports whether rawQuery already uses native
+// Everything operators or path qualifiers that must be sent untouched.
+func isAdvancedEverythingQuery(trimmed string) bool {
+	return strings.ContainsAny(trimmed, `\/|<>*"`) || strings.Contains(strings.ToLower(trimmed), "regex:")
+}
+
+// BuildEverythingLiteralQuery builds a fast literal Everything query (without
+// Pinyin regex expansion) while honoring ScopeDir and exclusion rules.
+func BuildEverythingLiteralQuery(rawQuery string, rules FileSearchRules) string {
+	trimmed := strings.TrimSpace(rawQuery)
+	scope := normalizeRuleDir(rules.ScopeDir)
+	if scope != "" {
+		if !strings.HasSuffix(scope, `\`) {
+			scope += `\`
+		}
+		if trimmed == "" {
+			return `path:"` + scope + `"`
+		}
+		return `path:"` + scope + `" ` + trimmed
+	}
+	if trimmed == "" {
+		return ""
+	}
+	if isAdvancedEverythingQuery(trimmed) {
+		return trimmed
+	}
+	return appendEverythingExclusions(trimmed, trimmed, rules)
+}
+
+// BuildEverythingAnchorQuery constructs an O(log N) Everything filename-index
+// lookup ("wfn:<name>" for dotted filenames, "startwith:<name>" for plain single
+// tokens) so older exact/prefix matches are never truncated out of DateModDesc
+// or NameAsc top windows.
+func BuildEverythingAnchorQuery(rawQuery string, rules FileSearchRules) (string, bool) {
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" || len(trimmed) < 2 || len(trimmed) > 120 {
+		return "", false
+	}
+	if isAdvancedEverythingQuery(trimmed) || strings.ContainsAny(trimmed, " \t:!") {
+		return "", false
+	}
+	scope := normalizeRuleDir(rules.ScopeDir)
+	prefix := "startwith:" + trimmed
+	if hasLikelyFileExtension(trimmed) {
+		prefix = "wfn:" + trimmed
+	}
+	if scope != "" {
+		if !strings.HasSuffix(scope, `\`) {
+			scope += `\`
+		}
+		return `path:"` + scope + `" ` + prefix, true
+	}
+	return appendEverythingExclusions(prefix, trimmed, rules), true
+}
+
+func hasLikelyFileExtension(tok string) bool {
+	dot := strings.LastIndexByte(tok, '.')
+	if dot <= 0 || dot >= len(tok)-1 {
+		return false
+	}
+	ext := tok[dot+1:]
+	if len(ext) < 1 || len(ext) > 8 {
+		return false
+	}
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchesFileSearchRules checks whether a path passes ScopeDir, default noise
+// exclusions, and custom ExcludeDirs in memory (mirroring Everything clauses).
+func MatchesFileSearchRules(pathLower, rawQuery string, rules FileSearchRules) bool {
+	lowRaw := strings.ToLower(strings.TrimSpace(rawQuery))
+	if scope := normalizeRuleDir(rules.ScopeDir); scope != "" {
+		sp := strings.ToLower(scope)
+		if !strings.HasSuffix(sp, `\`) {
+			sp += `\`
+		}
+		return strings.HasPrefix(pathLower, sp)
+	}
+	if rules.ExcludeNoise {
+		for _, nr := range defaultNoisePathParts {
+			if nr.keyword != "" && strings.Contains(lowRaw, nr.keyword) {
+				continue
+			}
+			if strings.Contains(pathLower, nr.substr) {
+				return false
+			}
+		}
+	}
+	for _, dir := range rules.ExcludeDirs {
+		clean := normalizeRuleDir(dir)
+		if clean == "" {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(clean))
+		if base != "" && len(base) >= 2 && strings.Contains(lowRaw, base) {
+			continue
+		}
+		pref := strings.ToLower(clean)
+		if !strings.HasSuffix(pref, `\`) {
+			pref += `\`
+		}
+		if strings.HasPrefix(pathLower, pref) {
+			return false
+		}
+	}
+	return true
+}
+
+func canNarrowFromParent(parentLow, childLow string, rules FileSearchRules) bool {
+	if parentLow == "" || childLow == "" || len(childLow) < len(parentLow) {
+		return false
+	}
+	// Never narrow when child introduces Everything modifiers or negation.
+	if strings.ContainsAny(childLow, ":!") || isAdvancedEverythingQuery(childLow) {
+		return false
+	}
+	// Every token in parent must be contained in child as a contiguous substring
+	// so every file matching child is guaranteed to have matched parent.
+	pFields := strings.Fields(parentLow)
+	if len(pFields) == 0 {
+		return false
+	}
+	for _, pf := range pFields {
+		if !strings.Contains(childLow, pf) {
+			return false
+		}
+	}
+	// If child newly exempts a default-noise keyword or excluded-dir basename that
+	// parent did NOT exempt, parent's results may have excluded valid matches.
+	if rules.ExcludeNoise && normalizeRuleDir(rules.ScopeDir) == "" {
+		for _, nr := range defaultNoiseExclusions {
+			if nr.keyword != "" && strings.Contains(childLow, nr.keyword) && !strings.Contains(parentLow, nr.keyword) {
+				return false
+			}
+		}
+	}
+	for _, dir := range rules.ExcludeDirs {
+		if clean := normalizeRuleDir(dir); clean != "" {
+			base := strings.ToLower(filepath.Base(clean))
+			if len(base) >= 2 && strings.Contains(childLow, base) && !strings.Contains(parentLow, base) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // EnglishFuzzyAnchorMode controls how tightly the first expanded English token

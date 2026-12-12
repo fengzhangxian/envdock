@@ -439,6 +439,9 @@ func (s *Service) quickSnapshot(ctx context.Context) (any, error) {
 		defer wg.Done()
 		if settings.QuickSearchFilesEnabled {
 			everythingStatus = s.cachedEverythingStatus(settings.EverythingInstance, false)
+			if everythingStatus.Available {
+				winsys.WarmEverythingIndex(settings.EverythingInstance)
+			}
 		} else {
 			everythingStatus = winsys.EverythingStatus{Available: false, Label: "已关闭"}
 		}

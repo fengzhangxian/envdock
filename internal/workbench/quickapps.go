@@ -29,9 +29,16 @@ const (
 	maxAppIconDiskCount = 400
 )
 
-// WarmQuickApps populates the local installed-application index in the background
-// so the first Alt+Space quick search opens with zero scan delay.
+// WarmQuickApps populates the local installed-application index and
+// Everything Hanzi Pinyin index in the background so the first Alt+Space quick
+// search opens with zero scan delay.
 func (s *Service) WarmQuickApps() {
+	go func() {
+		cfg := s.storedSettingsFallback(context.Background())
+		if cfg.QuickSearchFilesEnabled {
+			winsys.WarmEverythingIndex(cfg.EverythingInstance)
+		}
+	}()
 	_, _ = s.getInstalledApps(false)
 }
 
@@ -565,6 +572,7 @@ func (s *Service) quickExcludeDir(ctx context.Context, raw json.RawMessage) (any
 		return nil, err
 	}
 	s.settingsMu.Unlock()
+	winsys.InvalidateEverythingCache()
 	s.platform.NotifyQuickSearchSettingsChanged()
 	return map[string]any{
 		"dir":  clean,
@@ -915,7 +923,11 @@ func (s *Service) quickFileAction(ctx context.Context, raw json.RawMessage) (any
 		s.platform.EndQuickDrag(err == nil)
 		return done, err
 	case "recycle":
-		return done, winsys.MoveFilesToRecycleBin(cleanPaths)
+		err := winsys.MoveFilesToRecycleBin(cleanPaths)
+		if err == nil {
+			winsys.InvalidateEverythingCache()
+		}
+		return done, err
 	case "copyFile":
 		return done, winsys.CopyFilesToClipboard(cleanPaths)
 	case "copyPath":
@@ -1105,8 +1117,28 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 		}
 	}
 
-	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	defer cancel()
+	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	if offset == 0 {
+		s.fileSearchMu.Lock()
+		prevCancel := s.fileSearchCancel
+		s.fileSearchGen++
+		gen := s.fileSearchGen
+		s.fileSearchCancel = cancel
+		s.fileSearchMu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		defer func() {
+			s.fileSearchMu.Lock()
+			if s.fileSearchGen == gen {
+				s.fileSearchCancel = nil
+			}
+			s.fileSearchMu.Unlock()
+			cancel()
+		}()
+	} else {
+		defer cancel()
+	}
 	res, err := winsys.QueryEverythingWithRules(qctx, query, offset, limit, settings.EverythingInstance, rules)
 	if err != nil {
 		return nil, err

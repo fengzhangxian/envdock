@@ -107,6 +107,16 @@ func InstallEverything(_ context.Context, customInstance string) (EverythingStat
 	return DetectEverything(customInstance), nil
 }
 
+// WarmEverythingIndex is a no-op on macOS where Spotlight manages indexing natively.
+func WarmEverythingIndex(_ string) {}
+
+// InvalidateEverythingCache clears cached Spotlight query results.
+func InvalidateEverythingCache() {
+	spotlightCacheMu.Lock()
+	clear(spotlightCache)
+	spotlightCacheMu.Unlock()
+}
+
 // QueryEverything runs a Spotlight (mdfind) search with default rules.
 func QueryEverything(ctx context.Context, query string, offset, limit int, customInstance string) (FileSearchResult, error) {
 	return QueryEverythingWithRules(ctx, query, offset, limit, customInstance, FileSearchRules{})

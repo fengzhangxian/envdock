@@ -82,7 +82,8 @@ const (
 	everythingIPCSortDateModDesc   = 14
 	everythingIPCFlagFolder        = 0x00000001
 	everythingIPCFlagDrive         = 0x00000002
-	everythingMaxReplyBytes        = 4 << 20 // 4 MB safety cap
+	everythingMaxReplyBytes        = 16 << 20 // 16 MB safety cap (supports bulk Hanzi index fetch)
+	everythingMaxReplyItems        = 10000
 )
 
 type copyDataStruct struct {
@@ -199,9 +200,13 @@ func QueryEverything(ctx context.Context, query string, offset, maxResults int, 
 	return QueryEverythingWithRules(ctx, query, offset, maxResults, customInstance, FileSearchRules{})
 }
 
-// QueryEverythingWithRules performs a headless Everything search with Pinyin
-// fuzzy expansion, English subsequence fuzzy fallback, directory exclusion
-// clauses, and priority-folder re-ranking.
+// QueryEverythingWithRules performs a headless Everything search with:
+//   - fast literal-first IPC execution (avoiding slow full-disk PCRE scans),
+//   - O(log N) exact/prefix anchor recall so older files are never lost past DateMod top windows,
+//   - sub-millisecond in-memory Hanzi Pinyin matching backed by a background-warmed index,
+//   - prefix-narrowing cache for near-zero-latency incremental typing,
+//   - noise-exclusion fallback when an explicit filename exists only under excluded noise paths,
+//   - English subsequence fuzzy fallback and priority/usage re-ranking.
 func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResults int, customInstance string, rules FileSearchRules) (FileSearchResult, error) {
 	query = strings.TrimSpace(query)
 	scope := normalizeRuleDir(rules.ScopeDir)
@@ -222,13 +227,13 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 	if targetHwnd == 0 {
 		return FileSearchResult{Available: false, Instance: strings.TrimSpace(customInstance), Items: []FileSearchItem{}}, nil
 	}
-	searchQuery := BuildEverythingFilteredQuery(query, rules)
+
+	// Keep the background in-memory Hanzi Pinyin index warm after serving this
+	// interactive query so cold-start warmup never contends with an active keystroke.
+	defer triggerHanziIndexWarmup(targetHwnd, inst)
+
 	fetchMax := maxResults
-	// On page 0, rank results in place. Only widen the fetch window when the
-	// caller asked for a small non-paginated preview (e.g. "All" tab limit=25);
-	// for full paginated file-tab queries (limit>=50), keep fetchMax == maxResults
-	// so page 1 (offset=60) has zero dropped items and zero overlap.
-	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || scope != "" || len(rules.Usage) > 0 || searchQuery != query || isPureASCIIQuery(query))
+	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || scope != "" || len(rules.Usage) > 0 || isPureASCIIQuery(query))
 	if shouldRank && maxResults < 50 {
 		fetchMax = min(max(maxResults*3, 64), 100)
 	}
@@ -236,46 +241,212 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 	if everythingSlowDateSort.Load() {
 		sortType = everythingIPCSortNameAsc
 	}
-	res, ipcDur, err := queryEverythingWindow(ctx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, sortType)
-	// Only latch everythingSlowDateSort permanently when actual IPC execution
-	// (excluding lock queue wait and caller cancellation) for a non-regex query
-	// is slow or timed out; a heavy Pinyin regex query retries once with NameAsc
-	// without permanently disabling date-modified sorting.
-	isRegexQuery := strings.Contains(searchQuery, "regex:")
-	canceled := errors.Is(err, context.Canceled)
-	if sortType == everythingIPCSortDateModDesc && !isRegexQuery && !canceled && (err != nil || ipcDur > 450*time.Millisecond) {
-		everythingSlowDateSort.Store(true)
-		if err != nil && ctx.Err() == nil {
-			retryCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-			res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, everythingIPCSortNameAsc)
+
+	// Paginated follow-ups (offset > 0), empty-query scoped listings, or explicit
+	// advanced Everything syntax go straight to Everything untouched.
+	if offset > 0 || query == "" || isAdvancedEverythingQuery(query) {
+		searchQuery := BuildEverythingFilteredQuery(query, rules)
+		if searchQuery != query {
+			shouldRank = offset == 0
+		}
+		res, ipcDur, err := queryEverythingWindow(ctx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, sortType)
+		isRegexQuery := strings.Contains(searchQuery, "regex:")
+		canceled := errors.Is(err, context.Canceled)
+		if sortType == everythingIPCSortDateModDesc && !isRegexQuery && !canceled && (err != nil || ipcDur > 300*time.Millisecond) {
+			everythingSlowDateSort.Store(true)
+			if err != nil && ctx.Err() == nil {
+				retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+				res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, everythingIPCSortNameAsc)
+				cancel()
+			}
+		} else if sortType == everythingIPCSortDateModDesc && isRegexQuery && err != nil && !canceled && ctx.Err() == nil {
+			// Fall back to fast literal query if an advanced/paginated regex timed out.
+			litQ := BuildEverythingLiteralQuery(query, rules)
+			retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+			res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, litQ, uint32(offset), fetchMax, everythingIPCSortNameAsc)
 			cancel()
 		}
-	} else if sortType == everythingIPCSortDateModDesc && isRegexQuery && err != nil && !canceled && ctx.Err() == nil {
-		retryCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-		res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, everythingIPCSortNameAsc)
-		cancel()
+		if err == nil && shouldRank && len(res.Items) > 0 {
+			res.Items = RankFileSearchItems(res.Items, query, rules)
+			if len(res.Items) > maxResults {
+				res.Items = res.Items[:maxResults]
+			}
+		}
+		return res, err
 	}
 
-	// Tier 2: English fuzzy subsequence supplement on page 0 whenever a pure-ASCII
-	// query got fewer than 12 strong literal English filename matches (e.g. "buildwin",
-	// "envsetup", "quickjs", "shhook", "pjson", "edsetup", "dockexe", "readmd").
-	// Cascade from tightest/fastest to broadest:
-	//   1) 3-char prefix anchor ("bui*l*d*w*i*n*") — ultra-fast & highest precision
-	//   2) 1-char prefix anchor ("p*j*s*o*n*", "s*h*h*o*o*k*") if < 10 hits
-	//   3) unanchored ("*d*o*c*k*e*x*e*") if still < 10 hits
-	if err == nil && offset == 0 && query != "" && ctx.Err() == nil {
+	// Step 1: Fast literal-first query (zero PCRE regex overhead).
+	// Check prefix-narrowing cache first for sub-millisecond incremental typing.
+	rulesKey := buildRulesCacheKey(rules)
+	var res FileSearchResult
+	var err error
+	usedNarrowCache := false
+	if narrowed, ok := lookupPrefixNarrowCache(targetHwnd, inst, rulesKey, query, rules); ok {
+		res = narrowed
+		usedNarrowCache = true
+	} else {
+		litQuery := BuildEverythingLiteralQuery(query, rules)
+		var ipcDur time.Duration
+		res, ipcDur, err = queryEverythingWindow(ctx, targetHwnd, inst, litQuery, 0, fetchMax, sortType)
+		canceled := errors.Is(err, context.Canceled)
+		if sortType == everythingIPCSortDateModDesc && !canceled && (err != nil || ipcDur > 300*time.Millisecond) {
+			everythingSlowDateSort.Store(true)
+			sortType = everythingIPCSortNameAsc
+			if err != nil && ctx.Err() == nil {
+				retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+				res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, litQuery, 0, fetchMax, everythingIPCSortNameAsc)
+				cancel()
+			}
+		}
+		if err == nil && res.Total <= len(res.Items) && len(res.Items) <= 100 && !strings.ContainsAny(query, ":!") {
+			storePrefixNarrowCache(targetHwnd, inst, rulesKey, query, res)
+		}
+	}
+	if err != nil {
+		return res, err
+	}
+
+	seen := make(map[string]bool, len(res.Items)+32)
+	for _, it := range res.Items {
+		seen[strings.ToLower(it.Path)] = true
+	}
+	mergeItems := func(extra []FileSearchItem) int {
+		added := 0
+		for _, it := range extra {
+			key := strings.ToLower(it.Path)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			res.Items = append(res.Items, it)
+			added++
+		}
+		return added
+	}
+
+	// Step 2: O(log N) exact/prefix anchor recall whenever Everything truncated
+	// the literal window (res.Total > len(res.Items)), so older exact/prefix
+	// files like geek.exe or Code.exe are never pushed out by newer matches.
+	qLow := strings.ToLower(query)
+	if !usedNarrowCache && res.Total > len(res.Items) && ctx.Err() == nil {
+		exactHits := 0
+		for _, it := range res.Items {
+			nameLow := strings.ToLower(it.Name)
+			stemLow := strings.TrimSuffix(nameLow, strings.ToLower(filepath.Ext(nameLow)))
+			if nameLow == qLow || stemLow == qLow {
+				exactHits++
+			}
+		}
+		if exactHits < 3 {
+			if anchorQ, ok := BuildEverythingAnchorQuery(query, rules); ok {
+				anchorCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				anchorRes, _, anchorErr := queryEverythingWindow(anchorCtx, targetHwnd, inst, anchorQ, 0, 24, everythingIPCSortNameAsc)
+				cancel()
+				if anchorErr == nil && len(anchorRes.Items) > 0 {
+					mergeItems(anchorRes.Items)
+				}
+			}
+		}
+	}
+
+	// Step 3: Fast Hanzi Pinyin recall (<0.2ms in memory via warmed Hanzi index;
+	// gracefully falls back to Everything regex only while warming or if >50k Hanzi files).
+	compiledPinyin, hasPinyin := CompileHanziPinyinQuery(query)
+	pinyinMatched := 0
+	if hasPinyin && ctx.Err() == nil {
+		if pyItems, pyTotal, usable := searchHanziIndex(targetHwnd, &compiledPinyin, query, rules, max(fetchMax, 60)); usable {
+			shouldRank = true
+			pinyinMatched = pyTotal
+			added := mergeItems(pyItems)
+			if pyTotal > 0 {
+				res.Total += max(added, pyTotal-min(pyTotal, len(pyItems)))
+			}
+		} else {
+			// Cold start fallback: run Everything Pinyin regex with bounded budget;
+			// never discard already-fetched literal results if the regex times out.
+			pyQuery := BuildEverythingFilteredQuery(query, rules)
+			if pyQuery != "" && strings.Contains(pyQuery, "regex:") {
+				shouldRank = true
+				pyCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+				pyRes, _, pyErr := queryEverythingWindow(pyCtx, targetHwnd, inst, pyQuery, 0, fetchMax, sortType)
+				cancel()
+				if pyErr != nil && sortType == everythingIPCSortDateModDesc && ctx.Err() == nil {
+					pyCtx2, cancel2 := context.WithTimeout(ctx, 500*time.Millisecond)
+					pyRes, _, pyErr = queryEverythingWindow(pyCtx2, targetHwnd, inst, pyQuery, 0, fetchMax, everythingIPCSortNameAsc)
+					cancel2()
+				}
+				if pyErr == nil && len(pyRes.Items) > 0 {
+					added := mergeItems(pyRes.Items)
+					pinyinMatched = pyRes.Total
+					if pyRes.Total > res.Total {
+						res.Total = pyRes.Total
+					} else if added > 0 && len(res.Items) > res.Total {
+						res.Total = len(res.Items)
+					}
+				}
+			}
+		}
+	}
+
+	// Step 4: Default-noise fallback when an explicit filename returned zero hits
+	// (or a dotted filename like geek64.exe has no exact-name hit outside noise
+	// directories, e.g. running out of AppData\Local\Temp).
+	if rules.ExcludeNoise && scope == "" && len(query) >= 3 && ctx.Err() == nil {
+		if len(res.Items) == 0 && (hasLikelyFileExtension(query) || !hasPinyin || pinyinMatched == 0) {
+			noNoiseRules := rules
+			noNoiseRules.ExcludeNoise = false
+			noNoiseQ := BuildEverythingLiteralQuery(query, noNoiseRules)
+			if noNoiseQ != "" {
+				nnCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+				nnRes, _, nnErr := queryEverythingWindow(nnCtx, targetHwnd, inst, noNoiseQ, 0, fetchMax, sortType)
+				cancel()
+				if nnErr == nil && len(nnRes.Items) > 0 {
+					mergeItems(nnRes.Items)
+					res.Total = nnRes.Total
+				}
+			}
+		} else if hasLikelyFileExtension(query) && !strings.ContainsAny(query, " \t:!") {
+			hasExactFilename := false
+			for _, it := range res.Items {
+				if strings.EqualFold(it.Name, query) {
+					hasExactFilename = true
+					break
+				}
+			}
+			if !hasExactFilename {
+				noNoiseRules := rules
+				noNoiseRules.ExcludeNoise = false
+				if wfnQ, ok := BuildEverythingAnchorQuery(query, noNoiseRules); ok {
+					nnCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+					nnRes, _, nnErr := queryEverythingWindow(nnCtx, targetHwnd, inst, wfnQ, 0, 12, everythingIPCSortNameAsc)
+					cancel()
+					if nnErr == nil && len(nnRes.Items) > 0 {
+						mergeItems(nnRes.Items)
+					}
+				}
+			}
+		}
+	}
+
+	// Step 5: Tier 2 English fuzzy subsequence supplement on page 0 whenever a
+	// pure-ASCII query has no exact filename hit, no Pinyin hits, and fewer than
+	// 12 strong literal matches (skipping unnecessary wildcard scans for exact
+	// hits like geek.exe and Chinese Pinyin queries like zhoubao/zb).
+	if ctx.Err() == nil && pinyinMatched == 0 {
 		if q3, ok := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyAnchor3); ok {
 			literalHits := 0
+			hasExactName := false
 			for _, it := range res.Items {
+				nameLow := strings.ToLower(it.Name)
+				if nameLow == qLow || strings.TrimSuffix(nameLow, strings.ToLower(filepath.Ext(nameLow))) == qLow {
+					hasExactName = true
+					break
+				}
 				if HasStrongLiteralFileMatch(it.Name, query) {
 					literalHits++
 				}
 			}
-			if literalHits < 12 {
-				seen := make(map[string]bool, len(res.Items))
-				for _, it := range res.Items {
-					seen[strings.ToLower(it.Path)] = true
-				}
+			if !hasExactName && !(hasLikelyFileExtension(query) && literalHits > 0) && literalHits < 12 {
 				mergeFuzzy := func(fq string, limit int, budget time.Duration) int {
 					if ctx.Err() != nil {
 						return 0
@@ -301,15 +472,15 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 					}
 					return added
 				}
-				added := mergeFuzzy(q3, 150, 250*time.Millisecond)
+				added := mergeFuzzy(q3, 150, 220*time.Millisecond)
 				if added < 10 {
 					if q1, ok1 := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyAnchor1); ok1 && q1 != q3 {
-						added += mergeFuzzy(q1, 150, 250*time.Millisecond)
+						added += mergeFuzzy(q1, 150, 220*time.Millisecond)
 					}
 				}
 				if added < 10 {
 					if q0, ok0 := BuildEverythingEnglishFuzzyQuery(query, rules, EnglishFuzzyUnanchored); ok0 {
-						added += mergeFuzzy(q0, 150, 250*time.Millisecond)
+						added += mergeFuzzy(q0, 150, 220*time.Millisecond)
 					}
 				}
 				if added > 0 && len(res.Items) > res.Total {
@@ -319,9 +490,9 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		}
 	}
 
-	// Recall matching frequently-clicked files on page 0 so older favorites never
-	// fall off Everything's DateModified top window.
-	if err == nil && offset == 0 && query != "" && len(rules.Usage) > 0 {
+	// Step 6: Recall matching frequently-clicked files on page 0 so older favorites
+	// never fall off Everything's top window.
+	if len(rules.Usage) > 0 {
 		existing := make(map[string]bool, len(res.Items))
 		for _, it := range res.Items {
 			existing[strings.ToLower(filepath.Clean(it.Path))] = true
@@ -334,13 +505,16 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		}
 	}
 
-	if err == nil && shouldRank && len(res.Items) > 0 {
+	if shouldRank && len(res.Items) > 0 {
 		res.Items = RankFileSearchItems(res.Items, query, rules)
 		if len(res.Items) > maxResults {
 			res.Items = res.Items[:maxResults]
 		}
 	}
-	return res, err
+	if len(res.Items) > res.Total {
+		res.Total = len(res.Items)
+	}
+	return res, nil
 }
 
 var (
@@ -426,16 +600,335 @@ type everythingCachedRes struct {
 	res FileSearchResult
 }
 
+type everythingPrefixEntry struct {
+	targetHwnd uintptr
+	instance   string
+	rulesKey   string
+	queryLower string
+	items      []FileSearchItem
+	at         time.Time
+}
+
 var (
 	everythingWorkerOnce sync.Once
 	everythingWorkerErr  error
-	everythingWorkerCh   chan everythingIPCReq
+	everythingHiCh       chan everythingIPCReq
+	everythingLoCh       chan everythingIPCReq
 
 	everythingCacheMu sync.Mutex
-	everythingCache   = make(map[string]everythingCachedRes, 64)
+	everythingCache   = make(map[string]everythingCachedRes, 256)
+
+	everythingPrefixMu    sync.Mutex
+	everythingPrefixCache []everythingPrefixEntry
 )
 
-const everythingQueryCacheTTL = 2500 * time.Millisecond
+const (
+	everythingQueryCacheTTL  = 12 * time.Second
+	everythingQueryCacheCap  = 256
+	everythingPrefixCacheTTL = 12 * time.Second
+	everythingPrefixCacheCap = 32
+
+	hanziIndexMaxItems  = 50000
+	hanziIndexBatchSize = 5000
+	hanziIndexFullTTL   = 5 * time.Minute
+	hanziIndexDeltaTTL  = 25 * time.Second
+)
+
+type everythingHanziIndexState struct {
+	mu             sync.RWMutex
+	targetHwnd     uintptr
+	instance       string
+	ready          bool
+	truncated      bool
+	refreshing     bool
+	fullRefreshAt  time.Time
+	deltaRefreshAt time.Time
+	files          []IndexedHanziFile
+	byPath         map[string]int
+}
+
+var everythingHanziIdx everythingHanziIndexState
+
+// WarmEverythingIndex asynchronously populates the compact in-memory Hanzi
+// filename index so subsequent Pinyin searches complete in <0.2ms without
+// scanning the entire filesystem via Everything PCRE regexes.
+func WarmEverythingIndex(customInstance string) {
+	targetHwnd, inst := findEverythingWindow(customInstance)
+	if targetHwnd == 0 {
+		return
+	}
+	triggerHanziIndexWarmup(targetHwnd, inst)
+}
+
+// InvalidateEverythingCache clears cached Everything query results and marks
+// the incremental Hanzi index for immediate background refresh after file
+// mutations or exclusion rule changes.
+func InvalidateEverythingCache() {
+	everythingCacheMu.Lock()
+	clear(everythingCache)
+	everythingCacheMu.Unlock()
+
+	everythingPrefixMu.Lock()
+	everythingPrefixCache = nil
+	everythingPrefixMu.Unlock()
+
+	everythingHanziIdx.mu.Lock()
+	everythingHanziIdx.deltaRefreshAt = time.Time{}
+	everythingHanziIdx.mu.Unlock()
+}
+
+func triggerHanziIndexWarmup(targetHwnd uintptr, instance string) {
+	if targetHwnd == 0 {
+		return
+	}
+	now := time.Now()
+	everythingHanziIdx.mu.Lock()
+	if everythingHanziIdx.refreshing {
+		everythingHanziIdx.mu.Unlock()
+		return
+	}
+	needFull := !everythingHanziIdx.ready ||
+		everythingHanziIdx.targetHwnd != targetHwnd ||
+		now.Sub(everythingHanziIdx.fullRefreshAt) >= hanziIndexFullTTL
+	needDelta := !needFull && !everythingHanziIdx.truncated &&
+		now.Sub(everythingHanziIdx.deltaRefreshAt) >= hanziIndexDeltaTTL
+	if !needFull && !needDelta {
+		everythingHanziIdx.mu.Unlock()
+		return
+	}
+	everythingHanziIdx.refreshing = true
+	everythingHanziIdx.mu.Unlock()
+
+	if needFull {
+		go runHanziIndexFullRefresh(targetHwnd, instance)
+	} else {
+		go runHanziIndexDeltaRefresh(targetHwnd, instance)
+	}
+}
+
+func runHanziIndexFullRefresh(targetHwnd uintptr, instance string) {
+	defer func() {
+		everythingHanziIdx.mu.Lock()
+		everythingHanziIdx.refreshing = false
+		everythingHanziIdx.mu.Unlock()
+	}()
+
+	const hanziRegex = `regex:[\x{4e00}-\x{9fff}]`
+	var collected []IndexedHanziFile
+	byPath := make(map[string]int, 4096)
+	truncated := false
+	totalExpected := 0
+
+	for offset := 0; offset < hanziIndexMaxItems; offset += hanziIndexBatchSize {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		res, _, err := queryEverythingWindowPriority(ctx, targetHwnd, instance, hanziRegex, uint32(offset), hanziIndexBatchSize, everythingIPCSortDateModDesc, false)
+		cancel()
+		if err != nil {
+			// If DateModDesc is slow/disabled, retry once with NameAsc on first page.
+			if offset == 0 {
+				ctx2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
+				res, _, err = queryEverythingWindowPriority(ctx2, targetHwnd, instance, hanziRegex, 0, hanziIndexBatchSize, everythingIPCSortNameAsc, false)
+				cancel2()
+			}
+			if err != nil {
+				return
+			}
+		}
+		if offset == 0 {
+			totalExpected = res.Total
+			if totalExpected > hanziIndexMaxItems {
+				truncated = true
+			}
+			capHint := min(max(totalExpected, len(res.Items)), hanziIndexMaxItems)
+			collected = make([]IndexedHanziFile, 0, capHint)
+			byPath = make(map[string]int, capHint)
+		}
+		for _, it := range res.Items {
+			if idxItem, ok := PrepareIndexedHanziFile(it); ok {
+				if _, exists := byPath[idxItem.PathLower]; !exists {
+					byPath[idxItem.PathLower] = len(collected)
+					collected = append(collected, idxItem)
+				}
+			}
+		}
+		if len(res.Items) < hanziIndexBatchSize || offset+len(res.Items) >= totalExpected {
+			break
+		}
+	}
+
+	now := time.Now()
+	everythingHanziIdx.mu.Lock()
+	everythingHanziIdx.targetHwnd = targetHwnd
+	everythingHanziIdx.instance = instance
+	everythingHanziIdx.files = collected
+	everythingHanziIdx.byPath = byPath
+	everythingHanziIdx.truncated = truncated
+	everythingHanziIdx.ready = true
+	everythingHanziIdx.fullRefreshAt = now
+	everythingHanziIdx.deltaRefreshAt = now
+	everythingHanziIdx.mu.Unlock()
+}
+
+func runHanziIndexDeltaRefresh(targetHwnd uintptr, instance string) {
+	defer func() {
+		everythingHanziIdx.mu.Lock()
+		everythingHanziIdx.refreshing = false
+		everythingHanziIdx.mu.Unlock()
+	}()
+
+	const deltaQuery = `dm:today regex:[\x{4e00}-\x{9fff}]`
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	res, _, err := queryEverythingWindowPriority(ctx, targetHwnd, instance, deltaQuery, 0, 2000, everythingIPCSortDateModDesc, false)
+	cancel()
+	if err != nil {
+		return
+	}
+
+	now := time.Now()
+	everythingHanziIdx.mu.Lock()
+	defer everythingHanziIdx.mu.Unlock()
+	if !everythingHanziIdx.ready || everythingHanziIdx.targetHwnd != targetHwnd {
+		return
+	}
+	for _, it := range res.Items {
+		idxItem, ok := PrepareIndexedHanziFile(it)
+		if !ok {
+			continue
+		}
+		if pos, exists := everythingHanziIdx.byPath[idxItem.PathLower]; exists {
+			everythingHanziIdx.files[pos] = idxItem
+		} else if len(everythingHanziIdx.files) < hanziIndexMaxItems {
+			everythingHanziIdx.byPath[idxItem.PathLower] = len(everythingHanziIdx.files)
+			everythingHanziIdx.files = append(everythingHanziIdx.files, idxItem)
+		} else {
+			everythingHanziIdx.truncated = true
+		}
+	}
+	everythingHanziIdx.deltaRefreshAt = now
+}
+
+func searchHanziIndex(targetHwnd uintptr, compiled *CompiledHanziQuery, rawQuery string, rules FileSearchRules, maxCollect int) ([]FileSearchItem, int, bool) {
+	everythingHanziIdx.mu.RLock()
+	if !everythingHanziIdx.ready || everythingHanziIdx.targetHwnd != targetHwnd || everythingHanziIdx.truncated {
+		everythingHanziIdx.mu.RUnlock()
+		return nil, 0, false
+	}
+	files := everythingHanziIdx.files
+	everythingHanziIdx.mu.RUnlock()
+
+	if maxCollect < 60 {
+		maxCollect = 60
+	}
+	out := make([]FileSearchItem, 0, min(maxCollect, 64))
+	total := 0
+	for i := range files {
+		f := &files[i]
+		if !compiled.Match(f) {
+			continue
+		}
+		if !MatchesFileSearchRules(f.PathLower, rawQuery, rules) {
+			continue
+		}
+		total++
+		if len(out) < maxCollect {
+			out = append(out, f.Item)
+		}
+	}
+	return out, total, true
+}
+
+func buildRulesCacheKey(rules FileSearchRules) string {
+	var b strings.Builder
+	b.WriteString(normalizeRuleDir(rules.ScopeDir))
+	b.WriteByte('|')
+	if rules.ExcludeNoise {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	for _, d := range rules.ExcludeDirs {
+		if c := normalizeRuleDir(d); c != "" {
+			b.WriteByte('|')
+			b.WriteString(strings.ToLower(c))
+		}
+	}
+	return b.String()
+}
+
+func lookupPrefixNarrowCache(targetHwnd uintptr, instance, rulesKey, query string, rules FileSearchRules) (FileSearchResult, bool) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	if qLow == "" || strings.ContainsAny(qLow, ":!") || isAdvancedEverythingQuery(qLow) {
+		return FileSearchResult{}, false
+	}
+	now := time.Now()
+	everythingPrefixMu.Lock()
+	var best *everythingPrefixEntry
+	for i := range everythingPrefixCache {
+		e := &everythingPrefixCache[i]
+		if e.targetHwnd != targetHwnd || e.rulesKey != rulesKey || now.Sub(e.at) >= everythingPrefixCacheTTL {
+			continue
+		}
+		if !canNarrowFromParent(e.queryLower, qLow, rules) {
+			continue
+		}
+		if best == nil || len(e.queryLower) > len(best.queryLower) {
+			best = e
+		}
+	}
+	var srcItems []FileSearchItem
+	if best != nil {
+		srcItems = best.items
+	}
+	everythingPrefixMu.Unlock()
+	if best == nil {
+		return FileSearchResult{}, false
+	}
+	filtered := make([]FileSearchItem, 0, len(srcItems))
+	for _, it := range srcItems {
+		if HasLiteralFileMatch(it.Name, query) {
+			filtered = append(filtered, it)
+		}
+	}
+	return FileSearchResult{
+		Available: true,
+		Instance:  instance,
+		Total:     len(filtered),
+		Items:     filtered,
+	}, true
+}
+
+func storePrefixNarrowCache(targetHwnd uintptr, instance, rulesKey, query string, res FileSearchResult) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	if qLow == "" {
+		return
+	}
+	copied := make([]FileSearchItem, len(res.Items))
+	copy(copied, res.Items)
+	entry := everythingPrefixEntry{
+		targetHwnd: targetHwnd,
+		instance:   instance,
+		rulesKey:   rulesKey,
+		queryLower: qLow,
+		items:      copied,
+		at:         time.Now(),
+	}
+	everythingPrefixMu.Lock()
+	defer everythingPrefixMu.Unlock()
+	for i := range everythingPrefixCache {
+		if everythingPrefixCache[i].targetHwnd == targetHwnd &&
+			everythingPrefixCache[i].rulesKey == rulesKey &&
+			everythingPrefixCache[i].queryLower == qLow {
+			everythingPrefixCache[i] = entry
+			return
+		}
+	}
+	if len(everythingPrefixCache) >= everythingPrefixCacheCap {
+		copy(everythingPrefixCache, everythingPrefixCache[1:])
+		everythingPrefixCache[len(everythingPrefixCache)-1] = entry
+		return
+	}
+	everythingPrefixCache = append(everythingPrefixCache, entry)
+}
 
 func ensureEverythingWorker() error {
 	everythingWorkerOnce.Do(func() {
@@ -443,7 +936,8 @@ func ensureEverythingWorker() error {
 			everythingWorkerErr = err
 			return
 		}
-		everythingWorkerCh = make(chan everythingIPCReq, 8)
+		everythingHiCh = make(chan everythingIPCReq, 16)
+		everythingLoCh = make(chan everythingIPCReq, 4)
 		ready := make(chan error, 1)
 		go func() {
 			runtime.LockOSThread()
@@ -467,7 +961,16 @@ func ensureEverythingWorker() error {
 			_, _, _ = procChangeWindowMessageFilterE.Call(replyHwnd, wmCopyData, msgfltAllow, 0)
 			ready <- nil
 
-			for req := range everythingWorkerCh {
+			for {
+				var req everythingIPCReq
+				select {
+				case req = <-everythingHiCh:
+				default:
+					select {
+					case req = <-everythingHiCh:
+					case req = <-everythingLoCh:
+					}
+				}
 				if req.ctx.Err() != nil {
 					req.replyCh <- everythingIPCResp{
 						res: FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
@@ -478,7 +981,6 @@ func ensureEverythingWorker() error {
 				resp := executeEverythingIPCOnWorker(replyHwnd, req)
 				req.replyCh <- resp
 			}
-			_, _, _ = procDestroyWindow.Call(replyHwnd)
 		}()
 		everythingWorkerErr = <-ready
 	})
@@ -542,10 +1044,14 @@ func executeEverythingIPCOnWorker(replyHwnd uintptr, req everythingIPCReq) every
 	runtime.KeepAlive(payload)
 	runtime.KeepAlive(cds)
 	if ok == 0 {
+		errMsg := fmt.Errorf("Everything IPC 查询无响应：%w", sendErr)
+		if errors.Is(sendErr, windows.ERROR_ACCESS_DENIED) {
+			errMsg = errors.New("无法向 Everything 发送查询（权限不匹配：请取消 Everything 的「以管理员身份运行」，或以管理员身份运行 EnvDock）")
+		}
 		return everythingIPCResp{
 			res:    FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
 			ipcDur: time.Since(ipcStart),
-			err:    fmt.Errorf("Everything IPC 查询无响应：%w", sendErr),
+			err:    errMsg,
 		}
 	}
 
@@ -593,9 +1099,15 @@ func executeEverythingIPCOnWorker(replyHwnd uintptr, req everythingIPCReq) every
 			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
+		everythingActiveMu.Lock()
+		doneNow := everythingActiveDone
+		everythingActiveMu.Unlock()
+		if doneNow {
+			continue
+		}
 		waitMs := uint32(rem.Milliseconds())
-		if waitMs > 30 {
-			waitMs = 30
+		if waitMs > 15 {
+			waitMs = 15
 		}
 		_, _, _ = procMsgWaitForMultipleObjects.Call(0, 0, 0, uintptr(waitMs), qsAllInput)
 	}
@@ -614,20 +1126,31 @@ func cloneFileSearchResult(in FileSearchResult) FileSearchResult {
 }
 
 func queryEverythingWindow(ctx context.Context, targetHwnd uintptr, instance, query string, offset uint32, maxResults int, sortType uint32) (FileSearchResult, time.Duration, error) {
-	cacheKey := fmt.Sprintf("%d|%s|%d|%d|%d|%s", targetHwnd, instance, offset, maxResults, sortType, query)
-	everythingCacheMu.Lock()
-	if entry, ok := everythingCache[cacheKey]; ok && time.Since(entry.at) < everythingQueryCacheTTL {
-		res := cloneFileSearchResult(entry.res)
+	return queryEverythingWindowPriority(ctx, targetHwnd, instance, query, offset, maxResults, sortType, true)
+}
+
+func queryEverythingWindowPriority(ctx context.Context, targetHwnd uintptr, instance, query string, offset uint32, maxResults int, sortType uint32, highPriority bool) (FileSearchResult, time.Duration, error) {
+	useCache := highPriority && len(query) <= 512 && maxResults <= 200
+	var cacheKey string
+	if useCache {
+		cacheKey = fmt.Sprintf("%d|%s|%d|%d|%d|%s", targetHwnd, instance, offset, maxResults, sortType, query)
+		everythingCacheMu.Lock()
+		if entry, ok := everythingCache[cacheKey]; ok && time.Since(entry.at) < everythingQueryCacheTTL {
+			res := cloneFileSearchResult(entry.res)
+			everythingCacheMu.Unlock()
+			return res, 0, nil
+		}
 		everythingCacheMu.Unlock()
-		return res, 0, nil
 	}
-	everythingCacheMu.Unlock()
 
 	if err := ensureEverythingWorker(); err != nil {
 		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, err
 	}
 
 	timeout := 900 * time.Millisecond
+	if !highPriority {
+		timeout = 4 * time.Second
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline)
 		if rem <= 0 {
@@ -650,17 +1173,21 @@ func queryEverythingWindow(ctx context.Context, targetHwnd uintptr, instance, qu
 		replyCh:    make(chan everythingIPCResp, 1),
 	}
 
+	ch := everythingHiCh
+	if !highPriority {
+		ch = everythingLoCh
+	}
 	select {
-	case everythingWorkerCh <- req:
+	case ch <- req:
 	case <-ctx.Done():
 		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, ctx.Err()
 	}
 
 	select {
 	case resp := <-req.replyCh:
-		if resp.err == nil && len(query) <= 512 {
+		if resp.err == nil && useCache {
 			everythingCacheMu.Lock()
-			if len(everythingCache) >= 64 {
+			if len(everythingCache) >= everythingQueryCacheCap {
 				clear(everythingCache)
 			}
 			everythingCache[cacheKey] = everythingCachedRes{at: time.Now(), res: cloneFileSearchResult(resp.res)}
@@ -701,7 +1228,7 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 	numItems := int(binary.LittleEndian.Uint32(data[4:8]))
 	requestFlags := binary.LittleEndian.Uint32(data[12:16])
 
-	if numItems < 0 || numItems > 500 || 20+numItems*8 > len(data) {
+	if numItems < 0 || numItems > everythingMaxReplyItems || 20+numItems*8 > len(data) {
 		return nil, 0, errors.New("Everything 返回结果条目数无效")
 	}
 
