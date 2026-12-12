@@ -8,7 +8,7 @@ EnvDock 是一款开源的 Windows 本地开发与 AI 协作工作台，基于 G
 
 ## 安装与更新
 
-需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.4.0-windows-amd64-setup.exe` 或 `EnvDock-v0.4.0-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
+需要 Windows 10/11 和 Microsoft Edge WebView2 Runtime。推荐直接从 [GitHub Releases](https://github.com/fengzhangxian/envdock/releases/latest) 下载带版本号的 `.exe` 安装包（如 `EnvDock-v0.4.1-windows-amd64-setup.exe` 或 `EnvDock-v0.4.1-windows-arm64-setup.exe`）双击安装或直接覆盖升级（安装程序会自动停止运行中的旧版工作台、处理后台占锁并保留本地数据）；也可以下载 `.zip` 压缩包，解压后使用 PowerShell 7 运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -26,7 +26,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 - **环境配置**：连接地址与认证信息分开录入。每条配置可添加自定义字段（如端口、库名、AppKey），勾选「敏感」的字段值与密码一样由 Windows DPAPI 加密保存；列表不展开凭据，按条目禁用 AI 访问。
 - **环境变量**：默认管理当前用户变量，支持一键切换用户/系统范围；编辑 `PATH`、`PSModulePath` 等分号分隔路径变量时自动提供逐行列表模式（支持增删、上下调序、去重与原始文本切换）。
 - **快速搜索悬浮条**：支持同时配置两组全局快捷键（默认 `Alt+Space`，支持录制组合键或双击 `Ctrl`），跨显示器随光标呼出。一次检索本机应用（`a`）、Everything 本机文件（`l`，未安装可一键静默安装）、环境配置（`c`）、中间件/场景（`m`）、环境变量（`e`）与网页收藏（`f`/`w`），全部支持双向模糊拼音、英文模糊匹配、目录权重/排除规则与点击频次学习排序；支持多选文件原生拖拽、主题自适应文件图标、右侧 Markdown/Mermaid/图片实时预览，以及文件对话框 `Ctrl+G` 快速跳转与资源管理器直接打字筛选。
-- **网页收藏**：卡片式网格浏览，自动提取网站 Favicon 图标与氛围光，按分组、标签和说明整理检索。支持自动导入并定时单向增量同步本机 Chrome / Edge / Brave 书签与 Infinity 新标签页数据。
+- **网页收藏**：卡片式网格浏览，自动提取网站 Favicon 图标与氛围光，按分组、标签和说明整理检索。支持自动发现并导入 Chrome / Edge / Ego Lite / Brave / Vivaldi / Opera 等 Chromium 浏览器书签与 Infinity 新标签页数据，支持基于 Windows 原生文件变更监听的秒级实时增量单向同步（也可选定时轮询）。
 - **MCP 审计、主题、备份与自动更新**：自动记录 MCP 调用进程链与中文动作摘要；内置 17 套浅色与深色主题实时预览；支持独立密码加密备份与多策略恢复；支持通过 GitHub Releases 自动检测与一键更新。
 
 ## 接入 AI 客户端
@@ -42,7 +42,7 @@ MCP 可控制桌面端已登记的中间件、管理 AI 可访问的配置、查
 ```powershell
 go test ./...
 go vet ./...
-pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.4.0 -Installer
+pwsh -NoProfile -File .\scripts\build-windows.ps1 -OutputDirectory .\dist -Version 0.4.1 -Installer
 ```
 
 验证 Windows 服务包装器的启停和子进程端口归属（需管理员 PowerShell 7，仅创建并清理一次性测试服务）：

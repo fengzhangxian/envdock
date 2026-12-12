@@ -354,33 +354,224 @@ func readImportFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+type chromiumBrowserRoot struct {
+	ID          string
+	Name        string
+	UserData    string
+	FlatProfile bool // true for Opera / Opera GX where Bookmarks lives directly inside UserData
+}
+
+func browserProfileDirs(b chromiumBrowserRoot) []string {
+	if b.FlatProfile {
+		if info, err := os.Stat(b.UserData); err == nil && info.IsDir() {
+			return []string{b.UserData}
+		}
+		return nil
+	}
+	entries, err := os.ReadDir(b.UserData)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "Default" || strings.HasPrefix(name, "Profile ") {
+			out = append(out, filepath.Join(b.UserData, name))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		bi, bj := filepath.Base(out[i]), filepath.Base(out[j])
+		if bi == "Default" && bj != "Default" {
+			return true
+		}
+		if bj == "Default" && bi != "Default" {
+			return false
+		}
+		return bi < bj
+	})
+	return out
+}
+
+func sanitizeBrowserSlug(name string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func hasChromiumProfileData(userData string, flat bool) bool {
+	if flat {
+		if info, err := os.Stat(filepath.Join(userData, "Bookmarks")); err == nil && !info.IsDir() {
+			return true
+		}
+		if info, err := os.Stat(filepath.Join(userData, "Local Storage", "leveldb")); err == nil && info.IsDir() {
+			return true
+		}
+		return false
+	}
+	for _, prof := range browserProfileDirs(chromiumBrowserRoot{UserData: userData}) {
+		if info, err := os.Stat(filepath.Join(prof, "Bookmarks")); err == nil && !info.IsDir() {
+			return true
+		}
+		if info, err := os.Stat(filepath.Join(prof, "Local Storage", "leveldb")); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func chromiumBrowserRoots(localAppData string) []chromiumBrowserRoot {
+	localAppData = strings.TrimSpace(localAppData)
+	if localAppData == "" {
+		return nil
+	}
+
+	out := make([]chromiumBrowserRoot, 0, 12)
+	seenPath := make(map[string]bool, 16)
+	seenID := make(map[string]bool, 16)
+
+	addKnown := func(id, name, userData string, flat bool) bool {
+		clean := filepath.Clean(userData)
+		key := strings.ToLower(clean)
+		if seenPath[key] || seenID[id] {
+			return false
+		}
+		if info, err := os.Stat(clean); err != nil || !info.IsDir() {
+			return false
+		}
+		seenPath[key] = true
+		seenID[id] = true
+		out = append(out, chromiumBrowserRoot{
+			ID:          id,
+			Name:        name,
+			UserData:    clean,
+			FlatProfile: flat,
+		})
+		return true
+	}
+
+	// 1. Well-known Chromium browsers (ordered by popularity/priority).
+	addKnown("chrome", "Chrome", filepath.Join(localAppData, "Google", "Chrome", "User Data"), false)
+	addKnown("edge", "Edge", filepath.Join(localAppData, "Microsoft", "Edge", "User Data"), false)
+	if !addKnown("ego-lite", "Ego Lite", filepath.Join(localAppData, "Citro Labs", "ego lite", "User Data"), false) {
+		addKnown("ego-lite", "Ego Lite", filepath.Join(localAppData, "ego lite", "User Data"), false)
+	}
+	addKnown("brave", "Brave", filepath.Join(localAppData, "BraveSoftware", "Brave-Browser", "User Data"), false)
+	addKnown("vivaldi", "Vivaldi", filepath.Join(localAppData, "Vivaldi", "User Data"), false)
+	if !addKnown("arc", "Arc", filepath.Join(localAppData, "Arc", "User Data"), false) {
+		if matches, err := filepath.Glob(filepath.Join(localAppData, "Packages", "TheBrowserCompany.Arc_*", "LocalCache", "Local", "Arc", "User Data")); err == nil && len(matches) > 0 {
+			addKnown("arc", "Arc", matches[0], false)
+		}
+	}
+	addKnown("chromium", "Chromium", filepath.Join(localAppData, "Chromium", "User Data"), false)
+	addKnown("cent", "Cent Browser", filepath.Join(localAppData, "CentBrowser", "User Data"), false)
+	addKnown("yandex", "Yandex", filepath.Join(localAppData, "Yandex", "YandexBrowser", "User Data"), false)
+	addKnown("thorium", "Thorium", filepath.Join(localAppData, "Thorium", "User Data"), false)
+	if !addKnown("360chromex", "360 极速浏览器", filepath.Join(localAppData, "360ChromeX", "Chrome", "User Data"), false) {
+		addKnown("360chromex", "360 极速浏览器", filepath.Join(localAppData, "360Chrome", "Chrome", "User Data"), false)
+	}
+
+	// Opera / Opera GX store profiles under %APPDATA%\Opera Software\...; only scan
+	// APPDATA when it shares the same AppData parent as localAppData (keeps unit tests hermetic).
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" &&
+		strings.EqualFold(filepath.Dir(filepath.Clean(localAppData)), filepath.Dir(filepath.Clean(appData))) {
+		addKnown("opera", "Opera", filepath.Join(appData, "Opera Software", "Opera Stable"), true)
+		addKnown("opera-gx", "Opera GX", filepath.Join(appData, "Opera Software", "Opera GX Stable"), true)
+	}
+
+	// 2. Auto-discover any other Chromium-based browsers under %LOCALAPPDATA% (1-2 levels deep).
+	skipTop := map[string]bool{
+		"temp": true, "packages": true, "programs": true, "microsoft": true,
+		"envdock": true, "crashdumps": true, "d3dscache": true, "cache": true,
+		"npm-cache": true, "pip": true, "jetbrains": true, "elevateddiagnostics": true,
+		"squirreltemp": true, "publishers": true, "connecteddevicesplatform": true,
+	}
+	tryAutoDiscover := func(displayName, userData string) {
+		clean := filepath.Clean(userData)
+		key := strings.ToLower(clean)
+		if seenPath[key] {
+			return
+		}
+		lower := strings.ToLower(displayName)
+		if strings.Contains(lower, "webview") || strings.Contains(lower, "edgewebview") {
+			return
+		}
+		if info, err := os.Stat(filepath.Join(clean, "Local State")); err != nil || info.IsDir() {
+			return
+		}
+		if !hasChromiumProfileData(clean, false) {
+			return
+		}
+		slug := sanitizeBrowserSlug(displayName)
+		if slug == "" {
+			return
+		}
+		id := slug
+		for n := 2; seenID[id]; n++ {
+			id = fmt.Sprintf("%s-%d", slug, n)
+		}
+		seenPath[key] = true
+		seenID[id] = true
+		out = append(out, chromiumBrowserRoot{
+			ID:       id,
+			Name:     displayName,
+			UserData: clean,
+		})
+	}
+
+	if topEntries, err := os.ReadDir(localAppData); err == nil {
+		for _, top := range topEntries {
+			if !top.IsDir() {
+				continue
+			}
+			topName := top.Name()
+			if strings.HasPrefix(topName, ".") || skipTop[strings.ToLower(topName)] {
+				continue
+			}
+			topPath := filepath.Join(localAppData, topName)
+			// Level 1: %LOCALAPPDATA%\<Browser>\User Data
+			tryAutoDiscover(topName, filepath.Join(topPath, "User Data"))
+
+			// Level 2: %LOCALAPPDATA%\<Vendor>\<Browser>\User Data
+			subEntries, err := os.ReadDir(topPath)
+			if err != nil || len(subEntries) > 32 {
+				continue
+			}
+			for _, sub := range subEntries {
+				if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") || strings.EqualFold(sub.Name(), "User Data") {
+					continue
+				}
+				tryAutoDiscover(sub.Name(), filepath.Join(topPath, sub.Name(), "User Data"))
+			}
+		}
+	}
+
+	return out
+}
+
 func discoverBrowserBookmarkSources(localAppData string) []BrowserBookmarkSource {
 	if strings.TrimSpace(localAppData) == "" {
 		return []BrowserBookmarkSource{}
 	}
-	browsers := []struct {
-		name     string
-		userData string
-	}{
-		{"Chrome", filepath.Join(localAppData, "Google", "Chrome", "User Data")},
-		{"Edge", filepath.Join(localAppData, "Microsoft", "Edge", "User Data")},
-		{"Brave", filepath.Join(localAppData, "BraveSoftware", "Brave-Browser", "User Data")},
-	}
 	out := make([]BrowserBookmarkSource, 0)
-	for _, b := range browsers {
-		entries, err := os.ReadDir(b.userData)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
+	for _, b := range chromiumBrowserRoots(localAppData) {
+		for _, profPath := range browserProfileDirs(b) {
+			dirName := filepath.Base(profPath)
+			if b.FlatProfile {
+				dirName = "Default"
 			}
-			dirName := entry.Name()
-			if dirName != "Default" && !strings.HasPrefix(dirName, "Profile ") {
-				continue
-			}
-			bmPath := filepath.Join(b.userData, dirName, "Bookmarks")
+			bmPath := filepath.Join(profPath, "Bookmarks")
 			data, err := readImportFile(bmPath)
 			if err != nil {
 				continue
@@ -389,10 +580,10 @@ func discoverBrowserBookmarkSources(localAppData string) []BrowserBookmarkSource
 			if err != nil || len(items) == 0 {
 				continue
 			}
-			profileName := readChromiumProfileName(filepath.Join(b.userData, dirName, "Preferences"), dirName)
+			profileName := readChromiumProfileName(filepath.Join(profPath, "Preferences"), dirName)
 			out = append(out, BrowserBookmarkSource{
-				ID:      b.name + ":" + dirName,
-				Browser: b.name,
+				ID:      b.ID + ":" + dirName,
+				Browser: b.Name,
 				Profile: profileName,
 				Path:    bmPath,
 				Count:   len(items),
@@ -408,48 +599,26 @@ func discoverBrowserBookmarkSources(localAppData string) []BrowserBookmarkSource
 	return out
 }
 
-func chromiumBrowserRoots(localAppData string) []struct {
-	name     string
-	userData string
-} {
-	if strings.TrimSpace(localAppData) == "" {
-		return nil
-	}
-	return []struct {
-		name     string
-		userData string
-	}{
-		{"Chrome", filepath.Join(localAppData, "Google", "Chrome", "User Data")},
-		{"Edge", filepath.Join(localAppData, "Microsoft", "Edge", "User Data")},
-		{"Brave", filepath.Join(localAppData, "BraveSoftware", "Brave-Browser", "User Data")},
-	}
-}
-
 func matchTrustedBrowserLocalStorageDir(localAppData, targetDir string) (browser, profile string, ok bool) {
 	if strings.TrimSpace(localAppData) == "" || strings.TrimSpace(targetDir) == "" {
 		return "", "", false
 	}
 	cleanTarget := filepath.Clean(targetDir)
 	for _, b := range chromiumBrowserRoots(localAppData) {
-		if !strings.EqualFold(filepath.Base(cleanTarget), "leveldb") {
-			continue
+		for _, profPath := range browserProfileDirs(b) {
+			expected := filepath.Clean(filepath.Join(profPath, "Local Storage", "leveldb"))
+			if !strings.EqualFold(cleanTarget, expected) {
+				continue
+			}
+			if info, err := os.Stat(cleanTarget); err != nil || !info.IsDir() {
+				continue
+			}
+			fallback := filepath.Base(profPath)
+			if b.FlatProfile {
+				fallback = "Default"
+			}
+			return b.Name, readChromiumProfileName(filepath.Join(profPath, "Preferences"), fallback), true
 		}
-		lsDir := filepath.Dir(cleanTarget)
-		if !strings.EqualFold(filepath.Base(lsDir), "Local Storage") {
-			continue
-		}
-		profPath := filepath.Dir(lsDir)
-		if !strings.EqualFold(filepath.Clean(filepath.Dir(profPath)), filepath.Clean(b.userData)) {
-			continue
-		}
-		profDir := filepath.Base(profPath)
-		if profDir != "Default" && !strings.HasPrefix(profDir, "Profile ") {
-			continue
-		}
-		if info, err := os.Stat(cleanTarget); err != nil || !info.IsDir() {
-			continue
-		}
-		return b.name, readChromiumProfileName(filepath.Join(profPath, "Preferences"), profDir), true
 	}
 	return "", "", false
 }
@@ -578,26 +747,19 @@ func isDiscoveredInfinityFile(target string, searchDirs []string) bool {
 func discoverInfinitySources(localAppData string, searchDirs []string) []InfinityImportSource {
 	out := make([]InfinityImportSource, 0)
 
-	// 1. 直接扫描本机 Chrome / Edge / Brave 中已安装的 Infinity 插件本地存储（免手动导出）
+	// 1. 直接扫描本机所有已安装 Chromium 浏览器（Chrome / Edge / Ego Lite / Brave 等）中的 Infinity 插件本地存储
 	for _, b := range chromiumBrowserRoots(localAppData) {
-		entries, err := os.ReadDir(b.userData)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
+		for _, profPath := range browserProfileDirs(b) {
+			dirName := filepath.Base(profPath)
+			if b.FlatProfile {
+				dirName = "Default"
 			}
-			dirName := entry.Name()
-			if dirName != "Default" && !strings.HasPrefix(dirName, "Profile ") {
-				continue
-			}
-			leveldbDir := filepath.Join(b.userData, dirName, "Local Storage", "leveldb")
+			leveldbDir := filepath.Join(profPath, "Local Storage", "leveldb")
 			values, err := readLevelDBLatestValues(leveldbDir, isInfinityStoreSiteKey)
 			if err != nil || len(values) == 0 {
 				continue
 			}
-			profileName := readChromiumProfileName(filepath.Join(b.userData, dirName, "Preferences"), dirName)
+			profileName := readChromiumProfileName(filepath.Join(profPath, "Preferences"), dirName)
 			for k, raw := range values {
 				txt := strings.TrimSpace(decodeChromeLocalStorageValue(raw))
 				if txt == "" {
@@ -608,10 +770,10 @@ func discoverInfinitySources(localAppData string, searchDirs []string) []Infinit
 					continue
 				}
 				out = append(out, InfinityImportSource{
-					ID:      "ext:" + b.name + ":" + dirName + ":" + k,
+					ID:      "ext:" + b.ID + ":" + dirName + ":" + k,
 					Kind:    "extension",
-					Label:   fmt.Sprintf("%s · %s", b.name, profileName),
-					Browser: b.name,
+					Label:   fmt.Sprintf("%s · %s", b.Name, profileName),
+					Browser: b.Name,
 					Profile: profileName,
 					Path:    leveldbDir,
 					Key:     k,
@@ -654,30 +816,21 @@ func matchTrustedBrowserBookmarkPath(localAppData, targetPath string) (browser, 
 		return "", "", false
 	}
 	cleanTarget := filepath.Clean(targetPath)
-	browsers := []struct {
-		name     string
-		userData string
-	}{
-		{"Chrome", filepath.Join(localAppData, "Google", "Chrome", "User Data")},
-		{"Edge", filepath.Join(localAppData, "Microsoft", "Edge", "User Data")},
-		{"Brave", filepath.Join(localAppData, "BraveSoftware", "Brave-Browser", "User Data")},
-	}
-	for _, b := range browsers {
-		dir := filepath.Dir(cleanTarget)
-		if !strings.EqualFold(filepath.Base(cleanTarget), "Bookmarks") {
-			continue
+	for _, b := range chromiumBrowserRoots(localAppData) {
+		for _, profPath := range browserProfileDirs(b) {
+			expected := filepath.Clean(filepath.Join(profPath, "Bookmarks"))
+			if !strings.EqualFold(cleanTarget, expected) {
+				continue
+			}
+			if info, err := os.Stat(cleanTarget); err != nil || info.IsDir() {
+				continue
+			}
+			fallback := filepath.Base(profPath)
+			if b.FlatProfile {
+				fallback = "Default"
+			}
+			return b.Name, readChromiumProfileName(filepath.Join(profPath, "Preferences"), fallback), true
 		}
-		if !strings.EqualFold(filepath.Clean(filepath.Dir(dir)), filepath.Clean(b.userData)) {
-			continue
-		}
-		profDir := filepath.Base(dir)
-		if profDir != "Default" && !strings.HasPrefix(profDir, "Profile ") {
-			continue
-		}
-		if info, err := os.Stat(cleanTarget); err != nil || info.IsDir() {
-			continue
-		}
-		return b.name, readChromiumProfileName(filepath.Join(dir, "Preferences"), profDir), true
 	}
 	return "", "", false
 }

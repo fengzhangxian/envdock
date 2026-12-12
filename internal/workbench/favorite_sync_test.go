@@ -1,9 +1,11 @@
 package workbench
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFavoriteOneWayIncrementalSyncAndDedup(t *testing.T) {
@@ -131,5 +133,126 @@ func TestFavoriteOneWayIncrementalSyncAndDedup(t *testing.T) {
 	}
 	if _, err := invoke(t, s, false, "settings.save", map[string]any{"patch": map[string]any{"favoriteSyncIntervalMinutes": 2}}); err == nil {
 		t.Fatal("expected validation failure for interval < 5 minutes")
+	}
+}
+
+func TestFavoriteMultiBrowserAndRealTimeFileWatchSync(t *testing.T) {
+	s, p := setup(t)
+	s.syncWatchDebounce = 80 * time.Millisecond
+
+	fakeLocal := t.TempDir()
+	t.Setenv("LOCALAPPDATA", fakeLocal)
+
+	// 1. Create Edge, Ego Lite (Citro Labs\ego lite\User Data\Profile 5), and an auto-discovered Chromium browser.
+	edgeDir := filepath.Join(fakeLocal, "Microsoft", "Edge", "User Data", "Default")
+	egoDir := filepath.Join(fakeLocal, "Citro Labs", "ego lite", "User Data", "Profile 5")
+	customUserData := filepath.Join(fakeLocal, "CustomBrowser", "User Data")
+	customDir := filepath.Join(customUserData, "Default")
+	for _, d := range []string{edgeDir, egoDir, customDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(customUserData, "Local State"), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBM := func(dir, name, url string) {
+		bm := `{"roots":{"bookmark_bar":{"type":"folder","name":"书签栏","children":[{"type":"url","name":"` + name + `","url":"` + url + `"}]}}}`
+		tmp := filepath.Join(dir, "Bookmarks.tmp")
+		dst := filepath.Join(dir, "Bookmarks")
+		if err := os.WriteFile(tmp, []byte(bm), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBM(edgeDir, "Edge Docs", "https://edge-docs.example.com")
+	writeBM(egoDir, "Ego Portal", "https://ego-portal.example.com")
+	writeBM(customDir, "Custom Site", "https://custom-browser.example.com")
+
+	// Verify all 3 browsers are auto-discovered in syncStatus.
+	st0 := must(t, s, false, "favorite.syncStatus", map[string]any{}).(FavoriteSyncStatus)
+	foundIDs := map[string]bool{}
+	for _, b := range st0.AvailableBrowsers {
+		foundIDs[b.ID] = true
+	}
+	for _, wantID := range []string{"edge", "ego-lite", "custombrowser"} {
+		if !foundIDs[wantID] {
+			t.Fatalf("expected browser %q in AvailableBrowsers, got %+v", wantID, st0.AvailableBrowsers)
+		}
+	}
+
+	// Enable real-time watch mode for Edge + Ego Lite + CustomBrowser.
+	must(t, s, false, "settings.save", map[string]any{"patch": map[string]any{
+		"favoriteSyncEnabled":         true,
+		"favoriteSyncMode":            "watch",
+		"favoriteSyncBrowsers":        []string{"edge", "ego-lite", "custombrowser"},
+		"favoriteSyncChromeBookmarks": true,
+		"favoriteSyncChromeInfinity":  true,
+	}})
+
+	watchCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.RunFavoriteSync(watchCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Wait for initial startup sync + active Win32 directory watcher.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		st := must(t, s, false, "favorite.syncStatus", map[string]any{}).(FavoriteSyncStatus)
+		if st.Watching && st.WatchedDirs >= 3 && st.LastTotal >= 3 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	stReady := must(t, s, false, "favorite.syncStatus", map[string]any{}).(FavoriteSyncStatus)
+	if !stReady.Watching || stReady.WatchedDirs < 3 {
+		t.Fatalf("expected active watcher with >=3 dirs, got %+v", stReady)
+	}
+
+	// Now atomically update Ego Lite's Bookmarks with a brand-new URL and verify REAL-TIME sync picks it up automatically!
+	egoBM2 := `{"roots":{"bookmark_bar":{"type":"folder","name":"书签栏","children":[
+		{"type":"url","name":"Ego Portal","url":"https://ego-portal.example.com"},
+		{"type":"url","name":"实时新增书签","url":"https://realtime-ego.example.com"}
+	]}}}`
+	tmp := filepath.Join(egoDir, "Bookmarks.tmp")
+	if err := os.WriteFile(tmp, []byte(egoBM2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(egoDir, "Bookmarks")); err != nil {
+		t.Fatal(err)
+	}
+
+	foundRealtime := false
+	deadline2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline2) {
+		favs, err := list[Favorite](t.Context(), s.store, "favorite")
+		if err == nil {
+			for _, f := range favs {
+				if canonicalURL(f.URL) == "https://realtime-ego.example.com" {
+					foundRealtime = true
+					break
+				}
+			}
+		}
+		if foundRealtime {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !foundRealtime {
+		stNow := must(t, s, false, "favorite.syncStatus", map[string]any{}).(FavoriteSyncStatus)
+		t.Fatalf("real-time file watcher did not sync new Ego Lite bookmark in time; status=%+v", stNow)
+	}
+	if p.favoritesSyncedAdded == 0 {
+		t.Fatal("expected NotifyFavoritesSynced to be invoked after real-time sync")
 	}
 }

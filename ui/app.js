@@ -261,6 +261,16 @@ window.addEventListener('envdock:update-state', (event) => {
   syncUpdateBadge(event.detail);
 });
 
+window.addEventListener('envdock:favorites-synced', (event) => {
+  const added = Number(event.detail?.added) || 0;
+  if (added <= 0) return;
+  if (current?.page === 'favorite' && !byId('dialog')?.open && !globalBusy) {
+    void load('favorite', { keepFeedback: true }).then(() => {
+      notify(`自动同步新增 ${added} 条收藏。`);
+    });
+  }
+});
+
 byId('nav').addEventListener('click', (event) => {
   const page = event.target.closest('button')?.dataset.page;
   if (pages[page] && current?.page !== page) void load(page, { focus: true });

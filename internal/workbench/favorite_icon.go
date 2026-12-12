@@ -566,19 +566,8 @@ func (s *Service) loadBrowserFaviconIndex(localAppData string) (map[string][]byt
 	byURLBest := make(map[string]browserFaviconEntry)
 	byOriginBest := make(map[string]browserFaviconEntry)
 	for _, b := range chromiumBrowserRoots(localAppData) {
-		entries, err := os.ReadDir(b.userData)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if name != "Default" && !strings.HasPrefix(name, "Profile ") {
-				continue
-			}
-			dbPath := filepath.Join(b.userData, name, "Favicons")
+		for _, profPath := range browserProfileDirs(b) {
+			dbPath := filepath.Join(profPath, "Favicons")
 			readChromiumFaviconsDB(dbPath, byURLBest, byOriginBest)
 		}
 	}

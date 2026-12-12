@@ -71,10 +71,12 @@ type Settings struct {
 	CloseToTray        bool    `json:"closeToTray"`
 	AuditRetentionDays          int     `json:"auditRetentionDays"`
 	AuditMaxEntries             int     `json:"auditMaxEntries"`
-	FavoriteSyncEnabled         bool    `json:"favoriteSyncEnabled"`
-	FavoriteSyncIntervalMinutes int     `json:"favoriteSyncIntervalMinutes"`
-	FavoriteSyncChromeBookmarks bool    `json:"favoriteSyncChromeBookmarks"`
-	FavoriteSyncChromeInfinity  bool    `json:"favoriteSyncChromeInfinity"`
+	FavoriteSyncEnabled         bool     `json:"favoriteSyncEnabled"`
+	FavoriteSyncMode            string   `json:"favoriteSyncMode"` // "watch" (real-time file watcher, default) | "interval"
+	FavoriteSyncIntervalMinutes int      `json:"favoriteSyncIntervalMinutes"`
+	FavoriteSyncBrowsers        []string `json:"favoriteSyncBrowsers"` // selected browser IDs, e.g. ["chrome","edge","ego-lite"]
+	FavoriteSyncChromeBookmarks bool     `json:"favoriteSyncChromeBookmarks"`
+	FavoriteSyncChromeInfinity  bool     `json:"favoriteSyncChromeInfinity"`
 	QuickSearchAppsEnabled      bool     `json:"quickSearchAppsEnabled"`
 	QuickSearchFilesEnabled     bool     `json:"quickSearchFilesEnabled"`
 	EverythingInstance          string   `json:"everythingInstance"`
@@ -94,7 +96,7 @@ func Defaults() Settings {
 	cfg := Settings{
 		Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5,
 		QuickSearchHotkey: DefaultQuickSearchHotkey, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000,
-		FavoriteSyncEnabled: false, FavoriteSyncIntervalMinutes: 30, FavoriteSyncChromeBookmarks: true, FavoriteSyncChromeInfinity: true,
+		FavoriteSyncEnabled: false, FavoriteSyncMode: "watch", FavoriteSyncIntervalMinutes: 30, FavoriteSyncBrowsers: []string{"chrome"}, FavoriteSyncChromeBookmarks: true, FavoriteSyncChromeInfinity: true,
 		QuickSearchAppsEnabled: true, QuickSearchFilesEnabled: true, EverythingInstance: "",
 		QuickSwitchEnabled: true, ExplorerTypeToSearchEnabled: true, FileSearchExcludeNoise: true,
 		FileSearchPriorityDirs: priorityDirs, FileSearchExcludeDirs: []string{},

@@ -35,6 +35,11 @@ func cloneSettings(cfg Settings) Settings {
 		copy(e, cfg.FileSearchExcludeDirs)
 		cfg.FileSearchExcludeDirs = e
 	}
+	if len(cfg.FavoriteSyncBrowsers) > 0 {
+		b := make([]string, len(cfg.FavoriteSyncBrowsers))
+		copy(b, cfg.FavoriteSyncBrowsers)
+		cfg.FavoriteSyncBrowsers = b
+	}
 	return cfg
 }
 
@@ -128,6 +133,12 @@ func decodeSettings(data []byte) (Settings, error) {
 	if _, ok := fields["quickSearchHotkey"]; !ok {
 		cfg.QuickSearchHotkey = DefaultQuickSearchHotkey
 	}
+	if _, ok := fields["favoriteSyncMode"]; !ok {
+		cfg.FavoriteSyncMode = "watch"
+	}
+	if _, ok := fields["favoriteSyncBrowsers"]; !ok {
+		cfg.FavoriteSyncBrowsers = []string{"chrome"}
+	}
 	if _, ok := fields["favoriteSyncIntervalMinutes"]; !ok {
 		cfg.FavoriteSyncIntervalMinutes = 30
 	}
@@ -164,6 +175,10 @@ func decodeSettings(data []byte) (Settings, error) {
 	if cfg.FileSearchExcludeDirs == nil {
 		cfg.FileSearchExcludeDirs = []string{}
 	}
+	if cfg.FavoriteSyncBrowsers == nil {
+		cfg.FavoriteSyncBrowsers = []string{}
+	}
+	cfg.FavoriteSyncMode = normalizeFavoriteSyncMode(cfg.FavoriteSyncMode)
 	return cfg, nil
 }
 func (s *Service) saveSettings(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -199,6 +214,8 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 	cfg.QuickSearchHotkey = normalizeSavedHotkey(cfg.QuickSearchHotkey)
 	cfg.QuickSearchHotkey2 = normalizeSavedHotkey(cfg.QuickSearchHotkey2)
 	cfg.EverythingInstance = strings.TrimSpace(cfg.EverythingInstance)
+	cfg.FavoriteSyncMode = normalizeFavoriteSyncMode(cfg.FavoriteSyncMode)
+	cfg.FavoriteSyncBrowsers = normalizeFavoriteSyncBrowsers(cfg.FavoriteSyncBrowsers)
 	var dirErr error
 	cfg.FileSearchPriorityDirs, dirErr = normalizeDirRuleList(cfg.FileSearchPriorityDirs)
 	if dirErr != nil {

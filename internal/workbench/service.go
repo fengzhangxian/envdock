@@ -35,6 +35,7 @@ type Platform interface {
 	OpenMainWindow(page, query, scope string)
 	NotifyQuickSearchSettingsChanged()
 	NotifyUpdateAvailable(version string)
+	NotifyFavoritesSynced(added int)
 	QuitApp()
 	MarkQuickDragPending()
 	BeginQuickDrag()
@@ -93,6 +94,7 @@ type Service struct {
 	syncState              favoriteSyncDiskState
 	syncStatus             FavoriteSyncStatus
 	syncWake               chan struct{}
+	syncWatchDebounce      time.Duration // optional test override; 0 uses default 1.5s
 	faviconMu              sync.Mutex
 	browserFaviconBuildMu  sync.Mutex
 	faviconEpoch           atomic.Uint64

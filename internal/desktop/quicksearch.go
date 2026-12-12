@@ -886,6 +886,21 @@ func (s *Services) NotifyUpdateAvailable(version string) {
 	evalAsync(win.Page(), script, "update available event")
 }
 
+func (s *Services) NotifyFavoritesSynced(added int) {
+	win := s.window.Load()
+	if win == nil || win.IsDestroyed() || added <= 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Added int `json:"added"`
+	}{Added: added})
+	if err != nil {
+		return
+	}
+	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:favorites-synced',{detail:%s}))`, string(payload))
+	evalAsync(win.Page(), script, "favorites synced event")
+}
+
 func (s *Services) QuitApp() {
 	mygo.RunOnMain(func() {
 		mygo.App.Quit()

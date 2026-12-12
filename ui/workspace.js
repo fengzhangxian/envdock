@@ -382,7 +382,7 @@ function importFavoritesDialog(ctx) {
 
   void ctx.call('favorite.importSources').then(({ items = [], infinitySources = [] }) => {
     if (!items.length) {
-      statusLine.textContent = '未检测到 Chrome / Edge / Brave 本地书签，可直接点击下方选择导出的书签文件。';
+      statusLine.textContent = '未检测到本机 Chromium 浏览器书签，可直接点击下方选择导出的书签文件。';
       sourceList.replaceChildren();
     } else {
       statusLine.textContent = `检测到 ${items.length} 个本机浏览器书签配置，点击即可读取预览：`;
@@ -415,7 +415,7 @@ function importFavoritesDialog(ctx) {
 
   ctx.prompt({
     title: '导入网页收藏',
-    subtitle: '支持本机 Chrome / Edge / Brave 书签与 Infinity 新标签页，先预览勾选再入库。',
+    subtitle: '自动识别 Chrome / Edge / Ego Lite / Brave 等浏览器书签与 Infinity 新标签页。',
     label: '导入所选',
     size: 'import',
     fields: h('div', { className: 'import-dialog-root' }, fileActions, previewArea),
@@ -445,6 +445,10 @@ function formatFavoriteSyncToast(status) {
   return `单向同步完成：${parts.join('，')}。`;
 }
 
+function formatSyncTriggerLabel(trigger) {
+  return { watch: '实时变更触发', interval: '定时触发', startup: '启动检查', manual: '手动触发' }[trigger] || '';
+}
+
 async function favoriteSyncDialog(ctx) {
   let status;
   try {
@@ -454,9 +458,49 @@ async function favoriteSyncDialog(ctx) {
     return;
   }
 
-  const enabledRow = toggleRow('favoriteSyncEnabled', '启用定时单向同步', '按周期自动读取新增网址并去重入库；手动删除的条目会记入忽略列表，不会反复复活。', status.enabled);
-  const chromeBmBox = check('favoriteSyncChromeBookmarks', 'Chrome 书签', status.chromeBookmarks);
-  const chromeInfBox = check('favoriteSyncChromeInfinity', 'Chrome Infinity 新标签页', status.chromeInfinity);
+  const enabledRow = toggleRow(
+    'favoriteSyncEnabled',
+    '启用自动单向同步',
+    '只读增量同步所选浏览器的新增网址并去重；手动删除的条目会记入忽略列表，不会反复复活。',
+    status.enabled,
+  );
+
+  const initialMode = status.mode === 'interval' ? 'interval' : 'watch';
+  const modeField = radioCardGroup('favoriteSyncMode', '同步方式', {
+    value: initialMode,
+    choices: [
+      ['watch', '实时监听变更（推荐）', '浏览器新增书签或 Infinity 变更后约 1–2 秒自动同步。'],
+      ['interval', '定时轮询', '按固定时间间隔定期扫描同步。'],
+    ],
+  });
+
+  const available = Array.isArray(status.availableBrowsers) ? status.availableBrowsers : [];
+  const selectedSet = new Set((Array.isArray(status.browsers) && status.browsers.length ? status.browsers : ['chrome']).map((b) => String(b).toLowerCase()));
+  // If none of the currently selected IDs exist on this machine, pre-select detected browsers so first-time setup is effortless.
+  if (available.length && !available.some((b) => selectedSet.has(String(b.id).toLowerCase()))) {
+    selectedSet.clear();
+    available.forEach((b) => selectedSet.add(String(b.id).toLowerCase()));
+  }
+  const browserRows = available.map((b) => {
+    const id = String(b.id).toLowerCase();
+    const meta = [];
+    if (b.hasBookmarks) meta.push(`书签 ${b.bookmarkCount} 条`);
+    if (b.hasInfinity) meta.push('Infinity');
+    if (!meta.length) meta.push(`${b.profileCount} 个配置`);
+    return h('label', { className: 'sync-browser-card' },
+      h('input', { type: 'checkbox', name: 'favoriteSyncBrowser', value: id, checked: selectedSet.has(id) }),
+      h('span', { className: 'sync-browser-copy' },
+        h('span', { className: 'sync-browser-name' }, b.name),
+        h('span', { className: 'sync-browser-meta' }, meta.join(' · ')),
+      ),
+    );
+  });
+  const browserGrid = browserRows.length
+    ? h('div', { className: 'sync-browser-grid' }, ...browserRows)
+    : h('p', { className: 'muted' }, '未在本机检测到已安装的 Chromium 浏览器配置。');
+
+  const bmBox = check('favoriteSyncChromeBookmarks', '浏览器书签', status.chromeBookmarks);
+  const infBox = check('favoriteSyncChromeInfinity', 'Infinity 新标签页', status.chromeInfinity);
 
   const intervals = [
     ['5', '每 5 分钟'],
@@ -470,21 +514,44 @@ async function favoriteSyncDialog(ctx) {
   if (!intervals.some(([val]) => val === currentInterval)) {
     intervals.push([currentInterval, `每 ${currentInterval} 分钟`]);
   }
-  const intervalField = field('favoriteSyncIntervalMinutes', '同步频率', {
+  const intervalField = field('favoriteSyncIntervalMinutes', '定时轮询间隔', {
     choices: intervals,
     value: currentInterval,
     full: true,
   });
+  intervalField.hidden = initialMode !== 'interval';
+  modeField.addEventListener('change', (ev) => {
+    if (ev.target?.name === 'favoriteSyncMode') {
+      intervalField.hidden = ev.target.value !== 'interval';
+    }
+  });
+
+  const collectBrowsers = (form) => [...form.querySelectorAll('input[name="favoriteSyncBrowser"]:checked')]
+    .map((el) => el.value)
+    .filter(Boolean);
 
   const statusBox = h('div', { className: 'sync-status-card' });
   const renderStatus = (st) => {
+    const triggerText = formatSyncTriggerLabel(st.lastTrigger);
     const summary = st.lastSyncAt
-      ? `上次同步：${formatSyncTime(st.lastSyncAt)} · 本次扫描 ${st.lastTotal} 条（新增 ${st.lastAdded}，跳过重复/已忽略 ${st.lastSkipped}）`
+      ? `上次同步：${formatSyncTime(st.lastSyncAt)}${triggerText ? `（${triggerText}）` : ''} · 扫描 ${st.lastTotal} 条（新增 ${st.lastAdded}，跳过 ${st.lastSkipped}）`
       : '尚未执行过自动同步。';
+    let badgeText = '未开启';
+    let badgeClass = 'tag';
+    if (st.enabled) {
+      badgeClass = 'audit-badge audit-badge-ok';
+      if (st.mode === 'interval') {
+        badgeText = `定时同步 · 每 ${st.intervalMinutes} 分钟`;
+      } else if (st.watching) {
+        badgeText = `实时监听中 · ${st.watchedDirs} 个目录`;
+      } else {
+        badgeText = '实时监听已开启';
+      }
+    }
     statusBox.replaceChildren(...[
       h('div', { className: 'secret-card-head' },
         h('strong', {}, '当前状态'),
-        h('span', { className: st.enabled ? 'audit-badge audit-badge-ok' : 'tag' }, st.enabled ? `已开启 · 每 ${st.intervalMinutes} 分钟` : '未开启'),
+        h('span', { className: badgeClass }, badgeText),
       ),
       h('p', { className: 'muted' }, summary),
       st.ignoredCount > 0 && h('p', { className: 'muted' }, `已忽略 ${st.ignoredCount} 条你在 EnvDock 手动删除过的网址。`),
@@ -500,12 +567,18 @@ async function favoriteSyncDialog(ctx) {
     try {
       const form = syncNowBtn.closest('form');
       const data = new FormData(form);
+      const browsers = collectBrowsers(form);
       const patch = {
+        favoriteSyncBrowsers: browsers,
+        favoriteSyncMode: valueOf(data, 'favoriteSyncMode') || 'watch',
         favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
         favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
       };
+      if (!patch.favoriteSyncBrowsers.length) {
+        throw new Error('请至少选择一个浏览器。');
+      }
       if (!patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
-        throw new Error('请至少勾选一个同步来源。');
+        throw new Error('请至少勾选一种同步内容（书签或 Infinity）。');
       }
       await ctx.call('settings.save', { patch });
       const fresh = await ctx.call('favorite.syncNow');
@@ -539,32 +612,50 @@ async function favoriteSyncDialog(ctx) {
   resetIgnoredBtn.disabled = !status.ignoredCount;
 
   ctx.prompt({
-    title: '定时单向同步（Chrome）',
-    subtitle: '只读增量同步 Chrome 书签与 Infinity，绝不修改或删除已有收藏。',
+    title: '自动单向同步',
+    subtitle: '支持 Chrome、Edge、Ego Lite、Brave 等 Chromium 浏览器，自动监听变更并增量去重入库。',
     label: '保存设置',
-    size: 'compact',
+    size: 'wide',
     fields: h('div', { className: 'dialog-sections' },
       enabledRow,
-      formSection('同步来源与频率', '至少勾选一个数据源',
-        h('div', { className: 'sync-source-checks' }, chromeBmBox, chromeInfBox),
+      formSection('浏览器与数据类型', '支持多选，自动发现本机已安装浏览器',
+        browserGrid,
+        h('div', { className: 'sync-source-checks' }, bmBox, infBox),
+      ),
+      formSection('同步方式', '',
+        modeField,
         intervalField,
       ),
       statusBox,
       h('div', { className: 'actions' }, syncNowBtn, resetIgnoredBtn),
     ),
     onSubmit: async (data) => {
+      const form = enabledRow.closest('form');
+      const browsers = form ? collectBrowsers(form) : [];
+      const mode = valueOf(data, 'favoriteSyncMode') || 'watch';
       const patch = {
         favoriteSyncEnabled: checked(data, 'favoriteSyncEnabled'),
+        favoriteSyncMode: mode,
+        favoriteSyncBrowsers: browsers,
         favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
         favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
         favoriteSyncIntervalMinutes: Number(valueOf(data, 'favoriteSyncIntervalMinutes')) || 30,
       };
-      if (patch.favoriteSyncEnabled && !patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
-        throw new Error('开启定时同步时，请至少勾选一个同步来源。');
+      if (patch.favoriteSyncEnabled) {
+        if (!patch.favoriteSyncBrowsers.length) {
+          throw new Error('开启自动同步时，请至少选择一个浏览器。');
+        }
+        if (!patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
+          throw new Error('开启自动同步时，请至少勾选一种同步内容（书签或 Infinity）。');
+        }
       }
       await ctx.task(() => ctx.call('settings.save', { patch }), {
         reload: true,
-        success: patch.favoriteSyncEnabled ? `已开启定时单向同步（每 ${patch.favoriteSyncIntervalMinutes} 分钟增量去重同步）。` : '已保存同步设置（定时同步已关闭）。',
+        success: patch.favoriteSyncEnabled
+          ? (patch.favoriteSyncMode === 'interval'
+            ? `已开启定时单向同步（每 ${patch.favoriteSyncIntervalMinutes} 分钟增量同步）。`
+            : '已开启实时变更自动同步。')
+          : '已保存同步设置（自动同步已关闭）。',
       });
     },
   });
@@ -683,7 +774,9 @@ async function favoriteView(ctx) {
       faviconCache.clear();
     }, { reload: true, success: '图标缓存已清空。' }),
   });
-  const syncLabel = syncStatus?.enabled ? `定时同步（${syncStatus.intervalMinutes}m）` : '定时同步';
+  const syncLabel = syncStatus?.enabled
+    ? (syncStatus.mode === 'interval' ? `自动同步（${syncStatus.intervalMinutes}m）` : '自动同步（实时）')
+    : '自动同步';
   return {
     actions: [
       button('清空图标缓存', clear),
@@ -1914,7 +2007,7 @@ async function aboutView(ctx) {
 }
 
 export const workspacePages = {
-  favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，支持卡片浏览、自动图标、导入与定时同步。', render: favoriteView },
+  favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，支持卡片浏览、自动图标、多浏览器导入与实时同步。', render: favoriteView },
   mcp: { title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
   audit: { list: true, title: '审计日志', description: '查看、筛选和导出 MCP 调用记录；保留期限在设置中调整。', render: auditView },
   backup: { title: '备份', description: '导出受密码保护的备份，或从备份文件恢复。', render: backupView },
