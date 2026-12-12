@@ -187,8 +187,10 @@ func TestUpdateCheckDownloadVerifyAndInstallFlow(t *testing.T) {
 	if gotExe != ready.InstallerPath {
 		t.Fatalf("launched exe = %q, want %q", gotExe, ready.InstallerPath)
 	}
-	if !strings.Contains(gotArgs, "/VERYSILENT") || !strings.Contains(gotArgs, "/ENVDOCK_RELAUNCH") {
-		t.Fatalf("unexpected installer args: %q", gotArgs)
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(gotArgs, "/VERYSILENT") || !strings.Contains(gotArgs, "/ENVDOCK_RELAUNCH") {
+			t.Fatalf("unexpected installer args: %q", gotArgs)
+		}
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

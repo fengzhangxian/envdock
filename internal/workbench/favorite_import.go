@@ -410,20 +410,23 @@ func sanitizeBrowserSlug(name string) string {
 }
 
 func hasChromiumProfileData(userData string, flat bool) bool {
-	if flat {
-		if info, err := os.Stat(filepath.Join(userData, "Bookmarks")); err == nil && !info.IsDir() {
+	hasProfileFiles := func(dir string) bool {
+		if info, err := os.Stat(filepath.Join(dir, "Bookmarks")); err == nil && !info.IsDir() {
 			return true
 		}
-		if info, err := os.Stat(filepath.Join(userData, "Local Storage", "leveldb")); err == nil && info.IsDir() {
+		if info, err := os.Stat(filepath.Join(dir, "Favicons")); err == nil && !info.IsDir() {
+			return true
+		}
+		if info, err := os.Stat(filepath.Join(dir, "Local Storage", "leveldb")); err == nil && info.IsDir() {
 			return true
 		}
 		return false
 	}
+	if flat {
+		return hasProfileFiles(userData)
+	}
 	for _, prof := range browserProfileDirs(chromiumBrowserRoot{UserData: userData}) {
-		if info, err := os.Stat(filepath.Join(prof, "Bookmarks")); err == nil && !info.IsDir() {
-			return true
-		}
-		if info, err := os.Stat(filepath.Join(prof, "Local Storage", "leveldb")); err == nil && info.IsDir() {
+		if hasProfileFiles(prof) {
 			return true
 		}
 	}
