@@ -60,9 +60,31 @@ type Service struct {
 	busyMiddlewareEntries  map[string]chan struct{}
 	middlewareControlSlots chan struct{}
 	settingsMu             sync.Mutex
+	settingsCache          atomic.Pointer[cachedSettingsEntry]
 	usageMu                sync.Mutex
 	usageLoaded            bool
 	usage                  map[string]UsageStat
+	usageSnap              atomic.Pointer[quickUsageSnapshot]
+	usageFlushTimer        *time.Timer
+	envCacheMu             sync.Mutex
+	envCacheAt             time.Time
+	envUserCache           []winsys.Variable
+	envSystemCache         []winsys.Variable
+	snapshotCacheMu        sync.Mutex
+	snapshotStoreSeq       uint64
+	snapshotConfigs        []Config
+	snapshotFavorites      []Favorite
+	snapshotMiddlewares    []middlewareRow
+	snapshotScenes         []Scene
+	snapshotEpoch          atomic.Uint64
+	evStatusMu             sync.Mutex
+	evStatusAt             time.Time
+	evStatusInst           string
+	evStatusCache          winsys.EverythingStatus
+	mwListCacheMu          sync.Mutex
+	mwListCacheAt          time.Time
+	mwListCacheSeq         uint64
+	mwListCacheVal         any
 	syncMu                 sync.Mutex
 	syncStateMu            sync.Mutex
 	syncStateLoaded        bool
@@ -160,7 +182,7 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.favoriteImport(ctx, action, raw)
 	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored":
 		return s.favoriteSyncAction(ctx, action)
-	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.recordUse", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.openMain":
+	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.fileIcons", "quick.filePreview", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.recordUse", "quick.resetUse", "quick.excludeDir", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.openMain":
 		return s.quickSearch(ctx, action, raw)
 	case "settings.get":
 		return s.Settings(ctx)
@@ -214,8 +236,9 @@ func (s *Service) RunRetention(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		// 与设置保存共用锁，避免用旧保留策略覆盖刚保存的上限。
+		// 使用 readStoredSettings 跳过 schtasks.exe 派生，避免启动和周期任务阻塞。
 		s.settingsMu.Lock()
-		cfg, err := s.readSettings(ctx)
+		cfg, err := s.readStoredSettings(ctx)
 		if err == nil {
 			err = s.store.Prune(ctx, cfg.AuditRetentionDays, cfg.AuditMaxEntries)
 		}

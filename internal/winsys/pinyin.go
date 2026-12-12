@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -166,6 +167,11 @@ func isASCIIWord(s string) bool {
 // initials (e.g. "zhoub" -> "周报"), and initials (e.g. "zb" -> "周报",
 // "wxkfgj" -> "微信开发者工具"). Native Everything syntax (regex:, |, <, >,
 // quotes, wildcards, modifiers like ext:pdf) is preserved untouched.
+var (
+	pinyinExpandCacheMu sync.RWMutex
+	pinyinExpandCache   = make(map[string]string, 256)
+)
+
 func ExpandEverythingPinyinQuery(rawQuery string) string {
 	trimmed := strings.TrimSpace(rawQuery)
 	if trimmed == "" {
@@ -174,6 +180,14 @@ func ExpandEverythingPinyinQuery(rawQuery string) string {
 	// Do not interfere when the user already wrote advanced Everything expressions.
 	if strings.ContainsAny(trimmed, `|<>"*?\/`) || strings.Contains(strings.ToLower(trimmed), "regex:") {
 		return trimmed
+	}
+	if len(trimmed) <= 128 {
+		pinyinExpandCacheMu.RLock()
+		cached, ok := pinyinExpandCache[trimmed]
+		pinyinExpandCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
 	}
 	initPinyinTables()
 
@@ -195,32 +209,45 @@ func ExpandEverythingPinyinQuery(rawQuery string) string {
 		// Keep Everything modifiers (ext:pdf, dm:today, file:, !exclude, .ext) verbatim.
 		if strings.ContainsRune(tok, ':') || strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, ".") {
 			out = append(out, tok)
-			totalRunes += len([]rune(tok))
+			totalRunes += utf8.RuneCountInString(tok)
 			continue
 		}
 		low := strings.ToLower(tok)
 		if len(fields) > 1 && commonFileExtWords[low] {
 			out = append(out, tok)
-			totalRunes += len([]rune(tok))
+			totalRunes += utf8.RuneCountInString(tok)
 			continue
 		}
 
 		exp, ok := expandTokenForEverything(tok)
-		if ok && totalRunes+len([]rune(exp)) <= maxPinyinExpandedRunes {
+		expRunes := 0
+		if ok {
+			expRunes = utf8.RuneCountInString(exp)
+		}
+		if ok && totalRunes+expRunes <= maxPinyinExpandedRunes {
 			out = append(out, exp)
 			expandedCount++
-			totalRunes += len([]rune(exp))
+			totalRunes += expRunes
 			changed = true
 		} else {
 			out = append(out, tok)
-			totalRunes += len([]rune(tok))
+			totalRunes += utf8.RuneCountInString(tok)
 		}
 	}
 
-	if !changed {
-		return trimmed
+	result := trimmed
+	if changed {
+		result = strings.Join(out, " ")
 	}
-	return strings.Join(out, " ")
+	if len(trimmed) <= 128 {
+		pinyinExpandCacheMu.Lock()
+		if len(pinyinExpandCache) >= 256 {
+			clear(pinyinExpandCache)
+		}
+		pinyinExpandCache[trimmed] = result
+		pinyinExpandCacheMu.Unlock()
+	}
+	return result
 }
 
 func expandTokenForEverything(tok string) (string, bool) {

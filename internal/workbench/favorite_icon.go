@@ -628,11 +628,22 @@ func copyBoundedFile(src, dst string, limit int64) bool {
 	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > limit {
 		return false
 	}
-	raw, err := os.ReadFile(src)
-	if err != nil || len(raw) == 0 {
+	in, err := os.Open(src)
+	if err != nil {
 		return false
 	}
-	return os.WriteFile(dst, raw, 0600) == nil
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return false
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, limit+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || n == 0 || n > limit {
+		_ = os.Remove(dst)
+		return false
+	}
+	return true
 }
 
 func readChromiumFaviconsDB(dbPath string, byURL, byOrigin map[string]browserFaviconEntry) {

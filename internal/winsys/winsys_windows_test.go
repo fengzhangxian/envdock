@@ -526,14 +526,17 @@ func TestEverythingIPCEncodeDecodeAndWindowRoundTrip(t *testing.T) {
 					qUnits = append(qUnits, u)
 				}
 				seenQuery = string(utf16.Decode(qUnits))
-				respCDS := copyDataStruct{
-					dwData: replyMsg,
-					cbData: uint32(len(replyBytes)),
-					lpData: uintptr(unsafe.Pointer(&replyBytes[0])),
-				}
-				var sendRes uintptr
-				_, _, _ = procSendMessageTimeoutW.Call(replyHwnd, wmCopyData, hwnd, uintptr(unsafe.Pointer(&respCDS)), smtoAbortIfHung, 500, uintptr(unsafe.Pointer(&sendRes)))
-				runtime.KeepAlive(respCDS)
+				go func(target, msgID, src uintptr, data []byte) {
+					respCDS := copyDataStruct{
+						dwData: msgID,
+						cbData: uint32(len(data)),
+						lpData: uintptr(unsafe.Pointer(&data[0])),
+					}
+					var sendRes uintptr
+					_, _, _ = procSendMessageTimeoutW.Call(target, wmCopyData, src, uintptr(unsafe.Pointer(&respCDS)), smtoAbortIfHung, 500, uintptr(unsafe.Pointer(&sendRes)))
+					runtime.KeepAlive(data)
+					runtime.KeepAlive(respCDS)
+				}(replyHwnd, replyMsg, hwnd, replyBytes)
 				return 1
 			}
 		}

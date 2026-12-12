@@ -108,6 +108,19 @@ func (m *Manager) Register(ctx context.Context, i Instance) (Instance, error) {
 			return Instance{}, err
 		}
 		i.ID = hex.EncodeToString(id[:])
+	} else {
+		// Fast path: already-registered identical target skips redundant SCM/disk validation.
+		m.mu.RLock()
+		if entry := m.entries[i.ID]; entry != nil {
+			if sameTarget(i, entry.instance) {
+				existing := cloneInstance(entry.instance)
+				m.mu.RUnlock()
+				return existing, nil
+			}
+			m.mu.RUnlock()
+			return Instance{}, ErrConflict
+		}
+		m.mu.RUnlock()
 	}
 	if err := validateTarget(ctx, i); err != nil {
 		return Instance{}, err

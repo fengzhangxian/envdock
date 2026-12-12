@@ -175,6 +175,7 @@ async function load(page, { focus = false, keepFeedback = false } = {}) {
   current = session;
   const definition = pages[page];
   byId('main').dataset.layout = definition.list ? 'list' : 'default';
+  document.body.classList.toggle('is-list-layout', Boolean(definition.list));
   const ctx = makeContext(session);
   title.textContent = definition.title;
   byId('page-description').textContent = definition.description;

@@ -1,12 +1,24 @@
 package winsys
 
 import (
+	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
+
+// FileUsageStat carries click frequency, recency, and learned query affinity
+// for a single local file/folder path.
+type FileUsageStat struct {
+	Count    int
+	LastUsed int64
+	Queries  map[string]int
+	RawPath  string
+}
 
 // FileSearchRules controls Everything exclusion filtering and priority ranking.
 type FileSearchRules struct {
@@ -14,6 +26,7 @@ type FileSearchRules struct {
 	PriorityDirs []string
 	ExcludeDirs  []string
 	ExcludeNoise bool
+	Usage        map[string]FileUsageStat // lowercase clean path -> stat
 }
 
 type noiseRule struct {
@@ -272,7 +285,7 @@ func RankFileSearchItems(items []FileSearchItem, rawQuery string, rules FileSear
 	}
 	list := make([]scored, len(items))
 	for i, it := range items {
-		sc := scoreFileItem(it, qLow, qTokens, asciiQuery, priorityPrefixes, now)
+		sc := scoreFileItem(it, qLow, qTokens, asciiQuery, priorityPrefixes, rules.Usage, now)
 		list[i] = scored{item: it, score: sc, idx: i}
 	}
 
@@ -290,7 +303,7 @@ func RankFileSearchItems(items []FileSearchItem, rawQuery string, rules FileSear
 	return out
 }
 
-func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery bool, priorityPrefixes []string, nowUnix int64) int {
+func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery bool, priorityPrefixes []string, usage map[string]FileUsageStat, nowUnix int64) int {
 	score := 0
 	nameLow := strings.ToLower(it.Name)
 	extLow := strings.ToLower(filepath.Ext(nameLow))
@@ -321,7 +334,7 @@ func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery 
 			if matchedTokens == len(qTokens) && matchedTokens > 0 {
 				score += 26
 			} else if asciiQuery {
-				if fzScore, ok := ScoreEnglishFuzzy(it.Name, qLow); ok {
+				if fzScore, ok := scoreEnglishFuzzyPrepared(it.Name, nameLow, stemLow, qTokens); ok {
 					// Map 22..68 fuzzy quality into 12..36 ranking boost.
 					score += 10 + (fzScore-20)*26/48
 				} else if matchedTokens > 0 {
@@ -395,7 +408,162 @@ func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery 
 	if it.IsDir {
 		score += 4
 	}
+	if len(usage) > 0 {
+		score += fileUsageBoostLower(pathLow, qLow, usage, nowUnix)
+	}
 	return score
+}
+
+func fileUsageBoost(rawPath, qLow string, usage map[string]FileUsageStat, nowUnix int64) int {
+	if rawPath == "" || len(usage) == 0 {
+		return 0
+	}
+	return fileUsageBoostLower(strings.ToLower(filepath.Clean(rawPath)), qLow, usage, nowUnix)
+}
+
+func fileUsageBoostLower(pathLow, qLow string, usage map[string]FileUsageStat, nowUnix int64) int {
+	if pathLow == "" || len(usage) == 0 {
+		return 0
+	}
+	stat, ok := usage[pathLow]
+	if !ok {
+		clean := filepath.Clean(pathLow)
+		if clean != pathLow {
+			stat, ok = usage[clean]
+		}
+	}
+	if !ok || stat.Count <= 0 {
+		return 0
+	}
+	freq := math.Min(65, math.Log2(float64(stat.Count)+1)*16+math.Min(16, float64(stat.Count)*2))
+	ageHours := float64(max(0, nowUnix-stat.LastUsed)) / 3600.0
+	recency := 1.0
+	switch {
+	case ageHours < 2:
+		recency = 16
+	case ageHours < 24:
+		recency = 12
+	case ageHours < 168:
+		recency = 8
+	case ageHours < 720:
+		recency = 4
+	}
+	queryBonus := 0.0
+	if qLow != "" && len(stat.Queries) > 0 {
+		if c := stat.Queries[qLow]; c > 0 {
+			queryBonus = math.Min(80, 36+math.Log2(float64(c)+1)*20)
+		} else {
+			bestPref := 0
+			for lq, c := range stat.Queries {
+				if c <= 0 || lq == "" {
+					continue
+				}
+				if strings.HasPrefix(lq, qLow) || strings.HasPrefix(qLow, lq) {
+					if c > bestPref {
+						bestPref = c
+					}
+				}
+			}
+			if bestPref > 0 {
+				queryBonus = math.Min(45, 18+math.Log2(float64(bestPref)+1)*12)
+			}
+		}
+	}
+	return int(math.Round(freq + recency + queryBonus))
+}
+
+// CollectMatchingFrequentFiles recalls frequently clicked local files matching
+// rawQuery (by literal name, English fuzzy, or learned query affinity) that
+// still exist on disk, so older frequently-used files are never lost past
+// Everything's first page.
+func CollectMatchingFrequentFiles(rawQuery string, rules FileSearchRules, existing map[string]bool, maxInject int) []FileSearchItem {
+	qLow := strings.ToLower(strings.TrimSpace(rawQuery))
+	if qLow == "" || len(rules.Usage) == 0 || maxInject <= 0 {
+		return nil
+	}
+	if strings.ContainsAny(qLow, `\/|<>*"`) || strings.Contains(qLow, "regex:") || strings.ContainsRune(qLow, ':') {
+		return nil
+	}
+	scopePrefix := ""
+	if scope := normalizeRuleDir(rules.ScopeDir); scope != "" {
+		scopePrefix = strings.ToLower(scope)
+		if !strings.HasSuffix(scopePrefix, `\`) {
+			scopePrefix += `\`
+		}
+	}
+	nowUnix := time.Now().Unix()
+
+	type cand struct {
+		path  string
+		boost int
+	}
+	var cands []cand
+	for lowPath, st := range rules.Usage {
+		if st.Count <= 0 || existing[lowPath] {
+			continue
+		}
+		if scopePrefix != "" && !strings.HasPrefix(lowPath, scopePrefix) {
+			continue
+		}
+		rawPath := st.RawPath
+		if rawPath == "" {
+			rawPath = lowPath
+		}
+		base := filepath.Base(rawPath)
+		if base == "" || base == "." || base == `\` {
+			continue
+		}
+		matched := HasLiteralFileMatch(base, qLow)
+		if !matched && isPureASCIIQuery(qLow) {
+			_, matched = ScoreEnglishFuzzy(base, qLow)
+		}
+		if !matched && len(st.Queries) > 0 {
+			for lq, c := range st.Queries {
+				if c > 0 && lq != "" && (lq == qLow || strings.HasPrefix(lq, qLow) || (len(lq) >= 2 && strings.HasPrefix(qLow, lq))) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		cands = append(cands, cand{
+			path:  rawPath,
+			boost: fileUsageBoost(rawPath, qLow, rules.Usage, nowUnix),
+		})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].boost > cands[j].boost })
+	if len(cands) > maxInject*2 {
+		cands = cands[:maxInject*2]
+	}
+
+	out := make([]FileSearchItem, 0, min(maxInject, len(cands)))
+	for _, c := range cands {
+		if len(out) >= maxInject {
+			break
+		}
+		info, err := os.Stat(c.path)
+		if err != nil {
+			continue
+		}
+		size := info.Size()
+		if info.IsDir() {
+			size = -1
+		}
+		out = append(out, FileSearchItem{
+			Name:       filepath.Base(c.path),
+			Dir:        filepath.Dir(c.path),
+			Path:       c.path,
+			IsDir:      info.IsDir(),
+			Size:       size,
+			ModifiedAt: info.ModTime().Unix(),
+		})
+	}
+	return out
 }
 
 func isPureASCIIQuery(s string) bool {
@@ -519,16 +687,21 @@ func isASCIIWordStart(s string, i int) bool {
 // ScoreEnglishFuzzy scores an English filename against a pure-ASCII query using
 // optimal O(m*n) subsequence DP with word-boundary, camelCase, separator, and
 // consecutive-run weighting. Returns (score, true) when quality passes noise gating.
-func ScoreEnglishFuzzy(name, query string) (int, bool) {
-	qLow := strings.ToLower(strings.TrimSpace(query))
-	if qLow == "" {
-		return 0, false
-	}
-	nameLow := strings.ToLower(name)
-	extLow := strings.ToLower(filepath.Ext(nameLow))
-	stemLow := strings.TrimSuffix(nameLow, extLow)
+type fuzzyDPScratch struct {
+	dp     []int32
+	parent []int16
+}
 
-	tokens := strings.Fields(qLow)
+var fuzzyDPPool = sync.Pool{
+	New: func() any {
+		return &fuzzyDPScratch{
+			dp:     make([]int32, 0, 2048),
+			parent: make([]int16, 0, 2048),
+		}
+	},
+}
+
+func scoreEnglishFuzzyPrepared(name, nameLow, stemLow string, tokens []string) (int, bool) {
 	if len(tokens) == 0 {
 		return 0, false
 	}
@@ -549,6 +722,19 @@ func ScoreEnglishFuzzy(name, query string) (int, bool) {
 		return 0, false
 	}
 	return total / counted, true
+}
+
+func ScoreEnglishFuzzy(name, query string) (int, bool) {
+	qLow := strings.ToLower(strings.TrimSpace(query))
+	if qLow == "" {
+		return 0, false
+	}
+	nameLow := strings.ToLower(name)
+	extLow := strings.ToLower(filepath.Ext(nameLow))
+	stemLow := strings.TrimSuffix(nameLow, extLow)
+
+	tokens := strings.Fields(qLow)
+	return scoreEnglishFuzzyPrepared(name, nameLow, stemLow, tokens)
 }
 
 func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
@@ -585,21 +771,29 @@ func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
 		return 0, false
 	}
 
-	wordStart := make([]bool, n)
+	var wordStartArr [180]bool
+	wordStart := wordStartArr[:n]
 	for i := 0; i < n; i++ {
 		wordStart[i] = isASCIIWordStart(name, i)
 	}
 
-	const negInf = -1 << 20
-	dp := make([]int, m*n)
-	parent := make([]int, m*n)
+	const negInf int32 = -1 << 20
+	need := m * n
+	scratch := fuzzyDPPool.Get().(*fuzzyDPScratch)
+	if cap(scratch.dp) < need {
+		scratch.dp = make([]int32, need)
+		scratch.parent = make([]int16, need)
+	}
+	dp := scratch.dp[:need]
+	parent := scratch.parent[:need]
+	defer fuzzyDPPool.Put(scratch)
 	for i := range dp {
 		dp[i] = negInf
 		parent[i] = -1
 	}
 
-	charBonus := func(i int) int {
-		b := 6
+	charBonus := func(i int) int32 {
+		b := int32(6)
 		if i == 0 {
 			b += 16
 		} else if wordStart[i] {
@@ -611,7 +805,7 @@ func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
 	// Row 0.
 	for i := 0; i < n; i++ {
 		if nameLow[i] == tok[0] {
-			pen := i / 3
+			pen := int32(i / 3)
 			if pen > 10 {
 				pen = 10
 			}
@@ -635,24 +829,24 @@ func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
 			}
 			cb := charBonus(i)
 			best := negInf
-			bestPrev := -1
+			bestPrev := int16(-1)
 			if prev := dp[prevRow+i-1]; prev > negInf/2 {
 				cand := prev + cb + 12
-				if wordStart[i-1] || (t >= 2 && parent[prevRow+i-1] == i-2) {
+				if wordStart[i-1] || (t >= 2 && int(parent[prevRow+i-1]) == i-2) {
 					cand += 4
 				}
 				best = cand
-				bestPrev = i - 1
+				bestPrev = int16(i - 1)
 			}
 			if bestGapScore > negInf/2 {
-				gapPen := 4
+				gapPen := int32(4)
 				if gap := i - bestGapIdx - 1; gap > 8 {
-					gapPen += min(6, (gap-8)/2)
+					gapPen += int32(min(6, (gap-8)/2))
 				}
 				cand := bestGapScore + cb - gapPen
 				if cand > best {
 					best = cand
-					bestPrev = bestGapIdx
+					bestPrev = int16(bestGapIdx)
 				}
 			}
 			dp[row+i] = best
@@ -674,14 +868,15 @@ func scoreEnglishFuzzyToken(name, nameLow, stemLow, tok string) (int, bool) {
 	}
 
 	// Reconstruct matched positions to apply crisp quality & span gating.
-	pos := make([]int, m)
+	var posArr [32]int
+	pos := posArr[:m]
 	cur := endIdx
 	for t := m - 1; t >= 0; t-- {
 		if cur < 0 {
 			return 0, false
 		}
 		pos[t] = cur
-		cur = parent[t*n+cur]
+		cur = int(parent[t*n+cur])
 	}
 
 	span := pos[m-1] - pos[0] + 1

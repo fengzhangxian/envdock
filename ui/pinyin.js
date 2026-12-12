@@ -29,33 +29,46 @@ const POLYPHONES = {
   色: ['se', 'shai'], 什: ['shen', 'shi'], 扎: ['zha', 'za'], 觉: ['jue', 'jiao'],
 };
 
-const byChar = new Map();
-for (const group of SYLLABLES.split('|')) {
-  const at = group.indexOf(':');
-  if (at < 0) continue;
-  const syllable = group.slice(0, at);
-  for (const char of group.slice(at + 1)) {
-    let list = byChar.get(char);
-    if (!list) {
-      list = [syllable];
-      byChar.set(char, list);
-    } else if (!list.includes(syllable)) {
-      list.push(syllable);
+let byChar = null;
+function getByChar() {
+  if (byChar) return byChar;
+  const map = new Map();
+  for (const group of SYLLABLES.split('|')) {
+    const at = group.indexOf(':');
+    if (at < 0) continue;
+    const syllable = group.slice(0, at);
+    for (const char of group.slice(at + 1)) {
+      let list = map.get(char);
+      if (!list) {
+        list = [syllable];
+        map.set(char, list);
+      } else if (!list.includes(syllable)) {
+        list.push(syllable);
+      }
     }
   }
-}
-for (const [char, extras] of Object.entries(POLYPHONES)) {
-  let list = byChar.get(char);
-  if (!list) {
-    list = [];
-    byChar.set(char, list);
+  for (const [char, extras] of Object.entries(POLYPHONES)) {
+    let list = map.get(char);
+    if (!list) {
+      list = [];
+      map.set(char, list);
+    }
+    for (const s of extras) {
+      if (!list.includes(s)) list.push(s);
+    }
   }
-  for (const s of extras) {
-    if (!list.includes(s)) list.push(s);
-  }
+  byChar = map;
+  return map;
 }
 
 const cache = new Map();
+const NO_MATCH = Object.freeze({ matched: false, score: 0, ranges: [] });
+const EMPTY_QUERY_MATCH = Object.freeze({ matched: true, score: 0, ranges: [] });
+
+// Reusable module-level scratch buffers for matchEnglishFuzzy (zero GC per candidate).
+const SCRATCH_DP = new Int32Array(32 * 180);
+const SCRATCH_PARENT = new Int32Array(32 * 180);
+const SCRATCH_WORD_START = new Uint8Array(180);
 
 function normalizeFuzzySyllable(syllable) {
   let s = syllable.replace(/v/g, 'u');
@@ -82,19 +95,65 @@ function normalizeFuzzyQuery(text) {
     .replace(/l/g, 'n');
 }
 
-const isASCIIAlphaNum = (ch) => /^[a-z0-9]$/i.test(ch);
-const isUpperASCII = (ch) => ch >= 'A' && ch <= 'Z';
-const isLowerASCII = (ch) => ch >= 'a' && ch <= 'z';
-const isDigitASCII = (ch) => ch >= '0' && ch <= '9';
+const isASCIIAlphaNumCode = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isUpperCode = (c) => c >= 65 && c <= 90;
+const isLowerCode = (c) => c >= 97 && c <= 122;
+const isDigitCode = (c) => c >= 48 && c <= 57;
 
-const MAX_PINYIN_CACHE_ENTRIES = 2000;
-const MAX_PINYIN_CACHE_TEXT_LEN = 256;
+const MAX_PINYIN_CACHE_ENTRIES = 8192;
+const MAX_PINYIN_CACHE_TEXT_LEN = 320;
 const MAX_PINYIN_UNITS_LEN = 160;
+
+function isPureASCII(str) {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 127) return false;
+  }
+  return true;
+}
+
+function computeFuzzyAlphaMask(str) {
+  let mask = 0;
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c >= 97 && c <= 122) {
+      if (c === 108) c = 110; // l -> n
+      else if (c === 118) c = 117; // v -> u
+      mask |= 1 << (c - 97);
+    }
+  }
+  return mask;
+}
 
 function formsOf(text) {
   const canCache = text.length <= MAX_PINYIN_CACHE_TEXT_LEN;
   let forms = canCache ? cache.get(text) : undefined;
   if (forms) return forms;
+
+  if (isPureASCII(text)) {
+    const plain = text.toLowerCase();
+    forms = {
+      raw: text,
+      isASCII: true,
+      plain,
+      fuzzyMask: computeFuzzyAlphaMask(plain),
+      hasPolyphone: false,
+      hasHanzi: false,
+    };
+    if (canCache) {
+      if (cache.size >= MAX_PINYIN_CACHE_ENTRIES) {
+        let drop = 1024;
+        for (const k of cache.keys()) {
+          cache.delete(k);
+          if (--drop <= 0) break;
+        }
+      }
+      cache.set(text, forms);
+    }
+    return forms;
+  }
+
+  const charMap = getByChar();
   const chars = [...text];
   const buildUnits = chars.length <= MAX_PINYIN_UNITS_LEN;
   let plain = '';
@@ -112,13 +171,12 @@ function formsOf(text) {
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
-    const prev = i > 0 ? chars[i - 1] : '';
-    const next = i + 1 < chars.length ? chars[i + 1] : '';
-    const lowCh = ch.toLocaleLowerCase();
+    const code = ch.charCodeAt(0);
+    const lowCh = code < 128 ? (code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : ch) : ch.toLowerCase();
     for (let k = 0; k < lowCh.length; k++) plainMap.push(i);
     plain += lowCh;
 
-    const readings = byChar.get(ch);
+    const readings = code > 127 ? charMap.get(ch) : undefined;
     if (readings && readings.length) {
       hasHanzi = true;
       if (readings.length > 1) hasPolyphone = true;
@@ -157,12 +215,14 @@ function formsOf(text) {
       for (let k = 0; k < lowCh.length; k++) initialMap.push(i);
 
       if (buildUnits) {
-        const wordStart = isASCIIAlphaNum(ch) && (
+        const prevCode = i > 0 ? chars[i - 1].charCodeAt(0) : 0;
+        const nextCode = i + 1 < chars.length ? chars[i + 1].charCodeAt(0) : 0;
+        const wordStart = isASCIIAlphaNumCode(code) && (
           i === 0
-          || !isASCIIAlphaNum(prev)
-          || (isUpperASCII(ch) && isLowerASCII(prev))
-          || (isUpperASCII(ch) && isUpperASCII(prev) && isLowerASCII(next))
-          || (isDigitASCII(ch) !== isDigitASCII(prev))
+          || !isASCIIAlphaNumCode(prevCode)
+          || (isUpperCode(code) && isLowerCode(prevCode))
+          || (isUpperCode(code) && isUpperCode(prevCode) && isLowerCode(nextCode))
+          || (isDigitCode(code) !== isDigitCode(prevCode))
         );
         units.push({
           idx: i,
@@ -174,12 +234,24 @@ function formsOf(text) {
       }
     }
   }
+  let fuzzyMask = computeFuzzyAlphaMask(plain) | computeFuzzyAlphaMask(fullFuzzy);
+  if (hasPolyphone && buildUnits) {
+    for (let i = 0; i < units.length; i++) {
+      const fr = units[i].fuzzyReadings;
+      for (let r = 0; r < fr.length; r++) {
+        fuzzyMask |= computeFuzzyAlphaMask(fr[r]);
+      }
+    }
+  }
   forms = {
+    raw: text,
+    isASCII: false,
     chars,
     plain,
     plainMap,
     full,
     fullFuzzy,
+    fuzzyMask,
     initials,
     initialsFuzzy,
     fullMap,
@@ -191,7 +263,7 @@ function formsOf(text) {
   };
   if (canCache) {
     if (cache.size >= MAX_PINYIN_CACHE_ENTRIES) {
-      let drop = 500;
+      let drop = 1024;
       for (const k of cache.keys()) {
         cache.delete(k);
         if (--drop <= 0) break;
@@ -200,6 +272,10 @@ function formsOf(text) {
     cache.set(text, forms);
   }
   return forms;
+}
+
+export function prepareTextForms(text) {
+  return formsOf(String(text ?? ''));
 }
 
 const hasCJK = (value) => /[㐀-鿿]/.test(value);
@@ -401,29 +477,46 @@ function matchEnglishFuzzy(forms, token) {
   if (m < 4 || m > 32 || n === 0 || n > 180) return null;
   if (!hasSubsequenceLetters(plain, token)) return null;
 
-  const chars = forms.chars;
-  const wordStart = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const idx = forms.plainMap[i];
-    const ch = chars[idx] || '';
-    const prev = idx > 0 ? chars[idx - 1] : '';
-    const next = idx + 1 < chars.length ? chars[idx + 1] : '';
-    if (
-      isASCIIAlphaNum(ch) && (
+  const wordStart = SCRATCH_WORD_START;
+  if (forms.isASCII) {
+    const raw = forms.raw;
+    for (let i = 0; i < n; i++) {
+      const code = raw.charCodeAt(i);
+      const prevCode = i > 0 ? raw.charCodeAt(i - 1) : 0;
+      const nextCode = i + 1 < n ? raw.charCodeAt(i + 1) : 0;
+      wordStart[i] = (isASCIIAlphaNumCode(code) && (
+        i === 0
+        || !isASCIIAlphaNumCode(prevCode)
+        || (isUpperCode(code) && isLowerCode(prevCode))
+        || (isUpperCode(code) && isUpperCode(prevCode) && isLowerCode(nextCode))
+        || (isDigitCode(code) !== isDigitCode(prevCode))
+      )) ? 1 : 0;
+    }
+  } else {
+    const chars = forms.chars;
+    const plainMap = forms.plainMap;
+    for (let i = 0; i < n; i++) {
+      const idx = plainMap[i];
+      const ch = chars[idx] || '';
+      const code = ch.charCodeAt(0);
+      const prevCode = idx > 0 ? chars[idx - 1].charCodeAt(0) : 0;
+      const nextCode = idx + 1 < chars.length ? chars[idx + 1].charCodeAt(0) : 0;
+      wordStart[i] = (isASCIIAlphaNumCode(code) && (
         idx === 0
-        || !isASCIIAlphaNum(prev)
-        || (isUpperASCII(ch) && isLowerASCII(prev))
-        || (isUpperASCII(ch) && isUpperASCII(prev) && isLowerASCII(next))
-        || (isDigitASCII(ch) !== isDigitASCII(prev))
-      )
-    ) {
-      wordStart[i] = 1;
+        || !isASCIIAlphaNumCode(prevCode)
+        || (isUpperCode(code) && isLowerCode(prevCode))
+        || (isUpperCode(code) && isUpperCode(prevCode) && isLowerCode(nextCode))
+        || (isDigitCode(code) !== isDigitCode(prevCode))
+      )) ? 1 : 0;
     }
   }
 
   const NEG_INF = -1000000;
-  const dp = new Int32Array(m * n).fill(NEG_INF);
-  const parent = new Int32Array(m * n).fill(-1);
+  const total = m * n;
+  const dp = SCRATCH_DP;
+  const parent = SCRATCH_PARENT;
+  dp.fill(NEG_INF, 0, total);
+  parent.fill(-1, 0, total);
   const charBonus = (i) => 6 + (i === 0 ? 16 : (wordStart[i] ? 12 : 0));
 
   for (let i = 0; i < n; i++) {
@@ -527,22 +620,63 @@ function matchEnglishFuzzy(forms, token) {
   const startBonus = pos[0] === 0 ? 12 : (wordStart[pos[0]] ? 6 : -Math.min(8, Math.floor(pos[0] / 3)));
   const score = Math.max(22, Math.min(68, 16 + startBonus + boundaries * 4 + consec * 3 + runsGe3 * 6 - singletons * 6 - gaps * 5 - Math.min(14, Math.floor((span - m) / 2))));
   const ranges = mergeRanges(pos.map((p) => {
-    const ci = forms.plainMap[p];
+    const ci = forms.isASCII ? p : forms.plainMap[p];
     return [ci, ci + 1];
   }));
   return { matched: true, score, ranges };
 }
 
-function matchSingleToken(forms, token) {
+function makeCompiledToken(tok) {
+  const cjk = hasCJK(tok);
+  const fuzzy = cjk ? '' : normalizeFuzzyQuery(tok);
+  const mask = cjk ? 0 : computeFuzzyAlphaMask(fuzzy);
+  return { token: tok, hasCJK: cjk, fuzzy, mask };
+}
+
+const queryCompileCache = new Map();
+
+export function compileQuery(query) {
+  const raw = String(query ?? '');
+  let compiled = queryCompileCache.get(raw);
+  if (compiled) return compiled;
+  const plain = raw.trim().toLowerCase();
+  if (!plain) {
+    compiled = { plain: '', single: null, tokens: [] };
+  } else {
+    let parts = plain.split(/\s+/).filter(Boolean);
+    if (parts.length === 1 && parts[0].includes('.')) {
+      const dotParts = parts[0].split('.').filter(Boolean);
+      if (dotParts.length >= 2) parts = dotParts;
+    }
+    compiled = {
+      plain,
+      single: makeCompiledToken(plain),
+      tokens: parts.length > 1 ? parts.map(makeCompiledToken) : [],
+    };
+  }
+  if (queryCompileCache.size >= 64) {
+    queryCompileCache.clear();
+  }
+  queryCompileCache.set(raw, compiled);
+  return compiled;
+}
+
+function matchSingleCompiledToken(forms, tokObj) {
+  if (tokObj.mask && (forms.fuzzyMask & tokObj.mask) !== tokObj.mask) {
+    return NO_MATCH;
+  }
+  const token = tokObj.token;
   const plainIdx = forms.plain.indexOf(token);
   if (plainIdx >= 0) {
-    const startChar = forms.plainMap[plainIdx];
-    const endChar = forms.plainMap[Math.min(forms.plainMap.length - 1, plainIdx + token.length - 1)] + 1;
+    const startChar = forms.isASCII ? plainIdx : forms.plainMap[plainIdx];
+    const endChar = forms.isASCII
+      ? plainIdx + token.length
+      : forms.plainMap[Math.min(forms.plainMap.length - 1, plainIdx + token.length - 1)] + 1;
     const score = plainIdx === 0 ? (token.length === forms.plain.length ? 100 : 88) : 72;
     return { matched: true, score, ranges: [[startChar, endChar]] };
   }
-  if (hasCJK(token)) {
-    return { matched: false, score: 0, ranges: [] };
+  if (tokObj.hasCJK) {
+    return NO_MATCH;
   }
   if (forms.hasHanzi) {
     const fullIdx = forms.full.indexOf(token);
@@ -561,7 +695,7 @@ function matchSingleToken(forms, token) {
     const mixedExact = matchSyllableContiguous(forms.units, token, false);
     if (mixedExact) return mixedExact;
 
-    const fuzzyToken = normalizeFuzzyQuery(token);
+    const fuzzyToken = tokObj.fuzzy;
     if (fuzzyToken) {
       const fzFullIdx = forms.fullFuzzy.indexOf(fuzzyToken);
       if (fzFullIdx >= 0) {
@@ -588,40 +722,35 @@ function matchSingleToken(forms, token) {
     }
   }
 
-  // English / ASCII optimal subsequence fuzzy match (handles both pure English
-  // filenames like "qsjs" -> "quicksearch.js", "rdme" -> "README.md", "cfg" -> "config.json"
-  // and mixed filenames with English parts).
+  // English / ASCII optimal subsequence fuzzy match
   const engFuzzy = matchEnglishFuzzy(forms, token);
   if (engFuzzy) return engFuzzy;
 
-  return { matched: false, score: 0, ranges: [] };
+  return NO_MATCH;
+}
+
+export function matchPrepared(forms, compiled) {
+  if (!compiled || !compiled.plain) return EMPTY_QUERY_MATCH;
+  const direct = matchSingleCompiledToken(forms, compiled.single);
+  if (direct.matched) return direct;
+  const tokens = compiled.tokens;
+  if (tokens.length <= 1) return NO_MATCH;
+  let totalScore = 0;
+  const ranges = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const res = matchSingleCompiledToken(forms, tokens[i]);
+    if (!res.matched) return NO_MATCH;
+    totalScore += res.score;
+    for (let j = 0; j < res.ranges.length; j++) ranges.push(res.ranges[j]);
+  }
+  return { matched: true, score: Math.round(totalScore / tokens.length), ranges: mergeRanges(ranges) };
 }
 
 // matchWithHighlights 返回匹配状态、相关性评分与原文字符高亮区间（支持全拼、首字母、混合拼音、多音字、模糊音与跳字模糊匹配）。
 export function matchWithHighlights(text, query) {
-  const raw = String(text ?? '');
-  const plainQuery = String(query ?? '').trim().toLocaleLowerCase();
-  if (!plainQuery) return { matched: true, score: 0, ranges: [] };
-  const forms = formsOf(raw);
-  const direct = matchSingleToken(forms, plainQuery);
-  if (direct.matched) {
-    return { matched: true, score: direct.score, ranges: direct.ranges };
-  }
-  let tokens = plainQuery.split(/\s+/).filter(Boolean);
-  if (tokens.length === 1 && tokens[0].includes('.')) {
-    const dotParts = tokens[0].split('.').filter(Boolean);
-    if (dotParts.length >= 2) tokens = dotParts;
-  }
-  if (tokens.length <= 1) return { matched: false, score: 0, ranges: [] };
-  let totalScore = 0;
-  const ranges = [];
-  for (const token of tokens) {
-    const res = matchSingleToken(forms, token);
-    if (!res.matched) return { matched: false, score: 0, ranges: [] };
-    totalScore += res.score;
-    for (const r of res.ranges) ranges.push(r);
-  }
-  return { matched: true, score: Math.round(totalScore / tokens.length), ranges: mergeRanges(ranges) };
+  const compiled = compileQuery(query);
+  if (!compiled.plain) return EMPTY_QUERY_MATCH;
+  return matchPrepared(formsOf(String(text ?? '')), compiled);
 }
 
 // matchesQuery 支持中文直接匹配、无声调全拼（yejing）、首字母（yjjk）、
@@ -638,9 +767,36 @@ export function renderHighlighted(text, ranges) {
     frag.append(document.createTextNode(str));
     return frag;
   }
+  // Fast path: BMP strings (no surrogate pairs) avoid [...str] array allocation.
+  let hasSurrogate = false;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDFFF) {
+      hasSurrogate = true;
+      break;
+    }
+  }
+  const merged = ranges.length > 1 ? mergeRanges(ranges) : ranges;
+  if (!hasSurrogate) {
+    let cursor = 0;
+    const len = str.length;
+    for (let i = 0; i < merged.length; i++) {
+      const s = Math.max(cursor, Math.min(len, merged[i][0]));
+      const e = Math.max(s, Math.min(len, merged[i][1]));
+      if (s > cursor) frag.append(document.createTextNode(str.slice(cursor, s)));
+      if (e > s) {
+        const mark = document.createElement('mark');
+        mark.textContent = str.slice(s, e);
+        frag.append(mark);
+      }
+      cursor = e;
+    }
+    if (cursor < len) frag.append(document.createTextNode(str.slice(cursor)));
+    return frag;
+  }
   const chars = [...str];
   let cursor = 0;
-  for (const [start, end] of mergeRanges(ranges)) {
+  for (const [start, end] of merged) {
     const s = Math.max(cursor, Math.min(chars.length, start));
     const e = Math.max(s, Math.min(chars.length, end));
     if (s > cursor) frag.append(document.createTextNode(chars.slice(cursor, s).join('')));

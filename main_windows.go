@@ -126,7 +126,7 @@ func run(args []string) error {
 	defer s.Close()
 	platform := desktop.NewServices()
 	svc := workbench.New(s, middleware.New(), platform)
-	settings, e := svc.Settings(ctx)
+	settings, e := svc.StartupSettings(ctx)
 	if e != nil {
 		return e
 	}

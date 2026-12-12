@@ -7,10 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"envdock/internal/winsys"
 )
@@ -41,15 +46,14 @@ func (s *Service) getInstalledApps(forceRefresh bool) ([]winsys.InstalledApp, er
 	loaded := s.appsLoaded
 	stale := time.Since(s.appsLoadedAt) > appIndexRefreshTTL
 	refreshing := s.appsRefreshing
-	snapshot := make([]winsys.InstalledApp, len(s.apps))
-	copy(snapshot, s.apps)
+	shared := s.apps
 	s.appsMu.RUnlock()
 
 	if loaded && !forceRefresh {
 		if stale && !refreshing {
 			go s.refreshInstalledAppsAsync()
 		}
-		return snapshot, nil
+		return shared, nil
 	}
 
 	return s.refreshInstalledAppsSync()
@@ -103,6 +107,7 @@ func (s *Service) refreshInstalledAppsSync() ([]winsys.InstalledApp, error) {
 		s.appsByID = byID
 		s.appsLoaded = true
 		s.appsLoadedAt = time.Now()
+		s.snapshotEpoch.Add(1)
 		// Prune stale app icon cache entries for uninstalled/updated apps.
 		if len(apps) > 0 {
 			activeKeys := make(map[string]bool, len(apps))
@@ -200,6 +205,373 @@ func (s *Service) quickAppIcons(raw json.RawMessage) (any, error) {
 	return map[string]any{"icons": icons}, nil
 }
 
+const maxFileIconBatchPaths = 32
+
+func supportsNativeFileIcon(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".exe", ".lnk", ".ico", ".scr", ".appref-ms":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) quickFileIcons(raw json.RawMessage) (any, error) {
+	p, err := decode[struct {
+		Paths []string `json:"paths"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Paths) == 0 {
+		return map[string]any{"icons": map[string]string{}}, nil
+	}
+	if len(p.Paths) > maxFileIconBatchPaths {
+		p.Paths = p.Paths[:maxFileIconBatchPaths]
+	}
+
+	icons := make(map[string]string, len(p.Paths))
+	missingTargets := make(map[string]string)
+	missingKeys := make(map[string]string)
+
+	for _, rawPath := range p.Paths {
+		trimmed := strings.TrimSpace(rawPath)
+		if trimmed == "" || !supportsNativeFileIcon(trimmed) {
+			continue
+		}
+		clean, pathErr := validateExistingLocalPath(trimmed)
+		if pathErr != nil {
+			continue
+		}
+		info, statErr := os.Stat(clean)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		cacheKey := fileIconCacheKey(clean, info.ModTime().Unix())
+		if dataURL := s.readAppIconCache(cacheKey); dataURL != "" {
+			icons[trimmed] = dataURL
+			continue
+		}
+		missingTargets[trimmed] = clean
+		missingKeys[trimmed] = cacheKey
+	}
+
+	if len(missingTargets) > 0 {
+		extracted := winsys.ExtractShellIconsPNG(missingTargets, 48)
+		for rawPath, pngBytes := range extracted {
+			if len(pngBytes) == 0 || len(pngBytes) > maxAppIconBytes {
+				continue
+			}
+			dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+			icons[rawPath] = dataURL
+			s.writeAppIconCache(missingKeys[rawPath], pngBytes, dataURL)
+		}
+	}
+
+	return map[string]any{"icons": icons}, nil
+}
+
+func fileIconCacheKey(cleanPath string, modUnix int64) string {
+	sum := sha256.Sum256([]byte("file-v1|" + strings.ToLower(cleanPath) + "|" + strconv.FormatInt(modUnix, 10)))
+	return hex.EncodeToString(sum[:12])
+}
+
+const (
+	maxPreviewImageBytes    = 3 << 20  // 3 MB cap for inline image preview
+	maxPreviewTextBytes     = 8192     // 8 KB sample for plain text/code preview
+	maxPreviewMarkdownBytes = 64 << 10 // 64 KB scan for Markdown/Mermaid preview
+	maxPreviewTextLines     = 36
+	maxPreviewTextRunes     = 4000
+	maxPreviewMarkdownRunes = 16000
+	maxPreviewMermaidBlocks = 6
+	maxPreviewMermaidChars  = 12000
+)
+
+var previewImageMIME = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+	".bmp":  "image/bmp",
+	".ico":  "image/x-icon",
+	".svg":  "image/svg+xml",
+}
+
+var previewTextExts = map[string]bool{
+	".md": true, ".mdx": true, ".markdown": true, ".mmd": true, ".mermaid": true, ".rst": true, ".adoc": true,
+	".txt": true, ".log": true, ".out": true, ".diff": true, ".patch": true, ".srt": true, ".vtt": true,
+	".sql": true, ".json": true, ".jsonc": true, ".yaml": true, ".yml": true, ".toml": true, ".xml": true,
+	".ini": true, ".conf": true, ".cfg": true, ".env": true, ".properties": true, ".gradle": true, ".url": true,
+	".csv": true, ".tsv": true, ".gitignore": true, ".editorconfig": true,
+	".go": true, ".js": true, ".mjs": true, ".cjs": true, ".ts": true, ".tsx": true, ".jsx": true,
+	".py": true, ".java": true, ".kt": true, ".kts": true, ".c": true, ".cpp": true, ".cc": true, ".h": true, ".hpp": true,
+	".cs": true, ".rs": true, ".rb": true, ".php": true, ".swift": true, ".scala": true, ".lua": true,
+	".vue": true, ".svelte": true, ".html": true, ".htm": true, ".css": true, ".scss": true, ".less": true,
+	".sh": true, ".bash": true, ".zsh": true, ".ps1": true, ".bat": true, ".cmd": true, ".vbs": true, ".reg": true,
+}
+
+func isPreviewableTextFile(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext != "" && previewTextExts[ext] {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(name))
+	switch base {
+	case "readme", "changelog", "license", "notice", "makefile", "dockerfile":
+		return true
+	}
+	return strings.HasPrefix(base, ".env")
+}
+
+func extractMermaidBlocks(markdown string) []string {
+	lines := strings.Split(markdown, "\n")
+	var blocks []string
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+	var cur []string
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				lang := strings.ToLower(strings.TrimSpace(trimmed[n:]))
+				if lang == "mermaid" || strings.HasPrefix(lang, "mermaid ") {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+					cur = cur[:0]
+				}
+			}
+			continue
+		}
+		// Closing fence: at least fenceLen of the same fenceChar and nothing else.
+		if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+			allSame := true
+			for i := 0; i < len(trimmed); i++ {
+				if trimmed[i] != fenceChar {
+					allSame = false
+					break
+				}
+			}
+			if allSame {
+				inFence = false
+				code := strings.TrimSpace(strings.Join(cur, "\n"))
+				if code != "" && len(code) <= maxPreviewMermaidChars {
+					blocks = append(blocks, code)
+					if len(blocks) >= maxPreviewMermaidBlocks {
+						break
+					}
+				}
+				continue
+			}
+		}
+		cur = append(cur, rawLine)
+	}
+	return blocks
+}
+
+func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
+	p, err := decode[struct {
+		Path string `json:"path"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	clean, err := validateExistingLocalPath(p.Path)
+	if err != nil {
+		return map[string]any{"kind": "none"}, nil
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		return map[string]any{"kind": "none"}, nil
+	}
+	ext := strings.ToLower(filepath.Ext(clean))
+	if mime, ok := previewImageMIME[ext]; ok {
+		if info.Size() == 0 {
+			return map[string]any{"kind": "none"}, nil
+		}
+		if info.Size() > maxPreviewImageBytes {
+			return map[string]any{
+				"kind":    "tooLarge",
+				"size":    info.Size(),
+				"message": "图片超过 3 MB，请直接打开查看",
+			}, nil
+		}
+		data, readErr := os.ReadFile(clean)
+		if readErr != nil || len(data) == 0 {
+			return map[string]any{"kind": "none"}, nil
+		}
+		return map[string]any{
+			"kind":    "image",
+			"mime":    mime,
+			"size":    info.Size(),
+			"dataURL": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		}, nil
+	}
+
+	if !isPreviewableTextFile(clean) {
+		return map[string]any{"kind": "none"}, nil
+	}
+	isStandaloneMermaid := ext == ".mmd" || ext == ".mermaid"
+	isMarkdown := ext == ".md" || ext == ".mdx" || ext == ".markdown"
+	readLimit := maxPreviewTextBytes
+	if isStandaloneMermaid || isMarkdown {
+		readLimit = maxPreviewMarkdownBytes
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return map[string]any{"kind": "none"}, nil
+	}
+	defer f.Close()
+	buf := make([]byte, readLimit+1)
+	n, readErr := io.ReadFull(f, buf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return map[string]any{"kind": "none"}, nil
+	}
+	if n == 0 {
+		return map[string]any{
+			"kind":      "text",
+			"text":      "",
+			"truncated": false,
+			"lines":     0,
+			"size":      info.Size(),
+		}, nil
+	}
+	truncatedByBytes := n > readLimit
+	sample := buf[:min(n, readLimit)]
+	for _, b := range sample {
+		if b == 0 {
+			return map[string]any{"kind": "none"}, nil
+		}
+	}
+	if len(sample) >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF {
+		sample = sample[3:]
+	}
+	if truncatedByBytes {
+		for trim := 0; trim < 4 && len(sample) > 0 && !utf8.Valid(sample); trim++ {
+			sample = sample[:len(sample)-1]
+		}
+	}
+	if !utf8.Valid(sample) {
+		return map[string]any{"kind": "none"}, nil
+	}
+	fullText := strings.ReplaceAll(string(sample), "\r\n", "\n")
+	fullText = strings.ReplaceAll(fullText, "\r", "\n")
+
+	var mermaidBlocks []string
+	if isStandaloneMermaid {
+		if code := strings.TrimSpace(fullText); code != "" && len(code) <= maxPreviewMermaidChars {
+			mermaidBlocks = []string{code}
+		}
+	} else if isMarkdown {
+		mermaidBlocks = extractMermaidBlocks(fullText)
+	}
+
+	if isMarkdown {
+		truncated := truncatedByBytes
+		mdText := fullText
+		if runes := []rune(mdText); len(runes) > maxPreviewMarkdownRunes {
+			mdText = string(runes[:maxPreviewMarkdownRunes])
+			if idx := strings.LastIndex(mdText, "\n"); idx > len(mdText)/2 {
+				mdText = mdText[:idx]
+			}
+			truncated = true
+		}
+		out := map[string]any{
+			"kind":      "markdown",
+			"text":      mdText,
+			"truncated": truncated,
+			"lines":     strings.Count(mdText, "\n") + 1,
+			"size":      info.Size(),
+		}
+		if len(mermaidBlocks) > 0 {
+			out["mermaidBlocks"] = mermaidBlocks
+		}
+		return out, nil
+	}
+
+	if isStandaloneMermaid && len(mermaidBlocks) > 0 {
+		return map[string]any{
+			"kind":          "mermaid",
+			"text":          mermaidBlocks[0],
+			"truncated":     truncatedByBytes,
+			"lines":         strings.Count(mermaidBlocks[0], "\n") + 1,
+			"size":          info.Size(),
+			"mermaidBlocks": mermaidBlocks,
+		}, nil
+	}
+
+	truncated := truncatedByBytes
+	lines := strings.Split(fullText, "\n")
+	if len(lines) > maxPreviewTextLines {
+		lines = lines[:maxPreviewTextLines]
+		truncated = true
+	}
+	joined := strings.Join(lines, "\n")
+	runes := []rune(joined)
+	if len(runes) > maxPreviewTextRunes {
+		joined = string(runes[:maxPreviewTextRunes])
+		truncated = true
+	}
+	out := map[string]any{
+		"kind":      "text",
+		"text":      joined,
+		"truncated": truncated,
+		"lines":     len(lines),
+		"size":      info.Size(),
+	}
+	return out, nil
+}
+
+func (s *Service) quickExcludeDir(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decode[struct {
+		Dir string `json:"dir"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	clean := filepath.Clean(strings.TrimSpace(p.Dir))
+	if clean == "" || !filepath.IsAbs(clean) || len(clean) > 512 || strings.ContainsAny(clean, "\x00\r\n\"") {
+		return nil, errors.New("排除目录必须使用本机绝对路径")
+	}
+	if strings.HasPrefix(clean, `\\`) {
+		return nil, errors.New("不支持排除网络共享路径")
+	}
+	if filepath.Dir(clean) == clean {
+		return nil, errors.New("不能排除整个磁盘根目录")
+	}
+
+	s.settingsMu.Lock()
+	cfg, err := s.Settings(ctx)
+	if err != nil {
+		s.settingsMu.Unlock()
+		return nil, err
+	}
+	nextDirs := append(append([]string{}, cfg.FileSearchExcludeDirs...), clean)
+	normalized, err := normalizeDirRuleList(nextDirs)
+	if err != nil {
+		s.settingsMu.Unlock()
+		return nil, err
+	}
+	cfg.FileSearchExcludeDirs = normalized
+	if err := put(ctx, s.store, "settings", "desktop", cfg); err != nil {
+		s.settingsMu.Unlock()
+		return nil, err
+	}
+	s.settingsMu.Unlock()
+	s.platform.NotifyQuickSearchSettingsChanged()
+	return map[string]any{
+		"dir":  clean,
+		"dirs": normalized,
+	}, nil
+}
+
 func appIconCacheKey(app winsys.InstalledApp) string {
 	sum := sha256.Sum256([]byte("v1|" + strings.ToLower(strings.TrimSpace(app.Launch)) + "|" + strings.ToLower(strings.TrimSpace(app.TargetPath))))
 	return hex.EncodeToString(sum[:12])
@@ -258,6 +630,8 @@ func (s *Service) evictAppIconMemLocked() {
 	}
 }
 
+var lastIconDiskPruneUnix atomic.Int64
+
 func (s *Service) writeAppIconCache(key string, pngBytes []byte, dataURL string) {
 	s.appIconMu.Lock()
 	if s.appIconMem == nil {
@@ -273,29 +647,37 @@ func (s *Service) writeAppIconCache(key string, pngBytes []byte, dataURL string)
 	if dir == "" {
 		return
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
-	}
-	dst := filepath.Join(dir, key+".png")
-	tmpFile, err := os.CreateTemp(dir, ".appicon-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(pngBytes); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	pruneAppIconDiskCache(dir)
+	buf := make([]byte, len(pngBytes))
+	copy(buf, pngBytes)
+	go func() {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return
+		}
+		dst := filepath.Join(dir, key+".png")
+		tmpFile, err := os.CreateTemp(dir, ".appicon-*.tmp")
+		if err != nil {
+			return
+		}
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.Write(buf); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if err := os.Rename(tmpPath, dst); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		now := time.Now().Unix()
+		prev := lastIconDiskPruneUnix.Load()
+		if now-prev >= 30 && lastIconDiskPruneUnix.CompareAndSwap(prev, now) {
+			pruneAppIconDiskCache(dir)
+		}
+	}()
 }
 
 func pruneAppIconDiskCache(dir string) {
@@ -319,15 +701,11 @@ func pruneAppIconDiskCache(dir string) {
 	if len(files) <= maxAppIconDiskCount {
 		return
 	}
-	// Remove oldest icons down to 300 entries.
+	// Remove oldest icons down to 300 entries in O(N log N).
 	const keep = 300
-	for i := 0; i < len(files)-1; i++ {
-		for j := i + 1; j < len(files); j++ {
-			if files[j].mtime.Before(files[i].mtime) {
-				files[i], files[j] = files[j], files[i]
-			}
-		}
-	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].mtime.Before(files[j].mtime)
+	})
 	for _, f := range files[:len(files)-keep] {
 		_ = os.Remove(filepath.Join(dir, f.name))
 	}
@@ -706,10 +1084,13 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 		limit = 80
 	}
 
+	fileUsage := s.loadQuickUsageSnapshot(false).fileUsage
+
 	rules := winsys.FileSearchRules{
 		PriorityDirs: settings.FileSearchPriorityDirs,
 		ExcludeDirs:  settings.FileSearchExcludeDirs,
 		ExcludeNoise: settings.FileSearchExcludeNoise,
+		Usage:        fileUsage,
 	}
 	if scope := strings.TrimSpace(p.ScopeDir); scope != "" {
 		cleanScope, scopeErr := validateExistingLocalPath(scope)
@@ -717,8 +1098,11 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 			return nil, scopeErr
 		}
 		// Scope Everything recursively under cleanScope without global excludes,
-		// while preserving Pinyin + English fuzzy search and result ranking.
-		rules = winsys.FileSearchRules{ScopeDir: cleanScope}
+		// while preserving Pinyin + English fuzzy search, usage boost, and ranking.
+		rules = winsys.FileSearchRules{
+			ScopeDir: cleanScope,
+			Usage:    fileUsage,
+		}
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -741,7 +1125,7 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Service) quickEverythingStatus(ctx context.Context, raw json.RawMessage) (any, error) {
 	inst := s.resolveEverythingInstance(ctx, raw)
-	return winsys.DetectEverything(inst), nil
+	return s.cachedEverythingStatus(inst, true), nil
 }
 
 func (s *Service) quickStartEverything(ctx context.Context, raw json.RawMessage) (any, error) {

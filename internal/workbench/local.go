@@ -70,7 +70,11 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		if p.Value == nil {
 			return nil, errors.New("缺少 value 参数；如需保存空值，请显式传入空字符串")
 		}
-		return done, winsys.SetEnv(p.Scope, p.Name, *p.Value, !ai)
+		err := winsys.SetEnv(p.Scope, p.Name, *p.Value, !ai)
+		if err == nil {
+			s.invalidateEnvCache()
+		}
+		return done, err
 	}
 	if len(p.Names) == 0 && p.Name != "" {
 		p.Names = []string{p.Name}
@@ -91,8 +95,12 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		}
 	}
 	if len(failed) > 0 {
+		if len(failed) < len(p.Names) {
+			s.invalidateEnvCache()
+		}
 		return nil, fmt.Errorf("部分变量删除失败（已删除 %d/%d）：%s", len(p.Names)-len(failed), len(p.Names), strings.Join(failed, "；"))
 	}
+	s.invalidateEnvCache()
 	return done, nil
 }
 

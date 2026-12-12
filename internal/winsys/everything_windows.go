@@ -120,8 +120,8 @@ type winMsg struct {
 // (and local installation when not running) without displaying any Everything UI.
 func DetectEverything(customInstance string) EverythingStatus {
 	hwnd, inst := findEverythingWindow(customInstance)
-	exePath := FindInstalledEverything()
 	if hwnd == 0 {
+		exePath := FindInstalledEverything()
 		if exePath != "" {
 			return EverythingStatus{
 				Available:      false,
@@ -155,11 +155,10 @@ func DetectEverything(customInstance string) EverythingStatus {
 		label += "（正在建索引）"
 	}
 	return EverythingStatus{
-		Available:      true,
-		Installed:      true,
-		ExecutablePath: exePath,
-		Instance:       inst,
-		Label:          label,
+		Available: true,
+		Installed: true,
+		Instance:  inst,
+		Label:     label,
 	}
 }
 
@@ -229,7 +228,7 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 	// caller asked for a small non-paginated preview (e.g. "All" tab limit=25);
 	// for full paginated file-tab queries (limit>=50), keep fetchMax == maxResults
 	// so page 1 (offset=60) has zero dropped items and zero overlap.
-	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || scope != "" || searchQuery != query || isPureASCIIQuery(query))
+	shouldRank := offset == 0 && (len(rules.PriorityDirs) > 0 || rules.ExcludeNoise || scope != "" || len(rules.Usage) > 0 || searchQuery != query || isPureASCIIQuery(query))
 	if shouldRank && maxResults < 50 {
 		fetchMax = min(max(maxResults*3, 64), 100)
 	}
@@ -320,6 +319,21 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		}
 	}
 
+	// Recall matching frequently-clicked files on page 0 so older favorites never
+	// fall off Everything's DateModified top window.
+	if err == nil && offset == 0 && query != "" && len(rules.Usage) > 0 {
+		existing := make(map[string]bool, len(res.Items))
+		for _, it := range res.Items {
+			existing[strings.ToLower(filepath.Clean(it.Path))] = true
+		}
+		if recalled := CollectMatchingFrequentFiles(query, rules, existing, 12); len(recalled) > 0 {
+			res.Items = append(res.Items, recalled...)
+			if len(res.Items) > res.Total {
+				res.Total = len(res.Items)
+			}
+		}
+	}
+
 	if err == nil && shouldRank && len(res.Items) > 0 {
 		res.Items = RankFileSearchItems(res.Items, query, rules)
 		if len(res.Items) > maxResults {
@@ -389,8 +403,227 @@ func ensureEverythingReplyClass() error {
 	return everythingClassErr
 }
 
+type everythingIPCReq struct {
+	ctx        context.Context
+	targetHwnd uintptr
+	instance   string
+	query      string
+	offset     uint32
+	maxResults int
+	sortType   uint32
+	timeout    time.Duration
+	replyCh    chan everythingIPCResp
+}
+
+type everythingIPCResp struct {
+	res    FileSearchResult
+	ipcDur time.Duration
+	err    error
+}
+
+type everythingCachedRes struct {
+	at  time.Time
+	res FileSearchResult
+}
+
+var (
+	everythingWorkerOnce sync.Once
+	everythingWorkerErr  error
+	everythingWorkerCh   chan everythingIPCReq
+
+	everythingCacheMu sync.Mutex
+	everythingCache   = make(map[string]everythingCachedRes, 64)
+)
+
+const everythingQueryCacheTTL = 2500 * time.Millisecond
+
+func ensureEverythingWorker() error {
+	everythingWorkerOnce.Do(func() {
+		if err := ensureEverythingReplyClass(); err != nil {
+			everythingWorkerErr = err
+			return
+		}
+		everythingWorkerCh = make(chan everythingIPCReq, 8)
+		ready := make(chan error, 1)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			hInst, _, _ := procGetModuleHandleW.Call(0)
+			replyHwnd, _, callErr := procCreateWindowExW.Call(
+				0,
+				uintptr(unsafe.Pointer(everythingClassNameUTF16)),
+				0,
+				0,
+				0, 0, 0, 0,
+				0, 0, hInst, 0,
+			)
+			if replyHwnd == 0 {
+				ready <- fmt.Errorf("create Everything reply window: %w", callErr)
+				return
+			}
+			// Crucial when EnvDock runs elevated (High Integrity) and Everything runs
+			// at Medium Integrity: allow WM_COPYDATA replies through Windows UIPI.
+			_, _, _ = procChangeWindowMessageFilterE.Call(replyHwnd, wmCopyData, msgfltAllow, 0)
+			ready <- nil
+
+			for req := range everythingWorkerCh {
+				if req.ctx.Err() != nil {
+					req.replyCh <- everythingIPCResp{
+						res: FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
+						err: req.ctx.Err(),
+					}
+					continue
+				}
+				resp := executeEverythingIPCOnWorker(replyHwnd, req)
+				req.replyCh <- resp
+			}
+			_, _, _ = procDestroyWindow.Call(replyHwnd)
+		}()
+		everythingWorkerErr = <-ready
+	})
+	return everythingWorkerErr
+}
+
+func executeEverythingIPCOnWorker(replyHwnd uintptr, req everythingIPCReq) everythingIPCResp {
+	// Drain any stale queued messages before starting a fresh request.
+	var staleMsg winMsg
+	for {
+		hasMsg, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&staleMsg)), replyHwnd, 0, 0, pmRemove)
+		if hasMsg == 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&staleMsg)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&staleMsg)))
+	}
+
+	reqID := everythingReplySeq.Add(1)
+	if reqID == 0 {
+		reqID = everythingReplySeq.Add(1)
+	}
+
+	everythingActiveMu.Lock()
+	everythingActiveReqID = reqID
+	everythingActiveReply = nil
+	everythingActiveDone = false
+	everythingActiveMu.Unlock()
+
+	defer func() {
+		everythingActiveMu.Lock()
+		everythingActiveReqID = 0
+		everythingActiveReply = nil
+		everythingActiveDone = false
+		everythingActiveMu.Unlock()
+	}()
+
+	const reqFlags = everythingIPCRequestName | everythingIPCRequestPath | everythingIPCRequestSize | everythingIPCRequestDateMod
+	payload := encodeEverythingQuery2(uint32(replyHwnd), reqID, 0, req.offset, uint32(req.maxResults), reqFlags, req.sortType, req.query)
+	cds := copyDataStruct{
+		dwData: everythingIPCCopyDataQuery2W,
+		cbData: uint32(len(payload)),
+		lpData: uintptr(unsafe.Pointer(&payload[0])),
+	}
+
+	var sendResult uintptr
+	timeoutMs := uint32(req.timeout.Milliseconds())
+	if timeoutMs < 100 {
+		timeoutMs = 100
+	}
+	ipcStart := time.Now()
+	ok, _, sendErr := procSendMessageTimeoutW.Call(
+		req.targetHwnd,
+		wmCopyData,
+		replyHwnd,
+		uintptr(unsafe.Pointer(&cds)),
+		smtoAbortIfHung,
+		uintptr(timeoutMs),
+		uintptr(unsafe.Pointer(&sendResult)),
+	)
+	runtime.KeepAlive(payload)
+	runtime.KeepAlive(cds)
+	if ok == 0 {
+		return everythingIPCResp{
+			res:    FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
+			ipcDur: time.Since(ipcStart),
+			err:    fmt.Errorf("Everything IPC 查询无响应：%w", sendErr),
+		}
+	}
+
+	deadline := time.Now().Add(req.timeout)
+	for {
+		everythingActiveMu.Lock()
+		done := everythingActiveDone
+		reply := everythingActiveReply
+		everythingActiveMu.Unlock()
+		if done {
+			items, total, decErr := decodeEverythingList2(reply)
+			if decErr != nil {
+				return everythingIPCResp{
+					res:    FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
+					ipcDur: time.Since(ipcStart),
+					err:    decErr,
+				}
+			}
+			return everythingIPCResp{
+				res:    FileSearchResult{Available: true, Instance: req.instance, Total: total, Items: items},
+				ipcDur: time.Since(ipcStart),
+			}
+		}
+		if req.ctx.Err() != nil {
+			return everythingIPCResp{
+				res:    FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
+				ipcDur: time.Since(ipcStart),
+				err:    req.ctx.Err(),
+			}
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return everythingIPCResp{
+				res:    FileSearchResult{Available: true, Instance: req.instance, Items: []FileSearchItem{}},
+				ipcDur: time.Since(ipcStart),
+				err:    errors.New("等待 Everything 返回结果超时"),
+			}
+		}
+		var m winMsg
+		for {
+			hasMsg, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), replyHwnd, 0, 0, pmRemove)
+			if hasMsg == 0 {
+				break
+			}
+			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+		waitMs := uint32(rem.Milliseconds())
+		if waitMs > 30 {
+			waitMs = 30
+		}
+		_, _, _ = procMsgWaitForMultipleObjects.Call(0, 0, 0, uintptr(waitMs), qsAllInput)
+	}
+}
+
+func cloneFileSearchResult(in FileSearchResult) FileSearchResult {
+	out := in
+	if len(in.Items) > 0 {
+		items := make([]FileSearchItem, len(in.Items))
+		copy(items, in.Items)
+		out.Items = items
+	} else {
+		out.Items = []FileSearchItem{}
+	}
+	return out
+}
+
 func queryEverythingWindow(ctx context.Context, targetHwnd uintptr, instance, query string, offset uint32, maxResults int, sortType uint32) (FileSearchResult, time.Duration, error) {
-	if err := ensureEverythingReplyClass(); err != nil {
+	cacheKey := fmt.Sprintf("%d|%s|%d|%d|%d|%s", targetHwnd, instance, offset, maxResults, sortType, query)
+	everythingCacheMu.Lock()
+	if entry, ok := everythingCache[cacheKey]; ok && time.Since(entry.at) < everythingQueryCacheTTL {
+		res := cloneFileSearchResult(entry.res)
+		everythingCacheMu.Unlock()
+		return res, 0, nil
+	}
+	everythingCacheMu.Unlock()
+
+	if err := ensureEverythingWorker(); err != nil {
 		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, err
 	}
 
@@ -405,142 +638,35 @@ func queryEverythingWindow(ctx context.Context, targetHwnd uintptr, instance, qu
 		}
 	}
 
-	type outcome struct {
-		res    FileSearchResult
-		ipcDur time.Duration
-		err    error
+	req := everythingIPCReq{
+		ctx:        ctx,
+		targetHwnd: targetHwnd,
+		instance:   instance,
+		query:      query,
+		offset:     offset,
+		maxResults: maxResults,
+		sortType:   sortType,
+		timeout:    timeout,
+		replyCh:    make(chan everythingIPCResp, 1),
 	}
-	ch := make(chan outcome, 1)
-
-	go func() {
-		everythingReplyMu.Lock()
-		defer everythingReplyMu.Unlock()
-
-		// Avoid firing a stale IPC query if caller canceled while waiting for the lock.
-		if ctx.Err() != nil {
-			ch <- outcome{res: FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, err: ctx.Err()}
-			return
-		}
-
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		hInst, _, _ := procGetModuleHandleW.Call(0)
-		replyHwnd, _, callErr := procCreateWindowExW.Call(
-			0,
-			uintptr(unsafe.Pointer(everythingClassNameUTF16)),
-			0,
-			0,
-			0, 0, 0, 0,
-			0, 0, hInst, 0,
-		)
-		if replyHwnd == 0 {
-			ch <- outcome{err: fmt.Errorf("create Everything reply window: %w", callErr)}
-			return
-		}
-		defer procDestroyWindow.Call(replyHwnd)
-
-		// Crucial when EnvDock runs elevated (High Integrity) and Everything runs
-		// at Medium Integrity: allow WM_COPYDATA replies through Windows UIPI.
-		_, _, _ = procChangeWindowMessageFilterE.Call(replyHwnd, wmCopyData, msgfltAllow, 0)
-
-		reqID := everythingReplySeq.Add(1)
-		if reqID == 0 {
-			reqID = everythingReplySeq.Add(1)
-		}
-
-		everythingActiveMu.Lock()
-		everythingActiveReqID = reqID
-		everythingActiveReply = nil
-		everythingActiveDone = false
-		everythingActiveMu.Unlock()
-
-		defer func() {
-			everythingActiveMu.Lock()
-			everythingActiveReqID = 0
-			everythingActiveReply = nil
-			everythingActiveDone = false
-			everythingActiveMu.Unlock()
-		}()
-
-		const reqFlags = everythingIPCRequestName | everythingIPCRequestPath | everythingIPCRequestSize | everythingIPCRequestDateMod
-		payload := encodeEverythingQuery2(uint32(replyHwnd), reqID, 0, offset, uint32(maxResults), reqFlags, sortType, query)
-		cds := copyDataStruct{
-			dwData: everythingIPCCopyDataQuery2W,
-			cbData: uint32(len(payload)),
-			lpData: uintptr(unsafe.Pointer(&payload[0])),
-		}
-
-		var sendResult uintptr
-		timeoutMs := uint32(timeout.Milliseconds())
-		if timeoutMs < 100 {
-			timeoutMs = 100
-		}
-		ipcStart := time.Now()
-		ok, _, sendErr := procSendMessageTimeoutW.Call(
-			targetHwnd,
-			wmCopyData,
-			replyHwnd,
-			uintptr(unsafe.Pointer(&cds)),
-			smtoAbortIfHung,
-			uintptr(timeoutMs),
-			uintptr(unsafe.Pointer(&sendResult)),
-		)
-		runtime.KeepAlive(payload)
-		runtime.KeepAlive(cds)
-		if ok == 0 {
-			ch <- outcome{
-				res:    FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}},
-				ipcDur: time.Since(ipcStart),
-				err:    fmt.Errorf("Everything IPC 查询无响应：%w", sendErr),
-			}
-			return
-		}
-
-		deadline := time.Now().Add(timeout)
-		for {
-			everythingActiveMu.Lock()
-			done := everythingActiveDone
-			reply := everythingActiveReply
-			everythingActiveMu.Unlock()
-			if done {
-				items, total, decErr := decodeEverythingList2(reply)
-				if decErr != nil {
-					ch <- outcome{res: FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, ipcDur: time.Since(ipcStart), err: decErr}
-					return
-				}
-				ch <- outcome{res: FileSearchResult{Available: true, Instance: instance, Total: total, Items: items}, ipcDur: time.Since(ipcStart)}
-				return
-			}
-			if ctx.Err() != nil {
-				ch <- outcome{res: FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, ipcDur: time.Since(ipcStart), err: ctx.Err()}
-				return
-			}
-			rem := time.Until(deadline)
-			if rem <= 0 {
-				ch <- outcome{res: FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, ipcDur: time.Since(ipcStart), err: errors.New("等待 Everything 返回结果超时")}
-				return
-			}
-			var m winMsg
-			for {
-				hasMsg, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), replyHwnd, 0, 0, pmRemove)
-				if hasMsg == 0 {
-					break
-				}
-				_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-				_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-			}
-			waitMs := uint32(rem.Milliseconds())
-			if waitMs > 50 {
-				waitMs = 50
-			}
-			_, _, _ = procMsgWaitForMultipleObjects.Call(0, 0, 0, uintptr(waitMs), qsAllInput)
-		}
-	}()
 
 	select {
-	case out := <-ch:
-		return out.res, out.ipcDur, out.err
+	case everythingWorkerCh <- req:
+	case <-ctx.Done():
+		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, ctx.Err()
+	}
+
+	select {
+	case resp := <-req.replyCh:
+		if resp.err == nil && len(query) <= 512 {
+			everythingCacheMu.Lock()
+			if len(everythingCache) >= 64 {
+				clear(everythingCache)
+			}
+			everythingCache[cacheKey] = everythingCachedRes{at: time.Now(), res: cloneFileSearchResult(resp.res)}
+			everythingCacheMu.Unlock()
+		}
+		return resp.res, resp.ipcDur, resp.err
 	case <-ctx.Done():
 		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, ctx.Err()
 	}
@@ -580,6 +706,7 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 	}
 
 	items := make([]FileSearchItem, 0, numItems)
+	utf16Scratch := make([]uint16, 0, 256)
 	for i := 0; i < numItems; i++ {
 		itemOff := 20 + i*8
 		flags := binary.LittleEndian.Uint32(data[itemOff : itemOff+4])
@@ -602,7 +729,10 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 			if charLen < 0 || byteLen < 2 || cursor+byteLen > len(data) {
 				return "", false
 			}
-			units := make([]uint16, charLen)
+			if cap(utf16Scratch) < charLen {
+				utf16Scratch = make([]uint16, charLen)
+			}
+			units := utf16Scratch[:charLen]
 			for j := 0; j < charLen; j++ {
 				units[j] = binary.LittleEndian.Uint16(data[cursor+j*2 : cursor+j*2+2])
 			}
@@ -662,7 +792,11 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 		if fullPath == "" {
 			switch {
 			case dir != "" && name != "":
-				fullPath = filepath.Join(dir, name)
+				if strings.HasSuffix(dir, `\`) {
+					fullPath = dir + name
+				} else {
+					fullPath = dir + `\` + name
+				}
 			case name != "":
 				fullPath = name
 			default:

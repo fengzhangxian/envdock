@@ -593,6 +593,9 @@ func (s *Services) repositionDialogDockOnMain(dlg winsys.FileDialogInfo) {
 		h = dialogDockHeight
 	}
 	bounds := dialogBottomDockBounds(rc, h)
+	if bounds == cur {
+		return
+	}
 	win.SetBounds(bounds)
 }
 
@@ -822,7 +825,10 @@ func (s *Services) ResizeQuickSearch(width, height int, seq, gen uint64) bool {
 		if y < wa.Y+16 {
 			y = wa.Y + 16
 		}
-		win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
+		next := mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
+		if next != cur {
+			win.SetBounds(next)
+		}
 		applied = true
 	})
 	return applied

@@ -101,6 +101,44 @@ func TestListDirectoryEditorsAndShellWatcher(t *testing.T) {
 		t.Fatalf("expected recycled temp file to be removed from original path, stat err=%v", err)
 	}
 
+	// 4. Frequent-file ranking & page-0 recall for older frequently-clicked files.
+	now := time.Now().Unix()
+	freqDir := t.TempDir()
+	freqFile := filepath.Join(freqDir, "发货区库存遗留.sql")
+	if err := os.WriteFile(freqFile, []byte("SELECT 1;"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deletedFile := filepath.Join(freqDir, "已删除发货.sql")
+	usage := map[string]FileUsageStat{
+		strings.ToLower(filepath.Clean(freqFile)): {
+			Count:    5,
+			LastUsed: now - 300,
+			Queries:  map[string]int{"发": 3, "fhq": 2},
+			RawPath:  freqFile,
+		},
+		strings.ToLower(filepath.Clean(deletedFile)): {
+			Count:    9,
+			LastUsed: now - 60,
+			Queries:  map[string]int{"发": 5},
+			RawPath:  deletedFile,
+		},
+	}
+	recalled := CollectMatchingFrequentFiles("发", FileSearchRules{Usage: usage}, map[string]bool{}, 10)
+	if len(recalled) != 1 || !strings.EqualFold(recalled[0].Path, freqFile) {
+		t.Fatalf("CollectMatchingFrequentFiles(发) = %+v, want only existing %s", recalled, freqFile)
+	}
+	recalledByLearned := CollectMatchingFrequentFiles("fh", FileSearchRules{Usage: usage}, map[string]bool{}, 10)
+	if len(recalledByLearned) != 1 || !strings.EqualFold(recalledByLearned[0].Path, freqFile) {
+		t.Fatalf("CollectMatchingFrequentFiles(fh learned prefix) = %+v, want %s", recalledByLearned, freqFile)
+	}
+	ranked := RankFileSearchItems([]FileSearchItem{
+		{Name: "开发.url", Dir: `C:\Users\Admin\Documents`, Path: `C:\Users\Admin\Documents\开发.url`, ModifiedAt: now - 10},
+		{Name: "发货区库存遗留.sql", Dir: freqDir, Path: freqFile, ModifiedAt: now - 365*86400},
+	}, "发", FileSearchRules{PriorityDirs: []string{`C:\Users\Admin\Documents`}, Usage: usage})
+	if len(ranked) != 2 || !strings.EqualFold(ranked[0].Path, freqFile) {
+		t.Fatalf("expected frequently clicked file to rank #1 over newer priority-dir file, got %+v", ranked)
+	}
+
 	// 3b. quoteWinArg escapes trailing backslashes on drive roots cleanly.
 	if got := quoteWinArg(`C:\`); got != `"C:\\"` {
 		t.Fatalf("quoteWinArg(C:\\) = %q; want %q", got, `"C:\\"`)

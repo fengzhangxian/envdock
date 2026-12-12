@@ -139,32 +139,45 @@ type cmInvokeCommandInfoEx struct {
 
 const cmicMaskUnicode = 0x00004000
 
+var (
+	defaultPriorityDirsOnce sync.Once
+	defaultPriorityDirsVal  []string
+)
+
 // DefaultPriorityDirs returns existing standard user folders (Desktop,
 // Documents, Downloads) for initial file-search ranking defaults.
 func DefaultPriorityDirs() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+	defaultPriorityDirsOnce.Do(func() {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return
+		}
+		candidates := []string{
+			filepath.Join(home, "Desktop"),
+			filepath.Join(home, "Documents"),
+			filepath.Join(home, "Downloads"),
+		}
+		out := make([]string, 0, len(candidates))
+		seen := make(map[string]bool)
+		for _, dir := range candidates {
+			clean := filepath.Clean(dir)
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			if st, err := os.Stat(clean); err == nil && st.IsDir() {
+				seen[key] = true
+				out = append(out, clean)
+			}
+		}
+		defaultPriorityDirsVal = out
+	})
+	if len(defaultPriorityDirsVal) == 0 {
 		return nil
 	}
-	candidates := []string{
-		filepath.Join(home, "Desktop"),
-		filepath.Join(home, "Documents"),
-		filepath.Join(home, "Downloads"),
-	}
-	out := make([]string, 0, len(candidates))
-	seen := make(map[string]bool)
-	for _, dir := range candidates {
-		clean := filepath.Clean(dir)
-		key := strings.ToLower(clean)
-		if seen[key] {
-			continue
-		}
-		if st, err := os.Stat(clean); err == nil && st.IsDir() {
-			seen[key] = true
-			out = append(out, clean)
-		}
-	}
-	return out
+	cp := make([]string, len(defaultPriorityDirsVal))
+	copy(cp, defaultPriorityDirsVal)
+	return cp
 }
 
 var (

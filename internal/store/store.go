@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -36,7 +37,18 @@ type Record struct {
 type Store struct {
 	dir       string
 	db        *sql.DB
+	readDB    *sql.DB
 	auditRead *sql.DB
+	writeSeq  atomic.Uint64
+}
+
+// WriteSeq returns a monotonically increasing sequence number bumped on every
+// committed store write, enabling zero-cost read cache invalidation.
+func (s *Store) WriteSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.writeSeq.Load()
 }
 
 // Dir returns the absolute data directory backing this store.
@@ -100,7 +112,7 @@ func Open(dir string) (*Store, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path // SQLite file URI for a Windows drive path.
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(5000)&_txlock=immediate"}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)&_txlock=immediate"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
@@ -112,7 +124,7 @@ func Open(dir string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize store: %w", err)
 	}
-	// WAL allows the audit export to keep a read snapshot open without blocking
+	// WAL allows concurrent readers and audit export snapshots without blocking
 	// commits. Keep writes on the existing single, immediate-transaction pool.
 	var journal string
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&journal); err != nil {
@@ -123,14 +135,24 @@ func Open(dir string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("enable store WAL: SQLite returned journal mode %q", journal)
 	}
-	dsn.RawQuery = "mode=ro&_pragma=busy_timeout(5000)"
-	reader, err := sql.Open("sqlite", dsn.String())
+	dsn.RawQuery = "mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
+	readPool, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	reader.SetMaxOpenConns(1)
-	store.auditRead = reader
+	readPool.SetMaxOpenConns(4)
+	readPool.SetMaxIdleConns(4)
+	store.readDB = readPool
+
+	auditReader, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		_ = readPool.Close()
+		_ = db.Close()
+		return nil, err
+	}
+	auditReader.SetMaxOpenConns(1)
+	store.auditRead = auditReader
 	return store, nil
 }
 
@@ -163,7 +185,18 @@ func (s *Store) initialize(ctx context.Context) error {
 }
 
 func (s *Store) Close() error {
-	return errors.Join(s.auditRead.Close(), s.db.Close())
+	var readErr error
+	if s.readDB != nil {
+		readErr = s.readDB.Close()
+	}
+	return errors.Join(s.auditRead.Close(), readErr, s.db.Close())
+}
+
+func (s *Store) readerDB() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
 }
 
 func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
@@ -175,7 +208,11 @@ func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
 	if err := run(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.writeSeq.Add(1)
+	return nil
 }
 
 func validKey(value string) bool {
@@ -187,7 +224,7 @@ func validRecord(kind, id string, data json.RawMessage) bool {
 }
 
 func (s *Store) List(ctx context.Context, kind string) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, data FROM records WHERE kind = ? ORDER BY id`, kind)
+	rows, err := s.readerDB().QueryContext(ctx, `SELECT id, data FROM records WHERE kind = ? ORDER BY id`, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +245,7 @@ func (s *Store) List(ctx context.Context, kind string) ([]Record, error) {
 
 func (s *Store) Get(ctx context.Context, kind, id string) (Record, error) {
 	record := Record{Kind: kind, ID: id}
-	if err := s.db.QueryRowContext(ctx, `SELECT data FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&record.Data); err != nil {
+	if err := s.readerDB().QueryRowContext(ctx, `SELECT data FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&record.Data); err != nil {
 		return Record{}, err
 	}
 	return record, nil
@@ -217,7 +254,11 @@ func (s *Store) Get(ctx context.Context, kind, id string) (Record, error) {
 // Put upserts by (kind, id). An empty Secret clears the stored credential
 // unless KeepSecret is true; a new record with KeepSecret has no credential.
 func (s *Store) Put(ctx context.Context, record Record) error {
-	return putRecord(ctx, s.db, record)
+	if err := putRecord(ctx, s.db, record); err != nil {
+		return err
+	}
+	s.writeSeq.Add(1)
+	return nil
 }
 
 // PutBatch applies Put semantics to each record in order, atomically.
@@ -264,7 +305,7 @@ func putRecord(ctx context.Context, writer recordWriter, record Record) error {
 
 func (s *Store) Reveal(ctx context.Context, kind, id string) (string, error) {
 	var ciphertext []byte
-	if err := s.db.QueryRowContext(ctx, `SELECT secret FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&ciphertext); err != nil {
+	if err := s.readerDB().QueryRowContext(ctx, `SELECT secret FROM records WHERE kind = ? AND id = ?`, kind, id).Scan(&ciphertext); err != nil {
 		return "", err
 	}
 	plaintext, err := unprotectSecret(ciphertext)

@@ -293,13 +293,10 @@ func (w *ShellWatcher) emitEvent(ev ShellEvent) {
 }
 
 var (
-	activeWatcherMu sync.RWMutex
-	activeWatcher   *ShellWatcher
+	activeWatcher atomic.Pointer[ShellWatcher]
 
 	winEventHookCB = syscall.NewCallback(func(hWinEventHook uintptr, event uint32, hwnd uintptr, idObject, idChild int32, idEventThread, dwmsEventTime uint32) uintptr {
-		activeWatcherMu.RLock()
-		w := activeWatcher
-		activeWatcherMu.RUnlock()
+		w := activeWatcher.Load()
 		if w == nil {
 			return 0
 		}
@@ -345,9 +342,7 @@ var (
 
 	kbdLLHookCB = syscall.NewCallback(func(nCode int32, wParam, lParam uintptr) uintptr {
 		if nCode == 0 && lParam != 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown || wParam == wmKeyUp || wParam == wmSysKeyUp) {
-			activeWatcherMu.RLock()
-			w := activeWatcher
-			activeWatcherMu.RUnlock()
+			w := activeWatcher.Load()
 			if w != nil && w.handleLowLevelKey(wParam, lParam) {
 				return 1
 			}
@@ -367,9 +362,7 @@ func StartShellWatcher(quickSwitchEnabled, explorerTypeEnabled bool, handler fun
 	w.quickSwitchEnabled.Store(quickSwitchEnabled)
 	w.explorerTypeEnabled.Store(explorerTypeEnabled)
 
-	activeWatcherMu.Lock()
-	activeWatcher = w
-	activeWatcherMu.Unlock()
+	activeWatcher.Store(w)
 
 	go func() {
 		for ev := range w.events {
@@ -544,11 +537,7 @@ func (w *ShellWatcher) Stop() {
 	}
 	w.stopOnce.Do(func() {
 		w.stopped.Store(true)
-		activeWatcherMu.Lock()
-		if activeWatcher == w {
-			activeWatcher = nil
-		}
-		activeWatcherMu.Unlock()
+		activeWatcher.CompareAndSwap(w, nil)
 
 		if tid := w.threadID.Load(); tid != 0 {
 			_, _, _ = procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)

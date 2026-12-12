@@ -97,11 +97,11 @@ func (s *Store) LogsFiltered(ctx context.Context, limit, offset int, filter Audi
 	}
 
 	var total int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log `+where, args...).Scan(&total); err != nil {
+	if err := s.readerDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	pageArgs := append(append([]any(nil), args...), limit, offset)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, at, action, kind, target_id, result, details FROM audit_log `+where+` ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, pageArgs...)
+	rows, err := s.readerDB().QueryContext(ctx, `SELECT id, at, action, kind, target_id, result, details FROM audit_log `+where+` ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}

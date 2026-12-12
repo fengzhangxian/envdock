@@ -184,11 +184,16 @@ func TestQuickSearchSnapshotCopyUsageAndActions(t *testing.T) {
 		t.Fatalf("clipboard plain text = %q", p.clipboard)
 	}
 
-	// 使用频次记录与持久化（且不污染备份导出）
-	stat1 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID}).(UsageStat)
-	stat2 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID}).(UsageStat)
-	if stat1.Count != 1 || stat2.Count != 2 || stat2.LastUsed == 0 {
+	// 使用频次、关键词学习、Windows 路径大小写归一与持久化（且不污染备份导出）
+	stat1 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID, "query": "MySQL"}). (UsageStat)
+	stat2 := must(t, s, false, "quick.recordUse", map[string]any{"key": "config:" + savedCfg.ID, "query": "mysql"}). (UsageStat)
+	if stat1.Count != 1 || stat2.Count != 2 || stat2.LastUsed == 0 || stat2.Queries["mysql"] != 2 {
 		t.Fatalf("unexpected usage stats: %+v -> %+v", stat1, stat2)
+	}
+	fStat1 := must(t, s, false, "quick.recordUse", map[string]any{"key": `file:C:\Users\Admin\Docs\发货.sql`, "query": "发"}). (UsageStat)
+	fStat2 := must(t, s, false, "quick.recordUse", map[string]any{"key": `file:c:\users\admin\docs\发货.sql`, "query": "发"}). (UsageStat)
+	if fStat1.Count != 1 || fStat2.Count != 2 || fStat2.Queries["发"] != 2 {
+		t.Fatalf("expected case-insensitive file usage merge: %+v -> %+v", fStat1, fStat2)
 	}
 	p.path = filepath.Join(t.TempDir(), "usage-clean.envdock")
 	must(t, s, false, "backup.export", map[string]string{"password": "testing-only-backup"})
@@ -331,4 +336,117 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyPath", "path": tmpFile})
 	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyName", "path": tmpFile})
 	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyDir", "path": tmpFile})
+
+	// Native file icon extraction only targets per-file embedded icon types (.exe/.lnk/.ico),
+	// skipping generic documents (.md) and nonexistent paths cleanly.
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resIcons := must(t, s, false, "quick.fileIcons", map[string]any{
+		"paths": []string{exePath, tmpFile, filepath.Join(tmpDir, "missing.exe")},
+	}).(map[string]any)
+	iconsMap := resIcons["icons"].(map[string]string)
+	if _, skippedDoc := iconsMap[tmpFile]; skippedDoc {
+		t.Fatalf("expected .md file to use theme vector icon, not native shell icon")
+	}
+	if _, hasMissing := iconsMap[filepath.Join(tmpDir, "missing.exe")]; hasMissing {
+		t.Fatalf("expected nonexistent .exe to be omitted")
+	}
+	if dataURL := iconsMap[exePath]; !strings.HasPrefix(dataURL, "data:image/png;base64,") {
+		t.Fatalf("expected native PNG data URL for %s, got %q", exePath, dataURL)
+	}
+
+	// File preview: Markdown with Mermaid block, standalone .mmd, image, and binary rejection.
+	mdWithMermaid := filepath.Join(tmpDir, "arch.md")
+	mdContent := "# 架构图\n\n```mermaid\nflowchart LR\n  A[入口] --> B[服务]\n```\n\n正文说明"
+	if err := os.WriteFile(mdWithMermaid, []byte(mdContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mdPrev := must(t, s, false, "quick.filePreview", map[string]any{"path": mdWithMermaid}).(map[string]any)
+	mmdBlocks, _ := mdPrev["mermaidBlocks"].([]string)
+	if mdPrev["kind"] != "markdown" || len(mmdBlocks) != 1 || !strings.Contains(mmdBlocks[0], "flowchart LR") {
+		t.Fatalf("unexpected Markdown+Mermaid preview: %+v", mdPrev)
+	}
+
+	mmdFile := filepath.Join(tmpDir, "flow.mmd")
+	if err := os.WriteFile(mmdFile, []byte("sequenceDiagram\n  User->>EnvDock: Double Ctrl"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mmdPrev := must(t, s, false, "quick.filePreview", map[string]any{"path": mmdFile}).(map[string]any)
+	if mmdPrev["kind"] != "mermaid" {
+		t.Fatalf("expected kind=mermaid for .mmd file, got %+v", mmdPrev)
+	}
+
+	pngFile := filepath.Join(tmpDir, "pixel.png")
+	// Minimal valid 1x1 PNG header bytes
+	if err := os.WriteFile(pngFile, []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	imgPrev := must(t, s, false, "quick.filePreview", map[string]any{"path": pngFile}).(map[string]any)
+	if imgPrev["kind"] != "image" || !strings.HasPrefix(imgPrev["dataURL"].(string), "data:image/png;base64,") {
+		t.Fatalf("unexpected image preview: %+v", imgPrev)
+	}
+
+	binFile := filepath.Join(tmpDir, "binary.log")
+	if err := os.WriteFile(binFile, []byte{'A', 0x00, 'B', 'C'}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	binPrev := must(t, s, false, "quick.filePreview", map[string]any{"path": binFile}).(map[string]any)
+	if binPrev["kind"] != "none" {
+		t.Fatalf("expected binary file preview kind=none, got %+v", binPrev)
+	}
+
+	// Usage reset + recentFiles recall in snapshot + quick.excludeDir validation.
+	must(t, s, false, "quick.recordUse", map[string]any{"key": "file:" + mdWithMermaid, "query": "arch"})
+	snap2 := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	usageMap := snap2["usage"].(map[string]UsageStat)
+	normMdKey, _ := normalizeQuickUsageKey("file:" + mdWithMermaid)
+	if usageMap[normMdKey].Count != 1 {
+		t.Fatalf("expected recorded file usage count=1, got %+v", usageMap[normMdKey])
+	}
+	must(t, s, false, "quick.resetUse", map[string]any{"key": "file:" + mdWithMermaid})
+	snap3 := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	if _, still := snap3["usage"].(map[string]UsageStat)[normMdKey]; still {
+		t.Fatalf("expected quick.resetUse to remove %s", normMdKey)
+	}
+
+	if _, err := invoke(t, s, false, "quick.excludeDir", map[string]any{"dir": `C:\`}); err == nil {
+		t.Fatal("expected quick.excludeDir to reject drive root")
+	}
+	exDir := filepath.Join(tmpDir, "noisy-folder")
+	exRes := must(t, s, false, "quick.excludeDir", map[string]any{"dir": exDir}).(map[string]any)
+	if exRes["dir"] != exDir {
+		t.Fatalf("quick.excludeDir returned %+v", exRes)
+	}
+	gotCfg := must(t, s, false, "settings.get", map[string]any{}).(Settings)
+	foundExcluded := false
+	for _, d := range gotCfg.FileSearchExcludeDirs {
+		if strings.EqualFold(d, exDir) {
+			foundExcluded = true
+		}
+	}
+	if !foundExcluded {
+		t.Fatalf("expected %s in FileSearchExcludeDirs, got %+v", exDir, gotCfg.FileSearchExcludeDirs)
+	}
+
+	// Incremental snapshotEpoch fast-path: unchanged when no mutations occur, refreshes after mutation.
+	snapBase := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
+	epochBase, ok := snapBase["snapshotEpoch"].(uint64)
+	if !ok || epochBase == 0 {
+		t.Fatalf("expected non-zero snapshotEpoch, got %T %v", snapBase["snapshotEpoch"], snapBase["snapshotEpoch"])
+	}
+	snapSame := must(t, s, false, "quick.snapshot", map[string]any{"sinceEpoch": epochBase}).(map[string]any)
+	if snapSame["unchanged"] != true {
+		t.Fatalf("expected unchanged=true when sinceEpoch matches %d, got %+v", epochBase, snapSame)
+	}
+	must(t, s, false, "quick.recordUse", map[string]any{"key": "file:" + mdWithMermaid, "query": "arch"})
+	snapAfter := must(t, s, false, "quick.snapshot", map[string]any{"sinceEpoch": epochBase}).(map[string]any)
+	if snapAfter["unchanged"] == true {
+		t.Fatalf("expected full snapshot after recordUse mutation, got unchanged")
+	}
+	epochAfter, _ := snapAfter["snapshotEpoch"].(uint64)
+	if epochAfter == epochBase {
+		t.Fatalf("expected snapshotEpoch to advance after mutation, stayed %d", epochBase)
+	}
 }

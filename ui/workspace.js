@@ -4,6 +4,8 @@ import {
   sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
 
+const ZH_DATETIME_FMT = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+
 function listSort(state, refresh) {
   return { ...state.sort, onChange(key) {
     const direction = state.sort?.key === key && state.sort.direction === 'asc' ? 'desc' : 'asc';
@@ -431,7 +433,7 @@ function importFavoritesDialog(ctx) {
 function formatSyncTime(value) {
   if (!value) return '尚未同步';
   const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? String(value) : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(date);
+  return Number.isNaN(date.valueOf()) ? String(value) : ZH_DATETIME_FMT.format(date);
 }
 
 function formatFavoriteSyncToast(status) {
@@ -829,7 +831,7 @@ function formatDetails(details) {
 const auditTimeFull = (value) => {
   if (!value) return '未知';
   const date = new Date(value);
-  return Number.isNaN(date.valueOf()) ? String(value) : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(date);
+  return Number.isNaN(date.valueOf()) ? String(value) : ZH_DATETIME_FMT.format(date);
 };
 
 const auditTimeRelative = (value) => {

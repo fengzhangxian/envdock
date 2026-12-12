@@ -1,5 +1,8 @@
-import { matchWithHighlights, renderHighlighted } from './pinyin.js';
+import { compileQuery, matchPrepared, matchWithHighlights, prepareTextForms, renderHighlighted } from './pinyin.js';
 import { isWebAddress, safeFavicon, siteAvatarSpec, siteHostInfo } from './components.js';
+import { renderMarkdownDOM } from './markdown.js';
+
+const zhCollator = new Intl.Collator('zh-CN', { numeric: true });
 
 const CATEGORIES = [
   { id: 'all', label: '全部', prefix: '' },
@@ -21,16 +24,16 @@ const PREFIX_MAP = {
   w: { category: 'favorite', label: '收藏' },
 };
 
-const FILE_SEARCH_DEBOUNCE_MS = 85;
+const FILE_SEARCH_DEBOUNCE_MS = 35;
 
 const SENSITIVE_ENV_RE = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|ACCESS_KEY|API_KEY)(?:$|_)/i;
 
 const COMPACT_WIDTH = 700;
 const EXPLORER_FILTER_WIDTH = 520;
 const QUICK_SWITCH_WIDTH = 620;
-const DETAIL_WIDTH = 860;
+const DETAIL_WIDTH = 960;
 const COMPACT_HEIGHT = 68;
-const MAX_EXPANDED_HEIGHT = 560;
+const MAX_EXPANDED_HEIGHT = 620;
 const INITIAL_RENDER_ROWS = 24;
 const RENDER_CHUNK_ROWS = 24;
 const MAX_RENDER_ROWS = 100;
@@ -38,6 +41,7 @@ const SHRINK_DEBOUNCE_MS = 260;
 
 const $ = (id) => document.getElementById(id);
 const card = $('launcher-card');
+const searchBar = $('search-bar');
 const prefixBadge = $('prefix-badge');
 const input = $('search-input');
 const dockChips = $('dock-chips');
@@ -51,12 +55,14 @@ const resultList = $('result-list');
 const resultListInner = $('result-list-inner');
 const detailPane = $('detail-pane');
 const detailPaneInner = $('detail-pane-inner');
+const footerBar = document.querySelector('.footer-bar');
 const footerKeys = $('footer-keys');
 const resultSummary = $('result-summary');
 const ctxMenu = $('ctx-menu');
+const mermaidModal = $('mermaid-modal');
 const toastEl = $('toast');
 
-const DEFAULT_PLACEHOLDER = '搜索应用、文件、配置、中间件、环境变量、收藏（a/l/c/m/e/f + 空格）';
+const DEFAULT_PLACEHOLDER = '搜索应用、文件、配置或服务…';
 
 const state = {
   mode: 'launcher', // 'launcher' | 'explorer-filter' | 'quick-switch' | 'dialog-dock'
@@ -107,18 +113,34 @@ const state = {
   revealedKeys: new Set(),
   busyMiddleware: new Set(),
   faviconCache: new Map(), // `${itemKey}|${url}` -> safe data URL
+  faviconPending: new Set(),
   faviconEpoch: -1,
   faviconReqSeq: 0,
+  snapshotEpoch: 0,
+  lastAppearanceKey: '',
+  lastMwProbeAt: 0,
+  rowNodeMap: new Map(), // itemKey -> rowEl for O(1) icon hydration
+  selectedRowEl: null,
+  activePeekBtnEl: null,
   appIconCache: new Map(), // appId -> safe data URL (bounded)
   appIconMissing: new Set(), // appIds whose shell icon extraction returned empty
   appIconPending: new Set(),
   appIconReqSeq: 0,
+  fileIconCache: new Map(), // lowerPath -> safe data URL (bounded) for exe/lnk/ico
+  fileIconMissing: new Set(),
+  fileIconPending: new Set(),
+  fileIconReqSeq: 0,
   appsEnabled: true,
   filesEnabled: true,
   everythingStatus: { available: false, installed: false, instance: '', label: '' },
   everythingBusy: false,
   everythingBusyLabel: '',
   fileResults: [],
+  recentFiles: [],
+  showRecentOnEmpty: false,
+  filePreviewCache: new Map(),
+  filePreviewSeq: 0,
+  mermaidModalOpen: false,
   fileTotal: 0,
   fileHasMore: false,
   fileQuery: '',
@@ -188,8 +210,12 @@ function clearSecretsInMemory() {
 }
 
 function resetQuickUI() {
+  closeMermaidModal(false);
   closeContextMenu(false);
   dragCandidate = null;
+  state.showRecentOnEmpty = false;
+  state.filePreviewSeq++;
+  if (state.filePreviewCache.size > 20) state.filePreviewCache.clear();
   clearTimeout(state.focusTimer);
   state.focusTimer = null;
   if (state.focusRaf) {
@@ -259,6 +285,9 @@ function resetQuickUI() {
   filterStrip.hidden = false;
   dropdown.hidden = true;
   resultListInner.replaceChildren();
+  state.rowNodeMap.clear();
+  state.selectedRowEl = null;
+  state.activePeekBtnEl = null;
   renderDetail(null);
   toastEl.hidden = true;
 }
@@ -270,6 +299,9 @@ function requestHide() {
 
 function applyAppearance(settings) {
   if (!settings || typeof settings !== 'object') return;
+  const sig = `${settings.theme || ''}|${settings.glassTransparency ?? settings.glass ?? ''}|${settings.font || ''}|${settings.fontSize ?? ''}|${settings.lineHeight ?? ''}`;
+  if (sig === state.lastAppearanceKey) return;
+  state.lastAppearanceKey = sig;
   const root = document.documentElement;
   const themes = [
     'system', 'light', 'dark', 'midnight', 'forest', 'violet', 'sand',
@@ -328,6 +360,57 @@ function hasDirectPrimaryAction(item) {
   return isWebItem(item) || isAppItem(item) || isFileItem(item);
 }
 
+const FILE_ICON_EXT_MAP = {
+  exe: 'exe', msi: 'exe', msix: 'exe', appx: 'exe', com: 'exe', scr: 'exe', apk: 'exe', dmg: 'exe', deb: 'exe', rpm: 'exe',
+  lnk: 'shortcut', 'appref-ms': 'shortcut',
+  url: 'link', webloc: 'link', desktop: 'link',
+  md: 'markdown', mdx: 'markdown', markdown: 'markdown', mmd: 'markdown', mermaid: 'markdown', rst: 'markdown', adoc: 'markdown',
+  doc: 'word', docx: 'word', odt: 'word', rtf: 'word', wps: 'word',
+  xls: 'sheet', xlsx: 'sheet', xlsm: 'sheet', csv: 'sheet', tsv: 'sheet', ods: 'sheet', et: 'sheet',
+  ppt: 'slide', pptx: 'slide', key: 'slide', odp: 'slide', dps: 'slide',
+  pdf: 'pdf',
+  sql: 'database', db: 'database', sqlite: 'database', sqlite3: 'database', mdb: 'database', accdb: 'database', dump: 'database',
+  go: 'code', js: 'code', mjs: 'code', cjs: 'code', ts: 'code', tsx: 'code', jsx: 'code',
+  py: 'code', java: 'code', kt: 'code', kts: 'code', c: 'code', cpp: 'code', cc: 'code', h: 'code', hpp: 'code',
+  cs: 'code', rs: 'code', rb: 'code', php: 'code', swift: 'code', scala: 'code', lua: 'code',
+  vue: 'code', svelte: 'code', html: 'code', htm: 'code', css: 'code', scss: 'code', less: 'code', dart: 'code', zig: 'code',
+  json: 'config', jsonc: 'config', yaml: 'config', yml: 'config', toml: 'config', xml: 'config',
+  ini: 'config', conf: 'config', cfg: 'config', env: 'config', properties: 'config', plist: 'config', gradle: 'config', lock: 'config',
+  ps1: 'script', bat: 'script', cmd: 'script', sh: 'script', bash: 'script', zsh: 'script', fish: 'script', vbs: 'script', reg: 'script',
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image', svg: 'image',
+  ico: 'image', tif: 'image', tiff: 'image', psd: 'image', ai: 'image', heic: 'image', avif: 'image', raw: 'image',
+  mp4: 'video', mkv: 'video', avi: 'video', mov: 'video', webm: 'video', flv: 'video', wmv: 'video', m4v: 'video', mpeg: 'video', mpg: 'video',
+  mp3: 'audio', wav: 'audio', flac: 'audio', aac: 'audio', ogg: 'audio', m4a: 'audio', wma: 'audio', opus: 'audio', mid: 'audio',
+  zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive', bz2: 'archive', xz: 'archive', tgz: 'archive', iso: 'archive', cab: 'archive', jar: 'archive', war: 'archive',
+  txt: 'text', log: 'text', out: 'text', diff: 'text', patch: 'text', srt: 'text', vtt: 'text',
+};
+
+const NATIVE_FILE_ICON_EXTS = new Set(['exe', 'lnk', 'ico', 'scr', 'appref-ms']);
+
+function fileLowerExt(name) {
+  const s = String(name || '');
+  const dot = s.lastIndexOf('.');
+  if (dot <= 0 || dot >= s.length - 1) return '';
+  return s.slice(dot + 1).toLowerCase();
+}
+
+function classifyFileIcon(file) {
+  if (!file) return 'file';
+  if (file.isDir) return 'folder';
+  const ext = fileLowerExt(file.name || file.path);
+  if (ext && FILE_ICON_EXT_MAP[ext]) return FILE_ICON_EXT_MAP[ext];
+  const base = String(file.name || '').toLowerCase();
+  if (base === 'dockerfile' || base === 'makefile' || base === 'cmakelists.txt' || base.startsWith('.env')) return 'config';
+  if (base === 'readme' || base === 'changelog') return 'markdown';
+  if (base === 'license' || base === 'notice') return 'text';
+  return 'file';
+}
+
+function canLoadNativeFileIcon(item) {
+  if (!isFileItem(item) || item.data?.isDir || !item.data?.path) return false;
+  return NATIVE_FILE_ICON_EXTS.has(fileLowerExt(item.data.name || item.data.path));
+}
+
 function makeItemIconNode(item) {
   if (canLoadFavicon(item)) {
     const { host } = siteHostInfo(itemWebURL(item));
@@ -344,10 +427,79 @@ function makeItemIconNode(item) {
     return box;
   }
   if (isFileItem(item)) {
-    const kind = item.data.isDir ? 'folder' : 'file';
-    return h('div', { className: `item-icon kind-${kind}`, 'aria-hidden': 'true' }, makeIconSVG(kind));
+    const fileKind = classifyFileIcon(item.data);
+    const box = h('div', { className: `item-icon file-tile file-kind-${fileKind}`, 'aria-hidden': 'true' }, makeFileIconSVG(fileKind));
+    if (canLoadNativeFileIcon(item)) {
+      const cached = state.fileIconCache.get(String(item.data.path).toLowerCase());
+      if (cached) applyFileIconToIconBox(box, cached, fileKind);
+    }
+    return box;
   }
   return h('div', { className: `item-icon kind-${item.category}`, 'aria-hidden': 'true' }, makeIconSVG(item.category));
+}
+
+function applyFileIconToIconBox(box, dataURL, fallbackKind = 'file') {
+  const src = safeFavicon(dataURL);
+  if (!src || !box) return;
+  const img = h('img', {
+    className: 'item-favicon',
+    src,
+    alt: '',
+    decoding: 'async',
+    onError: () => {
+      box.classList.remove('has-icon');
+      box.replaceChildren(makeFileIconSVG(fallbackKind));
+    },
+  });
+  box.classList.add('has-icon');
+  box.replaceChildren(img);
+}
+
+function requestQuickFileIcons(items) {
+  const paths = [];
+  const kindByLowerPath = new Map();
+  for (const item of items) {
+    if (!canLoadNativeFileIcon(item)) continue;
+    const rawPath = String(item.data.path);
+    const key = rawPath.toLowerCase();
+    if (state.fileIconCache.has(key) || state.fileIconMissing.has(key) || state.fileIconPending.has(key)) continue;
+    state.fileIconPending.add(key);
+    paths.push(rawPath);
+    kindByLowerPath.set(key, classifyFileIcon(item.data));
+  }
+  if (!paths.length) return;
+  const reqEpoch = state.fileIconReqSeq;
+  for (let i = 0; i < paths.length; i += 32) {
+    const batch = paths.slice(i, i + 32);
+    void call('quick.fileIcons', { paths: batch })
+      .then((res) => {
+        for (const p of batch) state.fileIconPending.delete(p.toLowerCase());
+        if (reqEpoch !== state.fileIconReqSeq) return;
+        const iconsObj = res?.icons || {};
+        for (const p of batch) {
+          const low = p.toLowerCase();
+          const safe = safeFavicon(iconsObj[p]);
+          if (!safe) {
+            if (state.fileIconMissing.size < 512) state.fileIconMissing.add(low);
+            continue;
+          }
+          setBoundedMap(state.fileIconCache, low, safe, 300);
+          const itemKey = `file:${p}`;
+          const fallbackKind = kindByLowerPath.get(low) || 'file';
+          const row = state.rowNodeMap.get(itemKey);
+          if (row && row.isConnected) {
+            applyFileIconToIconBox(row.querySelector('.item-icon'), safe, fallbackKind);
+          }
+          if (state.detailKey === itemKey) {
+            const detailIcon = detailPaneInner.querySelector('.detail-title-with-icon .item-icon');
+            if (detailIcon) applyFileIconToIconBox(detailIcon, safe, fallbackKind);
+          }
+        }
+      })
+      .catch(() => {
+        for (const p of batch) state.fileIconPending.delete(p.toLowerCase());
+      });
+  }
 }
 
 function applyAppIconToIconBox(box, dataURL) {
@@ -399,8 +551,8 @@ function requestQuickAppIcons(items) {
           }
           setBoundedMap(state.appIconCache, id, safe, 300);
           const itemKey = `app:${id}`;
-          for (const row of resultListInner.querySelectorAll('.result-item')) {
-            if (row.dataset.itemKey !== itemKey) continue;
+          const row = state.rowNodeMap.get(itemKey);
+          if (row && row.isConnected) {
             applyAppIconToIconBox(row.querySelector('.item-icon'), safe);
           }
           if (state.detailKey === itemKey) {
@@ -440,8 +592,9 @@ function requestQuickFavicons(items) {
   const missingByKey = new Map();
   for (const item of items) {
     const cKey = faviconCacheKey(item);
-    if (!state.faviconCache.has(cKey) && !missingByKey.has(item.key)) {
+    if (!state.faviconCache.has(cKey) && !state.faviconPending.has(cKey) && !missingByKey.has(item.key)) {
       missingByKey.set(item.key, cKey);
+      state.faviconPending.add(cKey);
     }
   }
   const uniqueKeys = [...missingByKey.keys()];
@@ -454,16 +607,21 @@ function requestQuickFavicons(items) {
       const cKey = missingByKey.get(key);
       if (!safe || !cKey) continue;
       setBoundedMap(state.faviconCache, cKey, safe, 300);
-      for (const row of resultListInner.querySelectorAll('.result-item')) {
-        if (row.dataset.itemKey !== key) continue;
+      const row = state.rowNodeMap.get(key);
+      if (row && row.isConnected) {
         const iconBox = row.querySelector('.item-icon');
-        const glowBox = row.querySelector('.result-item-glow');
-        applyFaviconToIconBox(iconBox, safe, row.dataset.fallbackGlyph || '?', glowBox);
+        applyFaviconToIconBox(iconBox, safe, row.dataset.fallbackGlyph || '?');
       }
       if (state.detailKey === key) {
         const detailIcon = detailPaneInner.querySelector('.detail-title-with-icon .item-icon');
         if (detailIcon) applyFaviconToIconBox(detailIcon, safe, detailIcon.dataset.fallbackGlyph || '?');
       }
+    }
+  };
+  const releaseBatch = (batch) => {
+    for (const k of batch) {
+      const cKey = missingByKey.get(k);
+      if (cKey) state.faviconPending.delete(cKey);
     }
   };
   // 与后端 maxFaviconBatchIDs = 64 对齐，避免向上翻到末尾展开 100 行时超过单批上限被截断。
@@ -480,7 +638,8 @@ function requestQuickFavicons(items) {
           applyIcons(remoteRes?.icons);
         });
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => releaseBatch(batch));
   }
 }
 
@@ -563,12 +722,14 @@ function buildItems(snapshot) {
   }
   for (const mw of snapshot.middlewares || []) {
     const ports = Array.isArray(mw.ports) && mw.ports.length ? mw.ports.map((p) => `:${p}`).join(', ') : '';
+    const srcLabel = mw.service || mw.executable;
+    const distinctSrc = srcLabel && String(srcLabel).toLowerCase() !== String(mw.kind || '').toLowerCase() ? srcLabel : '';
     list.push({
       key: `middleware:${mw.id}`,
       id: mw.id,
       category: 'middleware',
       title: mw.name,
-      subtitle: [mw.kind, mw.version, ports, mw.service || mw.executable].filter(Boolean).join(' · '),
+      subtitle: [mw.kind, mw.version, ports, distinctSrc].filter(Boolean).join(' · '),
       extraFields: [mw.kind, mw.version, mw.service, mw.executable, ...(mw.ports || []).map(String)].filter(Boolean),
       data: mw,
     });
@@ -608,6 +769,12 @@ function buildItems(snapshot) {
   };
   pushEnv('user', snapshot.envUser);
   pushEnv('system', snapshot.envSystem);
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    it._titleForms = prepareTextForms(it.title);
+    it._subForms = (it.category === 'env' && it.data.protected) ? null : prepareTextForms(it.subtitle);
+    it._extraForms = (it.extraFields && it.extraFields.length) ? it.extraFields.map(prepareTextForms) : null;
+  }
   return list;
 }
 
@@ -620,9 +787,68 @@ function parseQueryInput(raw) {
   return { prefix: null, text: raw.trim() };
 }
 
+function normalizeUsageKey(key) {
+  const s = String(key || '').trim();
+  if (!s) return '';
+  if (s.startsWith('file:')) {
+    let p = s.slice(5).trim().replace(/\//g, '\\');
+    while (p.length > 3 && p.endsWith('\\')) p = p.slice(0, -1);
+    return `file:${p.toLowerCase()}`;
+  }
+  return s;
+}
+
+function currentUsageQuery() {
+  if (state.mode === 'explorer-filter' || state.mode === 'quick-switch') {
+    return String(state.query || '').trim().toLowerCase().slice(0, 48);
+  }
+  const raw = state.actionTarget ? state.actionSavedQuery : state.query;
+  const { text } = parseQueryInput(String(raw || ''));
+  return String(text || '').trim().toLowerCase().slice(0, 48);
+}
+
+function sortFileEntriesByUsage(entries, text) {
+  if (entries.length <= 1) return entries;
+  let anyUsed = false;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i]._used) {
+      anyUsed = true;
+      break;
+    }
+  }
+  if (!anyUsed) return entries;
+  return entries.slice().sort((a, b) => {
+    if (a._used !== b._used) return a._used ? -1 : 1;
+    if (a._used && b._used && a.score !== b.score) return b.score - a.score;
+    return a._origIdx - b._origIdx;
+  });
+}
+
+function formatCompactPath(dirPath, maxChars = 48) {
+  const s = String(dirPath || '').trim();
+  if (!s || s.length <= maxChars) return s;
+  const sep = s.includes('\\') ? '\\' : '/';
+  const parts = s.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 3) return s;
+  const head = parts[0].endsWith(':') ? `${parts[0]}${sep}${parts[1]}` : parts[0];
+  const tail = [];
+  let tailLen = 0;
+  for (let i = parts.length - 1; i >= 2; i--) {
+    const seg = parts[i];
+    const nextLen = tailLen + seg.length + 1;
+    if (tail.length > 0 && head.length + 5 + nextLen > maxChars) break;
+    tail.unshift(seg);
+    tailLen = nextLen;
+  }
+  if (!tail.length) return s;
+  const compact = `${head}${sep}…${sep}${tail.join(sep)}`;
+  return compact.length < s.length ? compact : s;
+}
+
 function buildFileEntry(file, idx, text) {
   const sizeText = file.isDir ? '' : formatFileSize(file.size);
-  const sub = [file.dir, sizeText].filter(Boolean).join(' · ');
+  const compactDir = formatCompactPath(file.dir, 46);
+  const sub = [compactDir, sizeText].filter(Boolean).join(' · ');
   const key = `file:${file.path}`;
   const item = {
     key,
@@ -630,17 +856,21 @@ function buildFileEntry(file, idx, text) {
     category: 'file',
     title: file.name || file.path,
     subtitle: sub || file.path,
+    fullSubtitle: file.path,
     extraFields: [file.path],
     data: file,
   };
   const titleHit = text ? matchWithHighlights(item.title, text) : { matched: false, score: 0, ranges: [] };
-  const baseScore = Math.max(8, 36 - idx * 0.45);
-  const exactBonus = titleHit.matched ? Math.min(24, titleHit.score * 0.25) : 0;
+  const baseScore = Math.max(12, 48 - idx * 0.55);
+  const exactBonus = titleHit.matched ? Math.min(36, titleHit.score * 0.36) : 0;
+  const boost = usageBoost(key, text);
   return {
     item,
-    score: baseScore + exactBonus + usageBoost(key),
+    score: baseScore + exactBonus + boost,
     titleRanges: titleHit.matched ? titleHit.ranges : [],
     subRanges: [],
+    _used: boost > 0,
+    _origIdx: idx,
   };
 }
 
@@ -788,13 +1018,34 @@ function looksLikeDirectURL(text) {
   return null;
 }
 
-function usageBoost(key) {
-  const stat = state.usage[key];
+function usageBoost(key, activeQuery = '') {
+  const normKey = normalizeUsageKey(key);
+  const stat = state.usage[normKey] || state.usage[key];
   if (!stat || !stat.count) return 0;
-  const countBonus = Math.min(28, Math.log2(stat.count + 1) * 9);
+  const countBonus = Math.min(75, Math.log2(stat.count + 1) * 18 + Math.min(20, stat.count * 2.5));
   const ageHours = Math.max(0, (Date.now() / 1000 - (stat.lastUsed || 0)) / 3600);
-  const recencyBonus = ageHours < 24 ? 10 : ageHours < 168 ? 5 : 1;
-  return countBonus + recencyBonus;
+  const recencyBonus = ageHours < 2 ? 18 : ageHours < 24 ? 14 : ageHours < 168 ? 9 : ageHours < 720 ? 4 : 1;
+  let queryBonus = 0;
+  const q = String(activeQuery || '').trim().toLowerCase();
+  if (q && stat.queries && typeof stat.queries === 'object') {
+    const exactCnt = Number(stat.queries[q]) || 0;
+    if (exactCnt > 0) {
+      queryBonus = Math.min(90, 40 + Math.log2(exactCnt + 1) * 22);
+    } else {
+      let bestPref = 0;
+      for (const [lq, cnt] of Object.entries(stat.queries)) {
+        const c = Number(cnt) || 0;
+        if (!c || !lq) continue;
+        if (lq.startsWith(q) || q.startsWith(lq)) {
+          if (c > bestPref) bestPref = c;
+        }
+      }
+      if (bestPref > 0) {
+        queryBonus = Math.min(50, 20 + Math.log2(bestPref + 1) * 14);
+      }
+    }
+  }
+  return countBonus + recencyBonus + queryBonus;
 }
 
 function currentBaseWidth() {
@@ -807,6 +1058,7 @@ function shouldShowDropdown() {
   if (state.mode === 'dialog-dock') return false;
   if (state.actionTarget) return true;
   if (state.mode === 'explorer-filter' || state.mode === 'quick-switch') return true;
+  if (state.mode === 'launcher' && state.showRecentOnEmpty && !state.query.trim()) return true;
   return state.query.trim().length > 0 || Boolean(state.scopedFileDir);
 }
 
@@ -915,9 +1167,10 @@ function buildActionsForItem(item) {
     }
     actions.push({
       id: 'copyFile',
-      label: isDir ? '复制文件夹' : '复制文件（可直接粘贴发送）',
-      sub: 'CF_HDROP 文件句柄 + 路径',
+      label: isDir ? '复制文件夹' : '复制文件',
+      sub: '可直接粘贴到聊天窗口或文件夹',
       hint: 'Ctrl+C',
+      group: 'copy',
       run: async () => {
         await call('quick.fileAction', { action: 'copyFile', path });
         showToast(`已复制「${item.title}」`);
@@ -928,6 +1181,7 @@ function buildActionsForItem(item) {
       id: 'copyPath',
       label: '复制完整路径',
       sub: path,
+      group: 'copy',
       run: async () => {
         await call('quick.fileAction', { action: 'copyPath', path });
         showToast('已复制完整路径');
@@ -938,6 +1192,7 @@ function buildActionsForItem(item) {
       id: 'copyName',
       label: '复制名称',
       sub: item.title,
+      group: 'copy',
       run: async () => {
         await call('quick.fileAction', { action: 'copyName', path });
         showToast('已复制名称');
@@ -949,6 +1204,7 @@ function buildActionsForItem(item) {
         id: 'copyDir',
         label: '复制所在目录路径',
         sub: file.dir,
+        group: 'copy',
         run: async () => {
           await call('quick.fileAction', { action: 'copyDir', path });
           showToast('已复制所在目录路径');
@@ -960,6 +1216,7 @@ function buildActionsForItem(item) {
       id: 'contextMenu',
       label: '系统右键菜单',
       sub: '含压缩、Git 等全部资源管理器扩展',
+      group: 'system',
       run: () => call('quick.fileAction', { action: 'contextMenu', path }),
       hideAfter: false, // backend hides quickWindow right before TrackPopupMenuEx
     });
@@ -967,6 +1224,7 @@ function buildActionsForItem(item) {
       id: 'properties',
       label: '属性',
       sub: '打开系统文件属性窗口',
+      group: 'system',
       run: () => call('quick.fileAction', { action: 'properties', path }),
       hideAfter: true,
     });
@@ -974,6 +1232,7 @@ function buildActionsForItem(item) {
       id: 'recycle',
       label: '移至回收站',
       sub: '安全删除到系统回收站（可还原）',
+      group: 'system',
       danger: true,
       confirm: true,
       run: async () => {
@@ -1158,14 +1417,14 @@ function computeExplorerFilterMatches() {
   if (state.explorerRecursive && text) {
     const cacheKey = `${state.explorerDir}|${text}`;
     const items = state.fileQuery === cacheKey ? state.fileResults : [];
-    return items.map((f, idx) => buildFileEntry(f, idx, text));
+    return sortFileEntriesByUsage(items.map((f, idx) => buildFileEntry(f, idx, text)), text);
   }
   const entries = [];
   for (let i = 0; i < state.explorerItems.length; i++) {
     const f = state.explorerItems[i];
     if (!text) {
       const entry = buildFileEntry(f, i, '');
-      entries.push({ ...entry, score: (f.isDir ? 40 : 20) - i * 0.01 });
+      entries.push({ ...entry, score: (f.isDir ? 40 : 20) + usageBoost(entry.item.key, '') - i * 0.01 });
       continue;
     }
     // Match filename ONCE before constructing row item objects so large
@@ -1175,7 +1434,7 @@ function computeExplorerFilterMatches() {
     const entry = buildFileEntry(f, i, '');
     entries.push({
       item: entry.item,
-      score: hit.score + (f.isDir ? 8 : 0) + usageBoost(entry.item.key),
+      score: hit.score + (f.isDir ? 8 : 0) + usageBoost(entry.item.key, text),
       titleRanges: hit.ranges,
       subRanges: [],
     });
@@ -1206,7 +1465,7 @@ function computeQuickSwitchMatches() {
     };
     if (!text) {
       seen.add(lowKey);
-      out.push({ item, score: baseBoost + usageBoost(item.key), titleRanges: [], subRanges: [] });
+      out.push({ item, score: baseBoost + usageBoost(item.key, ''), titleRanges: [], subRanges: [] });
       return;
     }
     const tHit = matchWithHighlights(title, text);
@@ -1215,7 +1474,7 @@ function computeQuickSwitchMatches() {
       seen.add(lowKey);
       out.push({
         item,
-        score: baseBoost + (tHit.matched ? tHit.score + 30 : pHit.score) + usageBoost(item.key),
+        score: baseBoost + (tHit.matched ? tHit.score + 30 : pHit.score) + usageBoost(item.key, text),
         titleRanges: tHit.matched ? tHit.ranges : [],
         subRanges: pHit.matched ? pHit.ranges : [],
       });
@@ -1261,44 +1520,101 @@ function computeMatches() {
   const activeCat = state.scopedFileDir ? 'file' : (prefix ? prefix.category : state.category);
   const counts = { all: 0, app: 0, file: 0, config: 0, middleware: 0, env: 0, favorite: 0 };
   if (!text && !prefix && !state.scopedFileDir) {
-    return { prefix, text, activeCat, counts, entries: [] };
+    if (!state.showRecentOnEmpty) {
+      return { prefix, text, activeCat, counts, entries: [] };
+    }
+    const usedAll = [];
+    const seenKeys = new Set();
+    for (const item of state.items) {
+      const boost = usageBoost(item.key, '');
+      if (boost <= 0) continue;
+      const nk = normalizeUsageKey(item.key);
+      if (seenKeys.has(nk)) continue;
+      seenKeys.add(nk);
+      usedAll.push({ item, score: 40 + boost, titleRanges: [], subRanges: [] });
+    }
+    for (let i = 0; i < state.recentFiles.length; i++) {
+      const f = state.recentFiles[i];
+      const entry = buildFileEntry(f, i, '');
+      const nk = normalizeUsageKey(entry.item.key);
+      if (seenKeys.has(nk)) continue;
+      seenKeys.add(nk);
+      usedAll.push(entry);
+    }
+    usedAll.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'zh-CN'));
+    if (usedAll.length > 0) {
+      const cappedAll = usedAll.slice(0, 20);
+      for (const entry of cappedAll) {
+        counts.all++;
+        if (entry.item.category in counts) counts[entry.item.category]++;
+      }
+      const filtered = activeCat === 'all'
+        ? cappedAll
+        : cappedAll.filter((entry) => entry.item.category === activeCat);
+      return { prefix, text, activeCat, counts, entries: filtered };
+    }
+    // Cold start fallback: no usage history anywhere yet, show top items from snapshot.
+    const fallbackAll = state.items.slice(0, 12).map((item) => ({ item, score: 10, titleRanges: [], subRanges: [] }));
+    for (const entry of fallbackAll) {
+      counts.all++;
+      if (entry.item.category in counts) counts[entry.item.category]++;
+    }
+    const filteredFallback = activeCat === 'all'
+      ? fallbackAll
+      : fallbackAll.filter((entry) => entry.item.category === activeCat);
+    return { prefix, text, activeCat, counts, entries: filteredFallback };
   }
 
   const scopeKey = `${state.scopedFileDir || ''}|${text}`;
   if (state.scopedFileDir) {
-    const fileEntries = state.fileQuery === scopeKey ? state.fileResults.map((f, idx) => buildFileEntry(f, idx, text)) : [];
+    const fileEntries = state.fileQuery === scopeKey
+      ? sortFileEntriesByUsage(state.fileResults.map((f, idx) => buildFileEntry(f, idx, text)), text)
+      : [];
     counts.file = state.fileTotal > fileEntries.length ? state.fileTotal : fileEntries.length;
     counts.all = counts.file;
     return { prefix: null, text, activeCat: 'file', counts, entries: fileEntries };
   }
 
   const allMatched = [];
-  for (const item of state.items) {
+  const compiledText = text ? compileQuery(text) : null;
+  const hasSpaceInText = Boolean(text && text.includes(' '));
+  for (let i = 0; i < state.items.length; i++) {
+    const item = state.items[i];
     if (!text) {
-      const entry = { item, score: 10 + usageBoost(item.key), titleRanges: [], subRanges: [] };
+      const entry = { item, score: 10 + usageBoost(item.key, ''), titleRanges: [], subRanges: [] };
       counts.all++;
       if (item.category in counts) counts[item.category]++;
       if (activeCat === 'all' || item.category === activeCat) allMatched.push(entry);
       continue;
     }
-    const titleHit = matchWithHighlights(item.title, text);
-    const subHit = item.category === 'env' && item.data.protected
-      ? { matched: false, score: 0, ranges: [] }
-      : matchWithHighlights(item.subtitle, text);
+    const titleForms = item._titleForms || (item._titleForms = prepareTextForms(item.title));
+    const titleHit = matchPrepared(titleForms, compiledText);
+    let subHit = null;
     let bestScore = 0;
     if (titleHit.matched) {
       bestScore = titleHit.score + (item.category === 'app' ? 45 : 40);
-    } else if (subHit.matched) {
-      bestScore = subHit.score + 10;
     } else {
-      for (const f of item.extraFields) {
-        const res = matchWithHighlights(f, text);
-        if (res.matched) bestScore = Math.max(bestScore, res.score);
+      const subForms = (item.category === 'env' && item.data.protected)
+        ? null
+        : (item._subForms || (item._subForms = prepareTextForms(item.subtitle)));
+      if (subForms) {
+        subHit = matchPrepared(subForms, compiledText);
       }
-      if (bestScore === 0 && text.includes(' ')) {
-        const combined = [item.title, ...item.extraFields].join(' ');
-        const cross = matchWithHighlights(combined, text);
-        if (cross.matched) bestScore = Math.max(25, cross.score - 5);
+      if (subHit && subHit.matched) {
+        bestScore = subHit.score + 10;
+      } else {
+        const extraForms = item._extraForms || (item.extraFields?.length ? (item._extraForms = item.extraFields.map(prepareTextForms)) : null);
+        if (extraForms) {
+          for (let j = 0; j < extraForms.length; j++) {
+            const res = matchPrepared(extraForms[j], compiledText);
+            if (res.matched && res.score > bestScore) bestScore = res.score;
+          }
+        }
+        if (bestScore === 0 && hasSpaceInText && item.extraFields?.length) {
+          const combined = [item.title, ...item.extraFields].join(' ');
+          const cross = matchPrepared(prepareTextForms(combined), compiledText);
+          if (cross.matched) bestScore = Math.max(25, cross.score - 5);
+        }
       }
     }
     if (bestScore > 0) {
@@ -1307,9 +1623,9 @@ function computeMatches() {
       if (activeCat === 'all' || item.category === activeCat) {
         allMatched.push({
           item,
-          score: bestScore + usageBoost(item.key),
+          score: bestScore + usageBoost(item.key, text),
           titleRanges: titleHit.matched ? titleHit.ranges : [],
-          subRanges: subHit.matched ? subHit.ranges : [],
+          subRanges: subHit && subHit.matched ? subHit.ranges : [],
         });
       }
     }
@@ -1317,10 +1633,10 @@ function computeMatches() {
 
   if (text && state.fileQuery === scopeKey && state.fileResults.length) {
     counts.file = state.fileTotal > state.fileResults.length ? state.fileTotal : state.fileResults.length;
-    counts.all += state.fileResults.length;
+    counts.all += counts.file;
     if (activeCat === 'file') {
-      // Preserve Everything native / priority-ranked ordering in the dedicated file tab.
-      const fileEntries = state.fileResults.map((f, idx) => buildFileEntry(f, idx, text));
+      // Float frequently-clicked files to the top while keeping unused Everything results in backend order.
+      const fileEntries = sortFileEntriesByUsage(state.fileResults.map((f, idx) => buildFileEntry(f, idx, text)), text);
       return { prefix, text, activeCat, counts, entries: fileEntries };
     }
     if (activeCat === 'all') {
@@ -1330,7 +1646,7 @@ function computeMatches() {
     }
   }
 
-  allMatched.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'zh-CN'));
+  allMatched.sort((a, b) => b.score - a.score || zhCollator.compare(a.item.title, b.item.title));
 
   if (text) {
     const directURL = looksLikeDirectURL(text);
@@ -1363,7 +1679,159 @@ function computeMatches() {
   return { prefix, text, activeCat, counts, entries: allMatched };
 }
 
+const fileIconSVGCache = new Map();
+function makeFileIconSVG(kind) {
+  const cached = fileIconSVGCache.get(kind);
+  if (cached) return cached.cloneNode(true);
+  const svg = buildFileIconSVG(kind);
+  fileIconSVGCache.set(kind, svg);
+  return svg.cloneNode(true);
+}
+
+function buildFileIconSVG(kind) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
+  svg.setAttribute('viewBox', '0 0 18 18');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const addFill = (d, opacity = '0.18') => {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('fill', 'currentColor');
+    p.setAttribute('fill-opacity', opacity);
+    svg.append(p);
+  };
+  const addStroke = (d, width = '1.45') => {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('stroke', 'currentColor');
+    p.setAttribute('stroke-width', width);
+    p.setAttribute('stroke-linecap', 'round');
+    p.setAttribute('stroke-linejoin', 'round');
+    svg.append(p);
+  };
+  const addCircle = (cx, cy, r, fill = false) => {
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', String(cx));
+    c.setAttribute('cy', String(cy));
+    c.setAttribute('r', String(r));
+    if (fill) {
+      c.setAttribute('fill', 'currentColor');
+    } else {
+      c.setAttribute('stroke', 'currentColor');
+      c.setAttribute('stroke-width', '1.45');
+    }
+    svg.append(c);
+  };
+
+  const docShell = 'M4.2 2.4h6.1l3.5 3.5v9.2a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 15.1V3.6a1.2 1.2 0 0 1 1.2-1.2z';
+  const docFold = 'M10.3 2.4V5.9h3.5';
+
+  switch (kind) {
+    case 'folder':
+      addFill('M2.3 5a1.2 1.2 0 0 1 1.2-1.2h3.4l1.5 1.6h6.1a1.2 1.2 0 0 1 1.2 1.2v6.9a1.2 1.2 0 0 1-1.2 1.2H3.5a1.2 1.2 0 0 1-1.2-1.2V5z', '0.22');
+      addStroke('M2.3 5a1.2 1.2 0 0 1 1.2-1.2h3.4l1.5 1.6h6.1a1.2 1.2 0 0 1 1.2 1.2v6.9a1.2 1.2 0 0 1-1.2 1.2H3.5a1.2 1.2 0 0 1-1.2-1.2V5z');
+      break;
+    case 'exe':
+      addFill('M2.6 3.5a1.3 1.3 0 0 1 1.3-1.3h10.2a1.3 1.3 0 0 1 1.3 1.3v11a1.3 1.3 0 0 1-1.3 1.3H3.9a1.3 1.3 0 0 1-1.3-1.3v-11z', '0.16');
+      addStroke('M2.6 3.5a1.3 1.3 0 0 1 1.3-1.3h10.2a1.3 1.3 0 0 1 1.3 1.3v11a1.3 1.3 0 0 1-1.3 1.3H3.9a1.3 1.3 0 0 1-1.3-1.3v-11zM2.6 6.2h12.8M7.3 9.2l3.8 2.1-3.8 2.1V9.2z');
+      break;
+    case 'shortcut':
+      addFill('M3 4.2a1.2 1.2 0 0 1 1.2-1.2h9.6A1.2 1.2 0 0 1 15 4.2v9.6a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 13.8V4.2z', '0.16');
+      addStroke('M3 4.2a1.2 1.2 0 0 1 1.2-1.2h9.6A1.2 1.2 0 0 1 15 4.2v9.6a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 13.8V4.2z');
+      addStroke('M6.3 11.7c.4-2.5 2-3.9 4.9-3.9h.7M9.9 5.9l2 1.9-2 1.9');
+      break;
+    case 'link':
+      addFill('M9 2.6a6.4 6.4 0 1 0 0 12.8a6.4 6.4 0 1 0 0-12.8z', '0.16');
+      addStroke('M9 2.6a6.4 6.4 0 1 0 0 12.8a6.4 6.4 0 1 0 0-12.8zM2.8 9h12.4M9 2.6c1.9 1.7 2.8 3.9 2.8 6.4S10.9 13.7 9 15.4C7.1 13.7 6.2 11.5 6.2 9S7.1 4.3 9 2.6z');
+      break;
+    case 'markdown':
+      addFill(docShell, '0.16');
+      addStroke(`${docShell} ${docFold}`);
+      addStroke('M5.4 13.1V9.2l2.1 2.2 2.1-2.2v3.9M11.7 9.2v3.8M10.5 11.8l1.2 1.2 1.2-1.2', '1.35');
+      break;
+    case 'word':
+      addFill(docShell, '0.16');
+      addStroke(`${docShell} ${docFold}`);
+      addStroke('M5.6 8.6h6.8M5.6 11.1h6.8M5.6 13.5h4.5');
+      break;
+    case 'sheet':
+      addFill('M2.8 3.6a1.2 1.2 0 0 1 1.2-1.2h10a1.2 1.2 0 0 1 1.2 1.2v10.8a1.2 1.2 0 0 1-1.2 1.2H4a1.2 1.2 0 0 1-1.2-1.2V3.6z', '0.16');
+      addStroke('M2.8 3.6a1.2 1.2 0 0 1 1.2-1.2h10a1.2 1.2 0 0 1 1.2 1.2v10.8a1.2 1.2 0 0 1-1.2 1.2H4a1.2 1.2 0 0 1-1.2-1.2V3.6zM2.8 7h12.4M2.8 11.2h12.4M7.4 7v8.6');
+      break;
+    case 'slide':
+      addFill('M2.5 3.6a1.2 1.2 0 0 1 1.2-1.2h10.6a1.2 1.2 0 0 1 1.2 1.2v7.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V3.6z', '0.16');
+      addStroke('M2.5 3.6a1.2 1.2 0 0 1 1.2-1.2h10.6a1.2 1.2 0 0 1 1.2 1.2v7.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V3.6zM9 12.4v3M6.2 15.4h5.6M6 8.8l2-2 1.6 1.4 2.4-2.6');
+      break;
+    case 'pdf':
+      addFill(docShell, '0.18');
+      addStroke(`${docShell} ${docFold}`);
+      addStroke('M5.5 11.4c1.3-2.9 2.7-4.4 3.4-4.4s.5 1.8-.3 3.2c1.2-.2 2.9-.1 3.7.4.5.3.2 1.1-.6 1.1-1.2 0-3.4-1.2-4.6-2.8-1 1.8-2.2 3.4-2.8 3.4-.5 0-.4-.8 1.2-.9z', '1.25');
+      break;
+    case 'database':
+      addFill('M3.4 4.8C3.4 3.5 5.9 2.6 9 2.6s5.6.9 5.6 2.2v8.4c0 1.3-2.5 2.2-5.6 2.2s-5.6-.9-5.6-2.2V4.8z', '0.18');
+      addStroke('M14.6 4.8c0 1.2-2.5 2.1-5.6 2.1S3.4 6 3.4 4.8 5.9 2.7 9 2.7s5.6.9 5.6 2.1z');
+      addStroke('M3.4 4.8v8.4c0 1.2 2.5 2.1 5.6 2.1s5.6-.9 5.6-2.1V4.8M3.4 9c0 1.2 2.5 2.1 5.6 2.1s5.6-.9 5.6-2.1');
+      break;
+    case 'code':
+      addFill('M2.6 3.8a1.2 1.2 0 0 1 1.2-1.2h10.4a1.2 1.2 0 0 1 1.2 1.2v10.4a1.2 1.2 0 0 1-1.2 1.2H3.8a1.2 1.2 0 0 1-1.2-1.2V3.8z', '0.14');
+      addStroke('M6.4 6.2L3.6 9l2.8 2.8M11.6 6.2L14.4 9l-2.8 2.8M10 5.4L8 12.6');
+      break;
+    case 'config':
+      addFill('M3 3.6a1.2 1.2 0 0 1 1.2-1.2h9.6A1.2 1.2 0 0 1 15 3.6v10.8a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 14.4V3.6z', '0.14');
+      addStroke('M6.8 5c-1 0-1.4.5-1.4 1.4v1.3c0 .7-.4 1.3-1 1.3.6 0 1 .6 1 1.3v1.3c0 .9.4 1.4 1.4 1.4M11.2 5c1 0 1.4.5 1.4 1.4v1.3c0 .7.4 1.3 1 1.3-.6 0-1 .6-1 1.3v1.3c0 .9-.4 1.4-1.4 1.4');
+      break;
+    case 'script':
+      addFill('M2.5 3.8a1.3 1.3 0 0 1 1.3-1.3h10.4a1.3 1.3 0 0 1 1.3 1.3v10.4a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V3.8z', '0.16');
+      addStroke('M2.5 3.8a1.3 1.3 0 0 1 1.3-1.3h10.4a1.3 1.3 0 0 1 1.3 1.3v10.4a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V3.8zM5.6 6.8L8.4 9l-2.8 2.2M9.4 11.4h3.2');
+      break;
+    case 'image':
+      addFill('M2.6 3.8a1.3 1.3 0 0 1 1.3-1.3h10.2a1.3 1.3 0 0 1 1.3 1.3v10.4a1.3 1.3 0 0 1-1.3 1.3H3.9a1.3 1.3 0 0 1-1.3-1.3V3.8z', '0.16');
+      addStroke('M2.6 3.8a1.3 1.3 0 0 1 1.3-1.3h10.2a1.3 1.3 0 0 1 1.3 1.3v10.4a1.3 1.3 0 0 1-1.3 1.3H3.9a1.3 1.3 0 0 1-1.3-1.3V3.8z');
+      addCircle(6.4, 6.5, 1.15, true);
+      addStroke('M3.2 13.7l3.7-3.8 2.5 2.4 2.2-2.2 3.2 3.6');
+      break;
+    case 'video':
+      addFill('M2.5 4a1.3 1.3 0 0 1 1.3-1.3h10.4A1.3 1.3 0 0 1 15.5 4v10a1.3 1.3 0 0 1-1.3 1.3H3.8A1.3 1.3 0 0 1 2.5 14V4z', '0.16');
+      addStroke('M2.5 4a1.3 1.3 0 0 1 1.3-1.3h10.4A1.3 1.3 0 0 1 15.5 4v10a1.3 1.3 0 0 1-1.3 1.3H3.8A1.3 1.3 0 0 1 2.5 14V4z');
+      addFill('M7.5 6.4l4.6 2.6-4.6 2.6V6.4z', '0.32');
+      addStroke('M7.5 6.4l4.6 2.6-4.6 2.6V6.4z');
+      break;
+    case 'audio':
+      addFill('M6.8 11.4a2 2 0 1 0 0 4a2 2 0 1 0 0-4zM13.2 10a2 2 0 1 0 0 4a2 2 0 1 0 0-4z', '0.28');
+      addStroke('M8.5 13.1V4.6l6.2-1.5v8.6M8.5 7.4l6.2-1.5');
+      addCircle(6.7, 13.2, 1.8);
+      addCircle(12.9, 11.8, 1.8);
+      break;
+    case 'archive':
+      addFill('M2.8 4.2a1.2 1.2 0 0 1 1.2-1.2h10a1.2 1.2 0 0 1 1.2 1.2v9.6a1.2 1.2 0 0 1-1.2 1.2H4a1.2 1.2 0 0 1-1.2-1.2V4.2z', '0.18');
+      addStroke('M2.8 4.2a1.2 1.2 0 0 1 1.2-1.2h10a1.2 1.2 0 0 1 1.2 1.2v9.6a1.2 1.2 0 0 1-1.2 1.2H4a1.2 1.2 0 0 1-1.2-1.2V4.2zM2.8 6.8h12.4M7.4 10h3.2');
+      break;
+    case 'text':
+      addFill(docShell, '0.14');
+      addStroke(`${docShell} ${docFold}`);
+      addStroke('M5.6 8.7h6.8M5.6 11.3h6.8M5.6 13.8h4.2');
+      break;
+    default:
+      addFill(docShell, '0.14');
+      addStroke(`${docShell} ${docFold}`);
+      break;
+  }
+  return svg;
+}
+
+const catIconSVGCache = new Map();
 function makeIconSVG(category) {
+  const cached = catIconSVGCache.get(category);
+  if (cached) return cached.cloneNode(true);
+  const svg = buildCatIconSVG(category);
+  catIconSVGCache.set(category, svg);
+  return svg.cloneNode(true);
+}
+
+function buildCatIconSVG(category) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('width', '16');
@@ -1395,7 +1863,18 @@ function makeIconSVG(category) {
   } else if (category === 'direct') {
     addPath('M4 12L12 4M6 4h6v6');
   } else {
-    addPath('M8 2.3a5.7 5.7 0 1 0 0 11.4a5.7 5.7 0 1 0 0-11.4zM2.6 8h10.8');
+    addPath('M2.5 4.8h11M2.5 8h11M2.5 11.2h11');
+    const addDot = (cx, cy) => {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', String(cx));
+      c.setAttribute('cy', String(cy));
+      c.setAttribute('r', '1.45');
+      c.setAttribute('fill', 'currentColor');
+      svg.append(c);
+    };
+    addDot(5.4, 4.8);
+    addDot(10.6, 8);
+    addDot(6.8, 11.2);
   }
   return svg;
 }
@@ -1448,11 +1927,22 @@ function primaryCopyPayload(item) {
   return { text: item.title, label: '内容' };
 }
 
-function recordUse(key) {
+function recordUse(key, explicitQuery) {
   if (!key || key.startsWith('direct:')) return;
-  const cur = state.usage[key] || { count: 0, lastUsed: 0 };
-  state.usage[key] = { count: cur.count + 1, lastUsed: Math.floor(Date.now() / 1000) };
-  void call('quick.recordUse', { key }).catch(() => {});
+  const normKey = normalizeUsageKey(key);
+  if (!normKey) return;
+  const q = String(explicitQuery !== undefined ? explicitQuery : currentUsageQuery()).trim().toLowerCase().slice(0, 48);
+  const cur = state.usage[normKey] || { count: 0, lastUsed: 0, queries: Object.create(null) };
+  const nextQueries = Object.assign(Object.create(null), cur.queries || {});
+  if (q) {
+    nextQueries[q] = (Number(nextQueries[q]) || 0) + 1;
+  }
+  state.usage[normKey] = {
+    count: (Number(cur.count) || 0) + 1,
+    lastUsed: Math.floor(Date.now() / 1000),
+    queries: nextQueries,
+  };
+  void call('quick.recordUse', { key, query: q }).catch(() => {});
 }
 
 async function copyPlain(text, label, btn) {
@@ -1744,15 +2234,437 @@ function buildFieldCard(label, valueNode, actionButtons = [], extraBadge = null)
   );
 }
 
+function makeCopyChip(label, fn) {
+  return h('button', { type: 'button', className: 'copy-chip', onClick: (e) => fn(e.currentTarget) }, label);
+}
+
+const PREVIEWABLE_FILE_EXTS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg',
+  'md', 'mdx', 'markdown', 'mmd', 'mermaid', 'rst', 'adoc',
+  'txt', 'log', 'out', 'diff', 'patch', 'srt', 'vtt',
+  'sql', 'json', 'jsonc', 'yaml', 'yml', 'toml', 'xml',
+  'ini', 'conf', 'cfg', 'env', 'properties', 'gradle', 'url',
+  'csv', 'tsv', 'gitignore', 'editorconfig',
+  'go', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx',
+  'py', 'java', 'kt', 'kts', 'c', 'cpp', 'cc', 'h', 'hpp',
+  'cs', 'rs', 'rb', 'php', 'swift', 'scala', 'lua',
+  'vue', 'svelte', 'html', 'htm', 'css', 'scss', 'less',
+  'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'vbs', 'reg',
+]);
+
+function canPreviewFile(file) {
+  if (!file || file.isDir) return false;
+  const ext = fileLowerExt(file.name || file.path);
+  if (ext && PREVIEWABLE_FILE_EXTS.has(ext)) return true;
+  const base = String(file.name || '').toLowerCase();
+  return base === 'readme' || base === 'changelog' || base === 'license' || base === 'notice'
+    || base === 'makefile' || base === 'dockerfile' || base.startsWith('.env');
+}
+
+function safePreviewImageURL(raw) {
+  const s = String(raw || '').trim();
+  if (/^data:image\/(?:png|jpeg|gif|webp|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/.test(s)) {
+    return s;
+  }
+  return '';
+}
+
+function isLightThemeActive() {
+  const t = document.documentElement.dataset.theme || 'dark';
+  if (['light', 'sand', 'mint', 'sakura', 'slate', 'lavender'].includes(t)) return true;
+  if (t === 'system') return window.matchMedia?.('(prefers-color-scheme: light)')?.matches === true;
+  return false;
+}
+
+let mermaidLoadPromise = null;
+let mermaidThemeApplied = '';
+let mermaidRenderSeq = 0;
+
+function ensureMermaidLoaded() {
+  if (window.mermaid && typeof window.mermaid.render === 'function') {
+    return Promise.resolve(window.mermaid);
+  }
+  if (mermaidLoadPromise) return mermaidLoadPromise;
+  mermaidLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = './vendor/mermaid.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.mermaid && typeof window.mermaid.render === 'function') {
+        resolve(window.mermaid);
+      } else {
+        mermaidLoadPromise = null;
+        reject(new Error('Mermaid 引擎初始化失败'));
+      }
+    };
+    script.onerror = () => {
+      mermaidLoadPromise = null;
+      reject(new Error('Mermaid 离线脚本加载失败'));
+    };
+    document.head.append(script);
+  });
+  return mermaidLoadPromise;
+}
+
+function parseSafeSVGNode(svgMarkup) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(String(svgMarkup || ''), 'image/svg+xml');
+  if (doc.querySelector('parsererror')) return null;
+  const svg = doc.documentElement;
+  if (!svg || svg.nodeName.toLowerCase() !== 'svg') return null;
+  // Defensive sanitization on top of Mermaid's strict mode.
+  for (const bad of svg.querySelectorAll('script, iframe, object, embed')) {
+    bad.remove();
+  }
+  for (const el of svg.querySelectorAll('*')) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      const val = String(attr.value || '').trim().toLowerCase();
+      if (name.startsWith('on') || val.startsWith('javascript:')) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+  return document.importNode(svg, true);
+}
+
+function openPreviewModal(title, bodyNode, extraBodyClass = '') {
+  if (!mermaidModal || !bodyNode) return;
+  const closeBtn = h('button', {
+    type: 'button',
+    className: 'btn-action',
+    onClick: () => closeMermaidModal(true),
+  }, '关闭 (Esc)');
+  mermaidModal.replaceChildren(
+    h('div', { className: 'mermaid-modal-head' },
+      h('span', { className: 'mermaid-modal-title', title }, title),
+      closeBtn,
+    ),
+    h('div', { className: `mermaid-modal-body${extraBodyClass ? ` ${extraBodyClass}` : ''}` }, bodyNode),
+  );
+  mermaidModal.hidden = false;
+  state.mermaidModalOpen = true;
+  if (state.lastH < MAX_EXPANDED_HEIGHT || state.lastW < DETAIL_WIDTH) {
+    void applyWindowSize(Math.max(state.lastW, DETAIL_WIDTH), MAX_EXPANDED_HEIGHT);
+  }
+}
+
+function openMermaidModal(title, svgNode) {
+  if (!svgNode) return;
+  const cloned = svgNode.cloneNode(true);
+  openPreviewModal(`Mermaid 图预览 · ${title}`, cloned);
+}
+
+function closeMermaidModal(refocusInput = false) {
+  if (!mermaidModal) return;
+  if (!state.mermaidModalOpen && mermaidModal.hidden) return;
+  state.mermaidModalOpen = false;
+  mermaidModal.hidden = true;
+  mermaidModal.replaceChildren();
+  if (!dropdown.hidden) scheduleWindowResize(true);
+  if (refocusInput) input.focus();
+}
+
+function buildKVRow(label, valueNode, actionButtons = [], extraTag = null) {
+  return h('div', { className: 'kv-row' },
+    h('div', { className: 'kv-row-head' },
+      h('span', { className: 'kv-row-label' }, label, extraTag),
+      actionButtons.length ? h('span', { className: 'field-actions' }, actionButtons) : null,
+    ),
+    valueNode,
+  );
+}
+
+function buildKVCard(rows) {
+  return h('div', { className: 'kv-card' }, rows.filter(Boolean));
+}
+
+function readThemePaletteForMermaid() {
+  const cs = getComputedStyle(document.documentElement);
+  const pick = (v, fb) => (cs.getPropertyValue(v) || '').trim() || fb;
+  const light = isLightThemeActive();
+  const themeName = document.documentElement.dataset.theme || 'dark';
+  const accent = pick('--accent', light ? '#1562a6' : '#82c6ff');
+  const text = pick('--text', light ? '#152536' : '#f0f6fd');
+  const muted = pick('--muted', light ? '#4b6178' : '#b0c4da');
+  const ready = pick('--ready', light ? '#0b7a75' : '#72e8df');
+  const barRGB = pick('--bar-rgb', light ? '250, 252, 255' : '18, 26, 38');
+  const [r, g, b] = barRGB.split(',').map((n) => Math.max(0, Math.min(255, Number(n.trim()) || 0)));
+  const hex = (x) => Math.round(Math.max(0, Math.min(255, x))).toString(16).padStart(2, '0');
+  const mix = (tr, tg, tb, t) => `#${hex(r + (tr - r) * t)}${hex(g + (tg - g) * t)}${hex(b + (tb - b) * t)}`;
+  const bg = `#${hex(r)}${hex(g)}${hex(b)}`;
+  const nodeFill = light ? mix(255, 255, 255, 0.55) : mix(255, 255, 255, 0.09);
+  const secFill = light ? mix(0, 0, 0, 0.03) : mix(255, 255, 255, 0.055);
+  const clusterFill = light ? mix(0, 0, 0, 0.025) : mix(255, 255, 255, 0.04);
+  const edgeBg = light ? mix(255, 255, 255, 0.88) : mix(255, 255, 255, 0.06);
+  return {
+    themeKey: `${themeName}|${light ? 'L' : 'D'}`,
+    themeVariables: {
+      fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif',
+      fontSize: '13px',
+      background: bg,
+      primaryColor: nodeFill,
+      primaryTextColor: text,
+      primaryBorderColor: accent,
+      secondaryColor: secFill,
+      secondaryTextColor: text,
+      secondaryBorderColor: ready,
+      tertiaryColor: clusterFill,
+      tertiaryTextColor: text,
+      tertiaryBorderColor: muted,
+      lineColor: muted,
+      textColor: text,
+      mainBkg: nodeFill,
+      nodeBorder: accent,
+      clusterBkg: clusterFill,
+      clusterBorder: muted,
+      edgeLabelBackground: edgeBg,
+      actorBkg: nodeFill,
+      actorBorder: accent,
+      actorTextColor: text,
+      actorLineColor: muted,
+      signalColor: muted,
+      signalTextColor: text,
+      labelBoxBkgColor: edgeBg,
+      labelBoxBorderColor: accent,
+      labelTextColor: text,
+      noteBkgColor: secFill,
+      noteBorderColor: accent,
+      noteTextColor: text,
+      sequenceNumberColor: bg,
+    },
+  };
+}
+
+async function ensureMermaidReady() {
+  const mermaid = await ensureMermaidLoaded();
+  const { themeKey, themeVariables } = readThemePaletteForMermaid();
+  if (mermaidThemeApplied !== themeKey) {
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: 'base',
+      themeVariables,
+      fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif',
+      flowchart: { useMaxWidth: true, htmlLabels: false, padding: 16, wrappingWidth: 280, nodeSpacing: 34, rankSpacing: 42 },
+      sequence: { useMaxWidth: true, bottomMarginAdj: 12, messageMargin: 32 },
+    });
+    mermaidThemeApplied = themeKey;
+  }
+  return mermaid;
+}
+
+async function renderSingleMermaidInto(holder, code, title, previewSeq) {
+  if (!holder) return;
+  if (!code) {
+    holder.replaceChildren(h('div', { className: 'detail-preview-note' }, '（空 Mermaid 图）'));
+    return;
+  }
+  try {
+    const mermaid = await ensureMermaidReady();
+    if (previewSeq !== state.filePreviewSeq || !holder.isConnected) return;
+    const renderId = `envdock-mmd-${++mermaidRenderSeq}`;
+    const res = await mermaid.render(renderId, code);
+    if (previewSeq !== state.filePreviewSeq || !holder.isConnected) return;
+    const svgNode = parseSafeSVGNode(res?.svg);
+    if (!svgNode) throw new Error('无效 SVG');
+    const stage = h('div', {
+      className: 'mermaid-stage',
+      title: '点击放大查看 Mermaid 图',
+      onClick: (e) => {
+        e.stopPropagation();
+        openMermaidModal(title, svgNode);
+      },
+    }, svgNode);
+    holder.replaceChildren(stage);
+    scheduleWindowResize();
+  } catch {
+    if (previewSeq === state.filePreviewSeq && holder.isConnected) {
+      holder.replaceChildren(
+        h('pre', { className: 'detail-preview-code' }, code),
+        h('div', { className: 'detail-preview-note' }, 'Mermaid 语法暂无法渲染，已展示源码'),
+      );
+    }
+  }
+}
+
+async function renderMermaidDiagrams(container, blocks, fileName, previewSeq) {
+  if (!container) return;
+  const list = h('div', { className: 'mermaid-preview-list' });
+  container.replaceChildren(list);
+  for (let i = 0; i < blocks.length; i++) {
+    const holder = h('div', { className: 'md-mermaid-slot' }, h('div', { className: 'detail-preview-note' }, '正在渲染 Mermaid 图…'));
+    list.append(holder);
+    const label = blocks.length > 1 ? `${fileName} (#${i + 1})` : fileName;
+    await renderSingleMermaidInto(holder, blocks[i], label, previewSeq);
+    if (previewSeq !== state.filePreviewSeq || !container.isConnected) return;
+  }
+}
+
+function buildRenderedMarkdownNode(mdText, fileName, previewSeq) {
+  let mermaidIndex = 0;
+  const pendingMermaids = [];
+  const docNode = renderMarkdownDOM(mdText, {
+    onMermaidBlock: (code, holder) => {
+      const idx = ++mermaidIndex;
+      const title = idx > 1 ? `${fileName} (#${idx})` : fileName;
+      pendingMermaids.push({ holder, code, title });
+    },
+    onOpenURL: (url) => {
+      void call('quick.openURL', { url }).then(() => requestHide()).catch((err) => showToast(err?.message || '打开链接失败', true));
+    },
+  });
+  const startMermaids = () => {
+    if (!pendingMermaids.length) return;
+    void (async () => {
+      for (const task of pendingMermaids) {
+        if (previewSeq !== state.filePreviewSeq) return;
+        await renderSingleMermaidInto(task.holder, task.code, task.title, previewSeq);
+      }
+    })();
+  };
+  return { docNode, startMermaids };
+}
+
+function populatePreviewCard(slot, res, fileName, previewSeq) {
+  if (!slot || !slot.isConnected) return;
+  if (!res || res.kind === 'none') {
+    slot.hidden = true;
+    slot.replaceChildren();
+    return;
+  }
+  slot.hidden = false;
+  if (res.kind === 'tooLarge') {
+    slot.replaceChildren(buildFieldCard('内容预览', h('div', { className: 'field-value note-text' }, res.message || '文件较大，请直接打开查看')));
+    scheduleWindowResize();
+    return;
+  }
+  if (res.kind === 'image') {
+    const src = safePreviewImageURL(res.dataURL);
+    if (!src) {
+      slot.hidden = true;
+      return;
+    }
+    const metaTag = h('span', { className: 'meta-tag' }, res.size ? formatFileSize(res.size) : '');
+    const img = h('img', {
+      className: 'detail-preview-img',
+      src,
+      alt: fileName,
+      decoding: 'async',
+      onLoad: (e) => {
+        const el = e.currentTarget;
+        if (el.naturalWidth && el.naturalHeight) {
+          const parts = [`${el.naturalWidth} × ${el.naturalHeight}`];
+          if (res.size) parts.push(formatFileSize(res.size));
+          metaTag.textContent = parts.join(' · ');
+        }
+      },
+      onError: () => { slot.hidden = true; },
+    });
+    const openZoom = () => openPreviewModal(`图片预览 · ${fileName}`, h('img', { className: 'preview-modal-img', src, alt: fileName }));
+    const box = h('div', {
+      className: 'detail-preview-img-box is-zoomable',
+      title: '点击放大查看图片',
+      onClick: openZoom,
+    }, img);
+    const zoomBtn = makeCopyChip('放大', openZoom);
+    slot.replaceChildren(buildFieldCard('图片预览', box, [zoomBtn], metaTag));
+    scheduleWindowResize();
+    return;
+  }
+
+  if (res.kind === 'markdown') {
+    const mdText = String(res.text || '');
+    const bodyHolder = h('div', { className: 'md-preview-scroll' });
+    const renderRendered = () => {
+      const { docNode, startMermaids } = buildRenderedMarkdownNode(mdText, fileName, previewSeq);
+      const nodes = [docNode];
+      if (res.truncated) {
+        nodes.push(h('div', { className: 'detail-preview-note' }, '文档较长，已展示前段渲染预览'));
+      }
+      bodyHolder.replaceChildren(...nodes);
+      startMermaids();
+    };
+    let showingSource = false;
+    const toggleBtn = makeCopyChip('源码', () => {
+      showingSource = !showingSource;
+      toggleBtn.textContent = showingSource ? '渲染' : '源码';
+      if (showingSource) {
+        const nodes = [h('pre', { className: 'detail-preview-code md-source-pre' }, mdText || '（空文件）')];
+        if (res.truncated) {
+          nodes.push(h('div', { className: 'detail-preview-note' }, '文档较长，仅展示前段内容'));
+        }
+        bodyHolder.replaceChildren(...nodes);
+      } else {
+        renderRendered();
+      }
+    });
+    const expandBtn = makeCopyChip('放大', () => {
+      const { docNode: modalDoc, startMermaids } = buildRenderedMarkdownNode(mdText, fileName, previewSeq);
+      openPreviewModal(`Markdown 预览 · ${fileName}`, modalDoc, 'is-doc');
+      startMermaids();
+    });
+    slot.replaceChildren(buildFieldCard('Markdown 预览', bodyHolder, [expandBtn, toggleBtn]));
+    renderRendered();
+    scheduleWindowResize();
+    return;
+  }
+
+  const blocks = Array.isArray(res.mermaidBlocks) ? res.mermaidBlocks.filter(Boolean) : [];
+  if (res.kind === 'mermaid' && blocks.length > 0) {
+    const mmdHolder = h('div', { className: 'detail-preview-note' }, '正在渲染 Mermaid 图…');
+    let showingSource = false;
+    const toggleBtn = makeCopyChip('源码', () => {
+      showingSource = !showingSource;
+      toggleBtn.textContent = showingSource ? '图表' : '源码';
+      if (showingSource) {
+        mmdHolder.replaceChildren(h('pre', { className: 'detail-preview-code' }, blocks.join('\n\n---\n\n')));
+      } else {
+        mmdHolder.replaceChildren(h('div', { className: 'detail-preview-note' }, '正在渲染 Mermaid 图…'));
+        void renderMermaidDiagrams(mmdHolder, blocks, fileName, previewSeq);
+      }
+    });
+    const zoomBtn = makeCopyChip('放大', () => {
+      const svg = mmdHolder.querySelector('.mermaid-stage svg');
+      if (svg) openMermaidModal(fileName, svg);
+    });
+    slot.replaceChildren(buildFieldCard('Mermaid 预览', mmdHolder, [zoomBtn, toggleBtn]));
+    void renderMermaidDiagrams(mmdHolder, blocks, fileName, previewSeq);
+    scheduleWindowResize();
+    return;
+  }
+
+  if (res.kind === 'text') {
+    const copyBtn = makeCopyChip('复制', (btn) => { void copyPlain(res.text || '', '预览内容', btn); });
+    const body = h('div', { className: 'detail-preview-wrap' },
+      h('pre', { className: 'detail-preview-code' }, res.text || '（空文件）'),
+      res.truncated ? h('div', { className: 'detail-preview-note' }, `仅展示前 ${res.lines || 36} 行预览`) : null,
+    );
+    slot.replaceChildren(buildFieldCard('内容预览', body, res.text ? [copyBtn] : []));
+    scheduleWindowResize();
+    return;
+  }
+
+  slot.hidden = true;
+  slot.replaceChildren();
+}
+
 function renderDetail(item) {
   if (!item) {
     detailPane.hidden = true;
+    detailPane.dataset.renderedKey = '';
+    detailPane.scrollTop = 0;
     card.classList.remove('with-detail');
     detailPaneInner.replaceChildren();
     return;
   }
+  const switchingItem = detailPane.dataset.renderedKey !== item.key;
+  detailPane.dataset.renderedKey = item.key;
   detailPane.hidden = false;
   card.classList.add('with-detail');
+  if (switchingItem) {
+    detailPane.scrollTop = 0;
+  }
 
   const closeBtn = h('button', {
     type: 'button',
@@ -1772,11 +2684,14 @@ function renderDetail(item) {
     const { host } = siteHostInfo(itemWebURL(item));
     detailIcon.dataset.fallbackGlyph = siteAvatarSpec(item.title, host).glyph;
   }
+  const prevScrollEl = detailPaneInner.querySelector('.detail-scroll-body');
+  const prevScrollTop = switchingItem ? 0 : (prevScrollEl ? prevScrollEl.scrollTop : 0);
+
   const head = h('div', { className: 'detail-head' },
     h('div', { className: 'detail-title-with-icon' },
       detailIcon,
-      h('div', {},
-        h('div', { className: 'detail-title' }, item.title),
+      h('div', { className: 'detail-head-text' },
+        h('div', { className: 'detail-title', title: item.title }, item.title),
         h('div', { className: 'detail-meta' }, makeBadges(item)),
       ),
     ),
@@ -1785,18 +2700,19 @@ function renderDetail(item) {
 
   const fields = [];
   const footers = [];
-  const copyChip = (label, fn) => h('button', { type: 'button', className: 'copy-chip', onClick: (e) => fn(e.currentTarget) }, label);
+  const copyChip = makeCopyChip;
 
   if (item.category === 'config') {
     const cfg = item.data;
     const revealed = state.revealedConfigs.get(cfg.id);
+    const kvRows = [];
 
-    fields.push(buildFieldCard('连接地址', h('div', { className: 'field-value' }, cfg.address || '未填写'), [
+    kvRows.push(buildKVRow('连接地址', h('div', { className: 'field-value' }, cfg.address || '未填写'), [
       copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(cfg.address, '地址', btn); }),
     ]));
 
     if (cfg.username) {
-      fields.push(buildFieldCard('用户名', h('div', { className: 'field-value' }, cfg.username), [
+      kvRows.push(buildKVRow('用户名', h('div', { className: 'field-value' }, cfg.username), [
         copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(cfg.username, '用户名', btn); }),
       ]));
     }
@@ -1805,14 +2721,14 @@ function renderDetail(item) {
       const pwKey = `${cfg.id}:pw`;
       const shown = state.revealedKeys.has(pwKey);
       const pwText = shown ? (revealed?.password || '（未设置密码）') : '••••••••••••';
-      fields.push(buildFieldCard(
+      kvRows.push(buildKVRow(
         '密码',
         h('div', { className: 'field-value' }, pwText),
         [
           copyChip(shown ? '隐藏' : '显示', () => { void revealConfigSecret(cfg.id, pwKey); }),
           copyChip('复制', (btn) => { recordUse(item.key); void copySecret(cfg.id, '', '密码', btn); }),
         ],
-        h('span', { className: 'pill' }, 'DPAPI 加密'),
+        h('span', { className: 'meta-tag warn' }, 'DPAPI 加密'),
       ));
     }
 
@@ -1828,13 +2744,15 @@ function renderDetail(item) {
       } else {
         btns.push(copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(f.value, f.name, btn); }));
       }
-      fields.push(buildFieldCard(
+      kvRows.push(buildKVRow(
         f.name,
         h('div', { className: 'field-value' }, valText),
         btns,
-        f.secret ? h('span', { className: 'pill' }, '敏感') : null,
+        f.secret ? h('span', { className: 'meta-tag warn' }, '敏感') : null,
       ));
     }
+
+    fields.push(buildKVCard(kvRows));
 
     if (cfg.note) {
       fields.push(buildFieldCard('备注', h('div', { className: 'field-value note-text' }, cfg.note)));
@@ -1963,21 +2881,48 @@ function renderDetail(item) {
 
   if (item.category === 'file') {
     const f = item.data;
-    fields.push(buildFieldCard('完整路径', h('div', { className: 'field-value' }, f.path), [
-      copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(f.path, '路径', btn); }),
-    ]));
+    if (canPreviewFile(f)) {
+      const previewSlot = h('div', { className: 'detail-preview-slot' });
+      const seq = ++state.filePreviewSeq;
+      const cacheKey = `${String(f.path).toLowerCase()}|${f.modifiedAt || 0}|${f.size || 0}`;
+      const cached = state.filePreviewCache.get(cacheKey);
+      if (cached) {
+        populatePreviewCard(previewSlot, cached, f.name || f.path, seq);
+      } else {
+        previewSlot.replaceChildren(buildFieldCard('内容预览', h('div', { className: 'field-value note-text' }, '加载预览中…')));
+        void call('quick.filePreview', { path: f.path })
+          .then((res) => {
+            setBoundedMap(state.filePreviewCache, cacheKey, res || { kind: 'none' }, 20);
+            if (seq !== state.filePreviewSeq) return;
+            populatePreviewCard(previewSlot, res, f.name || f.path, seq);
+          })
+          .catch(() => {
+            if (seq === state.filePreviewSeq) {
+              previewSlot.hidden = true;
+              previewSlot.replaceChildren();
+            }
+          });
+      }
+      fields.push(previewSlot);
+    }
+    const fileMetaRows = [
+      buildKVRow('完整路径', h('div', { className: 'field-value' }, f.path), [
+        copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(f.path, '路径', btn); }),
+      ]),
+    ];
     if (f.dir) {
-      fields.push(buildFieldCard('所在目录', h('div', { className: 'field-value' }, f.dir), [
+      fileMetaRows.push(buildKVRow('所在目录', h('div', { className: 'field-value' }, f.dir), [
         copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(f.dir, '目录', btn); }),
       ]));
     }
     const metaParts = [];
-    if (!f.isDir && f.size >= 0) metaParts.push(`大小：${formatFileSize(f.size)}`);
+    if (!f.isDir && f.size >= 0) metaParts.push(`大小 ${formatFileSize(f.size)}`);
     const timeStr = formatFileTime(f.modifiedAt);
-    if (timeStr) metaParts.push(`修改时间：${timeStr}`);
+    if (timeStr) metaParts.push(`修改于 ${timeStr}`);
     if (metaParts.length) {
-      fields.push(buildFieldCard('文件信息', h('div', { className: 'field-value note-text' }, metaParts.join(' · '))));
+      fileMetaRows.push(buildKVRow('文件信息', h('div', { className: 'field-value note-text' }, metaParts.join(' · '))));
     }
+    fields.push(buildKVCard(fileMetaRows));
     footers.push(h('button', { type: 'button', className: 'btn-action primary', onClick: () => { void openFileEntry(item); } }, f.isDir ? '打开文件夹' : '打开文件'));
     footers.push(h('button', { type: 'button', className: 'btn-action', onClick: (e) => { void copyFileHandle(item, e.currentTarget); } }, '复制文件'));
     footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => { void revealLocalPath(f.path); } }, '打开所在位置'));
@@ -2006,11 +2951,15 @@ function renderDetail(item) {
     footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => openMainFor(item) }, '主窗口编辑'));
   }
 
+  const scrollBody = h('div', { className: 'detail-scroll-body' },
+    h('div', { className: 'field-list' }, fields),
+  );
   detailPaneInner.replaceChildren(
     head,
-    h('div', { className: 'field-list' }, fields),
+    scrollBody,
     h('div', { className: 'detail-footer-actions' }, footers),
   );
+  scrollBody.scrollTop = prevScrollTop;
 }
 
 function renderDetailOnly() {
@@ -2030,15 +2979,8 @@ function renderDetailOnly() {
 }
 
 function updateSelectedRowInPlace() {
-  const rows = resultListInner.querySelectorAll('.result-item');
-  rows.forEach((row, idx) => {
-    const selected = idx === state.selectedIndex;
-    row.classList.toggle('selected', selected);
-    row.setAttribute('aria-selected', String(selected));
-    if (selected) row.scrollIntoView({ block: 'nearest' });
-  });
+  const curItem = state.visibleEntries[state.selectedIndex]?.item;
   if (state.detailKey) {
-    const curItem = state.visibleEntries[state.selectedIndex]?.item;
     if (curItem && curItem.category !== 'direct') {
       state.detailKey = curItem.key;
       renderDetail(curItem);
@@ -2048,15 +2990,50 @@ function updateSelectedRowInPlace() {
     }
     scheduleWindowResize();
   }
+  const prevRow = state.selectedRowEl;
+  const nextRow = resultListInner.children[state.selectedIndex] || null;
+  if (prevRow && prevRow !== nextRow) {
+    prevRow.classList.remove('selected');
+    prevRow.setAttribute('aria-selected', String(prevRow.classList.contains('multi-selected')));
+  }
+  if (state.activePeekBtnEl) {
+    state.activePeekBtnEl.classList.remove('active');
+    state.activePeekBtnEl = null;
+  }
+  if (nextRow && nextRow.classList.contains('result-item')) {
+    nextRow.classList.add('selected');
+    nextRow.setAttribute('aria-selected', 'true');
+    state.selectedRowEl = nextRow;
+    if (state.detailKey && curItem && state.detailKey === curItem.key) {
+      const peek = nextRow.querySelector('.row-icon-btn[aria-label="展开详情与预览"]');
+      if (peek) {
+        peek.classList.add('active');
+        state.activePeekBtnEl = peek;
+      }
+    }
+    nextRow.scrollIntoView({ block: 'nearest' });
+  } else {
+    state.selectedRowEl = null;
+  }
+}
+
+function measureChromeHeight() {
+  const searchH = searchBar?.offsetHeight || 66;
+  const modeH = modeStrip && !modeStrip.hidden ? (modeStrip.offsetHeight || 38) : 0;
+  const filterH = filterStrip && !filterStrip.hidden ? (filterStrip.offsetHeight || 46) : 0;
+  const footerH = footerBar?.offsetHeight || 42;
+  return searchH + modeH + filterH + footerH + 4;
 }
 
 function estimateExpandedHeight(rowCount, withDetail) {
+  const chromeH = measureChromeHeight();
+  const maxBodyH = Math.max(200, MAX_EXPANDED_HEIGHT - chromeH);
   const listH = rowCount === 0
     ? 128
-    : Math.min(404, Math.max(96, rowCount * 58 + 16));
-  const detailH = withDetail ? 360 : 0;
+    : Math.min(maxBodyH, Math.max(96, rowCount * 62 + 20));
+  const detailH = withDetail ? Math.min(maxBodyH, 420) : 0;
   const bodyH = Math.max(listH, detailH);
-  return Math.min(MAX_EXPANDED_HEIGHT, Math.max(220, 158 + bodyH));
+  return Math.min(MAX_EXPANDED_HEIGHT, Math.max(220, chromeH + bodyH));
 }
 
 function flushPendingResize() {
@@ -2123,11 +3100,18 @@ function scheduleWindowResize(immediate = false) {
     let targetH = COMPACT_HEIGHT;
     if (expanded) {
       // 使用不随外层 flex/grid 拉伸的内层容器测量真实内容高度，保证列表变短时窗口平滑回缩
-      const listH = Math.min(404, Math.max(96, resultListInner.offsetHeight));
-      const detailH = withDetail ? Math.min(404, Math.max(260, detailPaneInner.offsetHeight)) : 0;
+      const chromeH = measureChromeHeight();
+      const maxBodyH = Math.max(200, MAX_EXPANDED_HEIGHT - chromeH);
+      const listH = Math.min(maxBodyH, Math.max(96, resultListInner.offsetHeight));
+      const detailScroll = detailPaneInner.querySelector('.detail-scroll-body');
+      const detailHead = detailPaneInner.querySelector('.detail-head');
+      const detailFoot = detailPaneInner.querySelector('.detail-footer-actions');
+      const detailNaturalH = withDetail
+        ? (detailHead?.offsetHeight || 68) + (detailScroll?.scrollHeight || 220) + (detailFoot?.offsetHeight || 54)
+        : 0;
+      const detailH = withDetail ? Math.min(maxBodyH, Math.max(320, detailNaturalH)) : 0;
       const bodyH = Math.max(listH, detailH);
-      // 66(search) + 46(filter/mode) + 42(footer) + 4(borders)
-      targetH = Math.min(MAX_EXPANDED_HEIGHT, Math.max(210, 158 + bodyH));
+      targetH = Math.min(MAX_EXPANDED_HEIGHT, Math.max(210, chromeH + bodyH));
       if (state.ctxMenuOpen && state.ctxMenuMinHeight > targetH) {
         targetH = Math.min(MAX_EXPANDED_HEIGHT, state.ctxMenuMinHeight);
       }
@@ -2139,65 +3123,93 @@ function scheduleWindowResize(immediate = false) {
   const isShrinkingWhileExpanded = expanded && state.lastH > COMPACT_HEIGHT && targetH < state.lastH && targetW === state.lastW;
   const delay = immediate ? 0 : (isShrinkingWhileExpanded ? SHRINK_DEBOUNCE_MS : 0);
 
-  const commit = () => {
-    const next = computeTarget();
-    void applyWindowSize(next.targetW, next.targetH);
-  };
   if (delay === 0) {
-    commit();
+    // Reuse already-measured targetW/targetH directly (avoids a second forced synchronous layout).
+    void applyWindowSize(targetW, targetH);
   } else {
-    state.resizeTimer = setTimeout(commit, delay);
+    state.resizeTimer = setTimeout(() => {
+      const next = computeTarget();
+      void applyWindowSize(next.targetW, next.targetH);
+    }, delay);
   }
+}
+
+const compactBtnSVGCache = new Map();
+function makeCompactBtnSVG(kind) {
+  const cached = compactBtnSVGCache.get(kind);
+  if (cached) return cached.cloneNode(true);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('stroke', 'currentColor');
+  p.setAttribute('stroke-width', '1.5');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  if (kind === 'detail') {
+    p.setAttribute('d', 'M2.4 3.5a1.1 1.1 0 0 1 1.1-1.1h9a1.1 1.1 0 0 1 1.1 1.1v9a1.1 1.1 0 0 1-1.1 1.1h-9a1.1 1.1 0 0 1-1.1-1.1v-9zM9.6 2.4v11.2');
+  } else {
+    p.setAttribute('d', 'M6 3.5L10.5 8 6 12.5');
+  }
+  svg.append(p);
+  compactBtnSVGCache.set(kind, svg);
+  return svg.cloneNode(true);
 }
 
 function buildResultRow(entry, idx) {
   const { item, titleRanges, subRanges } = entry;
   const selected = idx === state.selectedIndex;
-  const web = isWebItem(item);
   const directAction = hasDirectPrimaryAction(item);
-  const titleEl = h('span', { className: 'item-title' });
+  const titleEl = h('span', { className: 'item-title', title: item.title });
   titleEl.append(renderHighlighted(item.title, titleRanges));
-  const subEl = h('div', { className: 'item-sub' });
+  const subEl = h('div', { className: 'item-sub', title: item.fullSubtitle || item.subtitle });
   subEl.append(renderHighlighted(item.subtitle, subRanges));
 
-  const peekBtn = state.mode === 'launcher' && directAction && item.category !== 'direct'
+  const detailOpenForRow = Boolean(state.detailKey && state.detailKey === item.key);
+  const peekBtn = state.mode === 'launcher' && item.category !== 'direct'
     ? h('button', {
         type: 'button',
-        className: 'row-mini-btn',
-        title: '展开详情与更多操作',
+        className: `row-icon-btn${detailOpenForRow ? ' active' : ''}`,
+        title: '展开详情与预览（Alt+Enter）',
+        'aria-label': '展开详情与预览',
         onClick: (e) => {
           e.stopPropagation();
           state.selectedIndex = idx;
-          state.detailKey = item.key;
+          const nextKey = state.detailKey === item.key ? null : item.key;
+          state.detailKey = nextKey;
           updateSelectedRowInPlace();
+          if (!nextKey) {
+            renderDetail(null);
+            scheduleWindowResize(true);
+          }
         },
-      }, '详情')
+      }, makeCompactBtnSVG('detail'))
     : null;
 
   const isSite = canLoadFavicon(item);
   const iconNode = makeItemIconNode(item);
-  const glowNode = isSite ? h('div', { className: 'result-item-glow', 'aria-hidden': 'true' }) : null;
   let fallbackGlyph = '';
   if (isSite) {
     const { host } = siteHostInfo(itemWebURL(item));
     fallbackGlyph = siteAvatarSpec(item.title, host).glyph;
-    const cached = state.faviconCache.get(faviconCacheKey(item));
-    if (cached && glowNode) {
-      glowNode.replaceChildren(h('img', { className: 'result-item-glow-img', src: cached, alt: '', decoding: 'async' }));
-    }
   }
 
   const actionBtn = canOpenActionMenu(item)
     ? h('button', {
         type: 'button',
-        className: 'row-mini-btn',
-        title: '动作菜单（→）',
+        className: 'row-icon-btn',
+        title: '动作菜单（→ 或 Ctrl+K）',
+        'aria-label': '动作菜单',
         onClick: (e) => {
           e.stopPropagation();
           state.selectedIndex = idx;
           openActionMenu(item);
         },
-      }, '动作 →')
+      }, makeCompactBtnSVG('action'))
     : null;
   const selectExplorerBtn = state.mode === 'explorer-filter' && isFileItem(item)
     ? h('button', {
@@ -2213,13 +3225,12 @@ function buildResultRow(entry, idx) {
         },
       }, '定位')
     : null;
-  const hintLabel = state.mode === 'quick-switch'
-    ? '↵ 跳转'
-    : state.mode === 'explorer-filter'
-      ? (item.data?.isDir ? '↵ 进入' : '↵ 打开')
-      : web ? '↵ 跳转 ↗' : isAppItem(item) ? '↵ 启动' : isFileItem(item) ? '↵ 打开' : '↵ 详情';
   const dragPath = draggableFilePath(item);
+  const multiModeActive = state.multiSelectedKeys.size > 0;
   const multiSelected = isFileItem(item) && state.multiSelectedKeys.has(item.key);
+  const multiCheckNode = multiModeActive && isFileItem(item)
+    ? h('span', { className: `multi-check${multiSelected ? '' : ' unchecked'}`, 'aria-hidden': 'true' }, multiSelected ? '✓' : '')
+    : null;
 
   const rowEl = h('div', {
     className: `${selected ? 'result-item selected' : 'result-item'}${multiSelected ? ' multi-selected' : ''}${dragPath ? ' is-draggable' : ''}`,
@@ -2270,8 +3281,7 @@ function buildResultRow(entry, idx) {
       openContextMenu(item, e.clientX, e.clientY);
     },
   },
-    glowNode,
-    multiSelected ? h('span', { className: 'multi-check', 'aria-hidden': 'true' }, '✓') : null,
+    multiCheckNode,
     iconNode,
     h('div', { className: 'item-main' },
       h('div', { className: 'item-title-row' },
@@ -2283,15 +3293,14 @@ function buildResultRow(entry, idx) {
     ),
     h('div', { className: 'item-right' },
       selectExplorerBtn,
-      actionBtn,
       peekBtn,
-      h('span', { className: 'enter-hint' }, hintLabel),
+      actionBtn,
     ),
   );
   if (isSite) {
     rowEl.dataset.itemKey = item.key;
     rowEl.dataset.fallbackGlyph = fallbackGlyph;
-  } else if (isAppItem(item)) {
+  } else if (isAppItem(item) || isFileItem(item)) {
     rowEl.dataset.itemKey = item.key;
   }
   return rowEl;
@@ -2304,13 +3313,26 @@ function ensureRenderedUpTo(targetCount) {
   const frag = document.createDocumentFragment();
   const newlyRenderedSiteItems = [];
   const newlyRenderedAppItems = [];
+  const newlyRenderedFileIconItems = [];
   for (let idx = state.renderedRows; idx < end; idx++) {
     const entry = state.visibleEntries[idx];
-    frag.append(buildResultRow(entry, idx));
+    const rowEl = buildResultRow(entry, idx);
+    frag.append(rowEl);
+    if (entry.item?.key) {
+      state.rowNodeMap.set(entry.item.key, rowEl);
+    }
+    if (idx === state.selectedIndex) {
+      state.selectedRowEl = rowEl;
+      if (state.detailKey && state.detailKey === entry.item?.key) {
+        state.activePeekBtnEl = rowEl.querySelector('.row-icon-btn[aria-label="展开详情与预览"]');
+      }
+    }
     if (canLoadFavicon(entry.item) && !state.faviconCache.has(faviconCacheKey(entry.item))) {
       newlyRenderedSiteItems.push(entry.item);
     } else if (isAppItem(entry.item) && !state.appIconCache.has(entry.item.id)) {
       newlyRenderedAppItems.push(entry.item);
+    } else if (canLoadNativeFileIcon(entry.item) && !state.fileIconCache.has(String(entry.item.data.path).toLowerCase())) {
+      newlyRenderedFileIconItems.push(entry.item);
     }
   }
   state.renderedRows = end;
@@ -2323,6 +3345,9 @@ function ensureRenderedUpTo(targetCount) {
   }
   if (newlyRenderedAppItems.length) {
     requestQuickAppIcons(newlyRenderedAppItems);
+  }
+  if (newlyRenderedFileIconItems.length) {
+    requestQuickFileIcons(newlyRenderedFileIconItems);
   }
 }
 
@@ -2366,6 +3391,12 @@ function switchCategory(targetCatId) {
 }
 
 function buildEmptyStateNode(activeCat, text) {
+  if (state.mode === 'launcher' && state.showRecentOnEmpty && !text) {
+    return h('div', { className: 'empty-state' },
+      h('strong', {}, activeCat === 'all' ? '暂无最近常用记录' : '该分类暂无最近常用记录'),
+      '直接输入关键词搜索，或按 Tab 切换其他分类。',
+    );
+  }
   if (activeCat === 'app' && !state.appsEnabled) {
     return h('div', { className: 'empty-state' },
       h('strong', {}, '应用搜索已关闭'),
@@ -2492,9 +3523,8 @@ function renderFooterKeys() {
   }
   if (state.mode === 'explorer-filter') {
     footerKeys.replaceChildren(
-      keySpan(['↑', '↓'], '选择'),
-      keySpan(['Enter'], '打开/进入'),
-      keySpan(['Ctrl+Enter'], '定位选中'),
+      keySpan(['Enter'], '打开'),
+      keySpan(['Ctrl+Enter'], '定位'),
       keySpan(['→'], '动作'),
       keySpan(['Esc'], '关闭'),
     );
@@ -2540,7 +3570,7 @@ function renderModeStrip() {
       modeStrip.replaceChildren(
         h('div', { className: 'mode-strip-left' },
           h('span', { className: 'pill web' }, `已选 ${batch.length} 项`),
-          h('span', { className: 'mode-strip-sub' }, '可直接拖拽任意选中行，或批量复制 / 移至回收站'),
+          h('span', { className: 'mode-strip-sub' }, '支持拖拽'),
         ),
         h('div', { className: 'mode-strip-actions' },
           h('button', {
@@ -2550,7 +3580,7 @@ function renderModeStrip() {
           }, `复制 (${batch.length})`),
           h('button', {
             type: 'button',
-            className: `mode-pill-btn${state.multiRecycleConfirm ? ' active' : ''}`,
+            className: `mode-pill-btn danger${state.multiRecycleConfirm ? ' active' : ''}`,
             onClick: async () => {
               if (!state.multiRecycleConfirm) {
                 state.multiRecycleConfirm = true;
@@ -2589,30 +3619,32 @@ function renderModeStrip() {
         h('span', { className: 'mode-strip-title', title: state.explorerDir }, state.explorerDirName || state.explorerDir || '当前目录'),
       ),
       h('div', { className: 'mode-strip-actions' },
-        h('button', {
-          type: 'button',
-          className: `mode-pill-btn${!state.explorerRecursive ? ' active' : ''}`,
-          onClick: () => {
-            if (!state.explorerRecursive) return;
-            state.explorerRecursive = false;
-            state.selectedIndex = 0;
-            updatePlaceholderForMode();
-            render({ resetScroll: true });
-            input.focus();
-          },
-        }, '仅当前目录'),
-        h('button', {
-          type: 'button',
-          className: `mode-pill-btn${state.explorerRecursive ? ' active' : ''}`,
-          onClick: () => {
-            if (state.explorerRecursive) return;
-            state.explorerRecursive = true;
-            state.selectedIndex = 0;
-            updatePlaceholderForMode();
-            render({ resetScroll: true });
-            input.focus();
-          },
-        }, '含子目录'),
+        h('div', { className: 'mode-seg-group' },
+          h('button', {
+            type: 'button',
+            className: `mode-seg-btn${!state.explorerRecursive ? ' active' : ''}`,
+            onClick: () => {
+              if (!state.explorerRecursive) return;
+              state.explorerRecursive = false;
+              state.selectedIndex = 0;
+              updatePlaceholderForMode();
+              render({ resetScroll: true });
+              input.focus();
+            },
+          }, '当前目录'),
+          h('button', {
+            type: 'button',
+            className: `mode-seg-btn${state.explorerRecursive ? ' active' : ''}`,
+            onClick: () => {
+              if (state.explorerRecursive) return;
+              state.explorerRecursive = true;
+              state.selectedIndex = 0;
+              updatePlaceholderForMode();
+              render({ resetScroll: true });
+              input.focus();
+            },
+          }, '含子目录'),
+        ),
       ),
     );
     return;
@@ -2711,7 +3743,14 @@ function renderActionMenu({ resetScroll = true } = {}) {
   if (!filtered.length) {
     resultListInner.replaceChildren(h('div', { className: 'empty-state' }, h('strong', {}, '没有匹配的动作')));
   } else {
-    const nodes = filtered.map(({ act, ranges }, idx) => {
+    const nodes = [];
+    let lastGroup = '';
+    filtered.forEach(({ act, ranges }, idx) => {
+      const grp = act.group || 'open';
+      if (idx > 0 && grp !== lastGroup && !q) {
+        nodes.push(h('div', { className: 'action-group-sep', role: 'separator' }));
+      }
+      lastGroup = grp;
       const selected = idx === state.actionSelectedIndex;
       const confirming = state.actionConfirmId === act.id;
       const titleNode = h('span', { className: 'action-row-title' });
@@ -2720,7 +3759,7 @@ function renderActionMenu({ resetScroll = true } = {}) {
       } else {
         titleNode.append(renderHighlighted(act.label, ranges));
       }
-      return h('div', {
+      nodes.push(h('div', {
         className: `action-row${selected ? ' selected' : ''}${act.danger ? ' danger' : ''}`,
         role: 'option',
         'aria-selected': String(selected),
@@ -2733,8 +3772,8 @@ function renderActionMenu({ resetScroll = true } = {}) {
           titleNode,
           act.sub ? h('span', { className: 'action-row-sub' }, act.sub) : null,
         ),
-        act.hint ? h('span', { className: 'action-row-hint' }, act.hint) : null,
-      );
+        act.hint ? h('kbd', { className: 'action-row-hint' }, act.hint) : null,
+      ));
     });
     resultListInner.replaceChildren(...nodes);
     if (resetScroll) resultList.scrollTop = 0;
@@ -2786,13 +3825,17 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   const showTabs = state.mode === 'launcher' && !state.scopedFileDir;
   filterStrip.hidden = !showTabs;
   if (showTabs) {
-    const tabNodes = CATEGORIES.map((c) => h('button', {
-      type: 'button',
-      role: 'tab',
-      className: activeCat === c.id ? 'tab-btn active' : 'tab-btn',
-      'aria-selected': String(activeCat === c.id),
-      onClick: () => switchCategory(c.id),
-    }, c.label, h('span', { className: 'tab-count' }, String(counts[c.id] || 0))));
+    const tabNodes = CATEGORIES.map((c) => {
+      const cnt = counts[c.id] || 0;
+      const isAct = activeCat === c.id;
+      return h('button', {
+        type: 'button',
+        role: 'tab',
+        className: `tab-btn${isAct ? ' active' : ''}${!isAct && cnt === 0 ? ' is-empty' : ''}`,
+        'aria-selected': String(isAct),
+        onClick: () => switchCategory(c.id),
+      }, c.label, h('span', { className: 'tab-count' }, String(cnt)));
+    });
     categoryTabs.replaceChildren(...tabNodes);
   }
 
@@ -2812,6 +3855,8 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
     resultSummary.textContent = state.quickSwitchLoading || state.fileLoading
       ? '检索中…'
       : `${state.visibleEntries.length} 个目标`;
+  } else if (state.mode === 'launcher' && state.showRecentOnEmpty && !text) {
+    resultSummary.textContent = `最近常用 · 共 ${state.visibleEntries.length} 条`;
   } else if (activeCat === 'file' && state.fileTotal > state.visibleEntries.length) {
     resultSummary.textContent = `显示前 ${state.visibleEntries.length} / Everything 共 ${state.fileTotal} 条`;
   } else if (entries.length > maxVisible) {
@@ -2837,6 +3882,9 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   } else {
     state.renderedRows = 0;
     resultListInner.replaceChildren();
+    state.rowNodeMap.clear();
+    state.selectedRowEl = null;
+    state.activePeekBtnEl = null;
     ensureRenderedUpTo(Math.max(INITIAL_RENDER_ROWS, prevRendered, state.selectedIndex + 8));
 
     if (state.detailKey && state.mode === 'launcher') {
@@ -2868,6 +3916,7 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
       dropdown.hidden = false;
       requestAnimationFrame(() => {
         if (seq !== state.expandSeq || dropdown.hidden) return;
+        resultListInner.querySelector('.result-item.selected')?.scrollIntoView({ block: 'nearest' });
         scheduleWindowResize(true);
       });
     });
@@ -2891,7 +3940,9 @@ async function refreshMiddlewareStatus(expectedSeq) {
         if (fresh) {
           const prev = item.data;
           const ports = Array.isArray(fresh.ports) && fresh.ports.length ? fresh.ports.map((p) => `:${p}`).join(', ') : '';
-          const nextSub = [fresh.kind, fresh.version, ports, fresh.service || fresh.executable].filter(Boolean).join(' · ');
+          const srcLabel = fresh.service || fresh.executable;
+          const distinctSrc = srcLabel && String(srcLabel).toLowerCase() !== String(fresh.kind || '').toLowerCase() ? srcLabel : '';
+          const nextSub = [fresh.kind, fresh.version, ports, distinctSrc].filter(Boolean).join(' · ');
           if (prev?.status !== fresh.status || prev?.detail !== fresh.detail || item.subtitle !== nextSub) {
             changed = true;
           }
@@ -2905,15 +3956,30 @@ async function refreshMiddlewareStatus(expectedSeq) {
   } catch { /* 状态探测失败不打扰搜索使用 */ }
 }
 
-async function refreshSnapshot({ skipMiddlewareProbe = false } = {}) {
+async function refreshSnapshot({ skipMiddlewareProbe = false, force = false } = {}) {
   const seq = ++state.snapshotSeq;
   try {
-    const snap = await call('quick.snapshot');
+    const reqPayload = (!force && state.items.length > 0 && state.snapshotEpoch > 0)
+      ? { sinceEpoch: state.snapshotEpoch }
+      : {};
+    const snap = await call('quick.snapshot', reqPayload);
     if (seq !== state.snapshotSeq) return;
+    if (snap && snap.unchanged === true) {
+      if (typeof snap.snapshotEpoch === 'number') state.snapshotEpoch = snap.snapshotEpoch;
+      if (!skipMiddlewareProbe && state.mode === 'launcher' && Date.now() - state.lastMwProbeAt > 15000) {
+        state.lastMwProbeAt = Date.now();
+        void refreshMiddlewareStatus(seq);
+      }
+      return;
+    }
+    if (typeof snap.snapshotEpoch === 'number' && snap.snapshotEpoch > 0) {
+      state.snapshotEpoch = snap.snapshotEpoch;
+    }
     if (typeof snap.faviconEpoch === 'number' && snap.faviconEpoch !== state.faviconEpoch) {
       state.faviconEpoch = snap.faviconEpoch;
       state.faviconReqSeq++;
       state.faviconCache.clear();
+      state.faviconPending.clear();
     }
     state.items = buildItems(snap);
     // Prune stale icon cache entries so long-lived tray sessions never accumulate orphans.
@@ -2921,22 +3987,31 @@ async function refreshSnapshot({ skipMiddlewareProbe = false } = {}) {
     for (const id of state.appIconCache.keys()) {
       if (!activeAppIds.has(id)) state.appIconCache.delete(id);
     }
-    state.appIconMissing.clear();
+    if (force) state.appIconMissing.clear();
     const activeFavKeys = new Set(state.items.filter(canLoadFavicon).map(faviconCacheKey));
     for (const k of state.faviconCache.keys()) {
       if (!activeFavKeys.has(k)) state.faviconCache.delete(k);
     }
     state.editors = Array.isArray(snap.editors) ? snap.editors : [];
+    state.recentFiles = Array.isArray(snap.recentFiles) ? snap.recentFiles : [];
     if (!state.activeDialog && snap.activeDialog) {
       state.activeDialog = snap.activeDialog;
     }
-    state.usage = snap.usage || Object.create(null);
+    const nextUsage = Object.create(null);
+    if (snap.usage && typeof snap.usage === 'object') {
+      for (const [k, v] of Object.entries(snap.usage)) {
+        const nk = normalizeUsageKey(k);
+        if (nk && v && typeof v === 'object') nextUsage[nk] = v;
+      }
+    }
+    state.usage = nextUsage;
     state.appsEnabled = snap.settings?.quickSearchAppsEnabled !== false;
     state.filesEnabled = snap.settings?.quickSearchFilesEnabled !== false;
     state.everythingStatus = snap.everythingStatus || { available: false, instance: '', label: '未检测到 Everything 运行' };
     applyAppearance(snap.settings);
     if (state.mode === 'launcher' && shouldShowDropdown()) render({ resetScroll: false });
     if (!skipMiddlewareProbe && state.mode === 'launcher') {
+      state.lastMwProbeAt = Date.now();
       void refreshMiddlewareStatus(seq);
     }
   } catch (err) {
@@ -2958,6 +4033,7 @@ const handleInputCommit = (value) => {
   }
   clearMultiSelection(false);
   state.query = value;
+  if (value.trim()) state.showRecentOnEmpty = false;
   state.selectedIndex = 0;
   state.detailKey = null;
   render();
@@ -3085,6 +4161,10 @@ window.addEventListener('keydown', (e) => {
 
   if (e.key === 'Escape') {
     e.preventDefault();
+    if (state.mermaidModalOpen) {
+      closeMermaidModal(true);
+      return;
+    }
     if (state.multiSelectedKeys.size > 0) {
       clearMultiSelection(true);
       input.focus();
@@ -3100,9 +4180,27 @@ window.addEventListener('keydown', (e) => {
       updatePlaceholderForMode();
       render({ resetScroll: true });
       input.focus();
+    } else if (state.showRecentOnEmpty && !state.query.trim()) {
+      state.showRecentOnEmpty = false;
+      state.category = 'all';
+      render({ resetScroll: true, skipFileSchedule: true });
+      input.focus();
     } else {
       requestHide();
     }
+    return;
+  }
+
+  if (state.mermaidModalOpen) {
+    return;
+  }
+
+  // Empty-input ArrowDown expands recent/frequently-used items cleanly.
+  if (e.key === 'ArrowDown' && state.mode === 'launcher' && !state.query.trim() && !state.scopedFileDir && !state.showRecentOnEmpty) {
+    e.preventDefault();
+    state.showRecentOnEmpty = true;
+    state.selectedIndex = 0;
+    render({ resetScroll: true, skipFileSchedule: true });
     return;
   }
 
@@ -3347,7 +4445,7 @@ window.addEventListener('envdock:quick-hide', (event) => {
 });
 
 window.addEventListener('envdock:settings-changed', () => {
-  void refreshSnapshot();
+  void refreshSnapshot({ force: true });
 });
 
 if (typeof window.envdockCall === 'function') {
@@ -3527,20 +4625,12 @@ function buildContextMenuEntries(item) {
       run: () => call('quick.fileAction', { action: 'openTerminal', path }),
       hideAfter: true,
     });
-    for (const ed of state.editors || []) {
+    for (const ed of (state.editors || []).slice(0, 2)) {
       if (isDir && !['vscode', 'cursor', 'antigravity', 'windsurf', 'trae'].includes(ed.id)) continue;
       entries.push({
         id: `editor:${ed.id}`,
         label: `用 ${ed.name} 打开`,
         run: () => call('quick.fileAction', { action: 'openEditor', path, editorId: ed.id }),
-        hideAfter: true,
-      });
-    }
-    if (!isDir) {
-      entries.push({
-        id: 'openWith',
-        label: '打开方式…',
-        run: () => call('quick.fileAction', { action: 'openWith', path }),
         hideAfter: true,
       });
     }
@@ -3564,38 +4654,12 @@ function buildContextMenuEntries(item) {
       },
       hideAfter: false,
     });
-    entries.push({
-      id: 'copyName',
-      label: '复制名称',
-      run: async () => {
-        await call('quick.fileAction', { action: 'copyName', path });
-        showToast('已复制名称');
-      },
-      hideAfter: false,
-    });
-    if (file.dir) {
-      entries.push({
-        id: 'copyDir',
-        label: '复制所在目录路径',
-        run: async () => {
-          await call('quick.fileAction', { action: 'copyDir', path });
-          showToast('已复制所在目录路径');
-        },
-        hideAfter: false,
-      });
-    }
     pushSep();
     entries.push({
       id: 'contextMenu',
       label: '系统右键菜单…',
       run: () => call('quick.fileAction', { action: 'contextMenu', path }),
       hideAfter: false,
-    });
-    entries.push({
-      id: 'properties',
-      label: '属性',
-      run: () => call('quick.fileAction', { action: 'properties', path }),
-      hideAfter: true,
     });
     entries.push({
       id: 'moreActions',
@@ -3988,7 +5052,7 @@ async function executeContextMenuEntry(entry) {
   }
   const targetItem = state.ctxMenuItem;
   closeContextMenu(false);
-  if (targetItem) {
+  if (targetItem && !entry.skipRecordUse && !entry.danger) {
     recordUse(targetItem.key);
   }
   try {
@@ -4001,8 +5065,68 @@ async function executeContextMenuEntry(entry) {
   }
 }
 
+function appendUsageAndExcludeMenuEntries(entries, item) {
+  if (!item || item.category === 'direct') return;
+  const normKey = normalizeUsageKey(item.key);
+  const stat = state.usage[normKey] || state.usage[item.key];
+  const hasUsage = Boolean(stat && stat.count > 0);
+  const isFile = item.category === 'file';
+  const file = isFile ? (item.data || {}) : null;
+  const excludeDir = isFile ? String(file.isDir ? (file.path || '') : (file.dir || '')).trim() : '';
+  const canExclude = Boolean(excludeDir && excludeDir.length > 3 && !excludeDir.startsWith('\\\\'));
+  if (!hasUsage && !canExclude) return;
+
+  if (entries.length && !entries[entries.length - 1].sep) {
+    entries.push({ sep: true });
+  }
+  if (hasUsage) {
+    entries.push({
+      id: 'resetUsage',
+      label: `重置常用权重（已用 ${stat.count} 次）`,
+      skipRecordUse: true,
+      run: async () => {
+        await call('quick.resetUse', { key: item.key });
+        delete state.usage[normKey];
+        delete state.usage[item.key];
+        if (isFile) {
+          state.recentFiles = state.recentFiles.filter((f) => normalizeUsageKey(`file:${f.path}`) !== normKey);
+        }
+        showToast(`已重置「${item.title}」的常用权重`);
+        render({ resetScroll: false, skipFileSchedule: true });
+      },
+      hideAfter: false,
+    });
+  }
+  if (canExclude) {
+    const dirBase = excludeDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || excludeDir;
+    entries.push({
+      id: 'excludeDir',
+      label: file.isDir ? '排除此目录（不再搜索）' : '排除所在目录（不再搜索）',
+      skipRecordUse: true,
+      run: async () => {
+        await call('quick.excludeDir', { dir: excludeDir });
+        const pref = `${excludeDir.replace(/[\\/]+$/, '').toLowerCase()}\\`;
+        const lowDir = excludeDir.replace(/[\\/]+$/, '').toLowerCase();
+        const notExcluded = (f) => {
+          const p = String(f.path || '').replace(/[\\/]+$/, '').toLowerCase();
+          return p !== lowDir && !p.startsWith(pref);
+        };
+        state.fileResults = state.fileResults.filter(notExcluded);
+        state.recentFiles = state.recentFiles.filter(notExcluded);
+        showToast(`已将「${dirBase}」加入排除目录`);
+        render({ resetScroll: false, skipFileSchedule: true });
+      },
+      hideAfter: false,
+    });
+  }
+}
+
 function openContextMenu(item, clientX, clientY) {
   const entries = buildContextMenuEntries(item);
+  const batch = isFileItem(item) ? getBatchSelectedFileItems(item) : [];
+  if (batch.length <= 1) {
+    appendUsageAndExcludeMenuEntries(entries, item);
+  }
   while (entries.length && entries[entries.length - 1].sep) {
     entries.pop();
   }

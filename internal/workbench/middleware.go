@@ -248,9 +248,27 @@ func (s *Service) middleware(ctx context.Context, action string, raw json.RawMes
 	return nil, errors.New("未知中间件操作")
 }
 
+const middlewareListCacheTTL = 2500 * time.Millisecond
+
+func (s *Service) invalidateMiddlewareListCache() {
+	s.mwListCacheMu.Lock()
+	s.mwListCacheAt = time.Time{}
+	s.mwListCacheVal = nil
+	s.mwListCacheMu.Unlock()
+}
+
 // listMiddleware probes outside the global lock so a control waiting on one
 // entry cannot stall controls or edits of other entries behind a status read.
 func (s *Service) listMiddleware(ctx context.Context) (any, error) {
+	curSeq := s.store.WriteSeq()
+	s.mwListCacheMu.Lock()
+	if s.mwListCacheVal != nil && s.mwListCacheSeq == curSeq && time.Since(s.mwListCacheAt) < middlewareListCacheTTL {
+		val := s.mwListCacheVal
+		s.mwListCacheMu.Unlock()
+		return val, nil
+	}
+	s.mwListCacheMu.Unlock()
+
 	if err := s.lockMiddleware(ctx); err != nil {
 		return nil, err
 	}
@@ -259,7 +277,16 @@ func (s *Service) listMiddleware(ctx context.Context) (any, error) {
 		s.unlockMiddleware()
 		return nil, err
 	}
-	entries = mergeRegisteredMiddleware(ctx, entries)
+	hasExecutable := false
+	for _, item := range entries {
+		if item.Mode == middleware.ModeExecutable {
+			hasExecutable = true
+			break
+		}
+	}
+	if hasExecutable {
+		entries = mergeRegisteredMiddleware(ctx, entries)
+	}
 	details := make([]string, len(entries))
 	for i, item := range entries {
 		if _, e := s.manager.Register(ctx, item); e != nil {
@@ -292,7 +319,15 @@ func (s *Service) listMiddleware(ctx context.Context) (any, error) {
 		}
 		rows[i].Detail = strings.Join(detail, "；")
 	}
-	return wrapItems(rows), nil
+	wrapped := wrapItems(rows)
+	s.mwListCacheMu.Lock()
+	if s.store.WriteSeq() == curSeq {
+		s.mwListCacheSeq = curSeq
+		s.mwListCacheAt = time.Now()
+		s.mwListCacheVal = wrapped
+	}
+	s.mwListCacheMu.Unlock()
+	return wrapped, nil
 }
 
 // resolveMiddlewareTargets re-reads saved targets under the global lock and
@@ -390,6 +425,7 @@ func (s *Service) runMiddlewareControl(ctx context.Context, action string, p sel
 		}
 		results = append(results, row)
 	}
+	s.invalidateMiddlewareListCache()
 	return map[string]any{"results": results}, nil
 }
 

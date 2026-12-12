@@ -223,10 +223,33 @@ export function secretFieldCard(label, value, onCopy) {
   );
 }
 
+const zhCollator = new Intl.Collator('zh-CN', { numeric: true });
+
 export function search(label, value, onInput) {
+  let timer = null;
+  const emit = (val) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; onInput(val); }, 70);
+  };
   return h('label', { className: 'search-control' }, iconGlyph('search'),
-    h('input', { type: 'search', 'aria-label': label, placeholder: label, value,
-      onInput: (event) => onInput(event.target.value), autocomplete: 'off' }));
+    h('input', {
+      type: 'search',
+      'aria-label': label,
+      placeholder: label,
+      value,
+      onInput: (event) => {
+        if (event.isComposing) return;
+        if (!event.target.value) {
+          clearTimeout(timer);
+          timer = null;
+          onInput('');
+          return;
+        }
+        emit(event.target.value);
+      },
+      onCompositionend: (event) => emit(event.target.value),
+      autocomplete: 'off',
+    }));
 }
 
 export function filterStatus(onReset) {
@@ -251,7 +274,7 @@ export function sortBy(items, key, direction, accessors) {
     const a = read(left);
     const b = read(right);
     if (typeof a === 'number' && typeof b === 'number') return (a - b) * factor;
-    return String(a ?? '').localeCompare(String(b ?? ''), 'zh-CN', { numeric: true }) * factor;
+    return zhCollator.compare(String(a ?? ''), String(b ?? '')) * factor;
   });
 }
 
@@ -367,8 +390,13 @@ export function makeDialog() {
     dialog.style.height = `${rect.height}px`;
     event.preventDefault();
   };
-  const moveDrag = (event) => {
-    if (!drag) return;
+  let dragRaf = 0;
+  let pendingDragEvent = null;
+  const applyDrag = () => {
+    dragRaf = 0;
+    const event = pendingDragEvent;
+    pendingDragEvent = null;
+    if (!drag || !event) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
     if (drag.mode === 'move') {
@@ -381,9 +409,21 @@ export function makeDialog() {
       dialog.style.width = `${clamp(drag.rect.width + dx, 320, maxWidth)}px`;
       dialog.style.height = `${clamp(drag.rect.height + dy, 200, maxHeight)}px`;
     }
+  };
+  const moveDrag = (event) => {
+    if (!drag) return;
+    pendingDragEvent = event;
+    if (!dragRaf) dragRaf = requestAnimationFrame(applyDrag);
     event.preventDefault();
   };
-  const endDrag = () => { drag = undefined; };
+  const endDrag = () => {
+    drag = undefined;
+    pendingDragEvent = null;
+    if (dragRaf) {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+  };
   header.addEventListener('pointerdown', (event) => beginDrag(event, 'move'));
   header.addEventListener('dblclick', (event) => { if (!event.target.closest('button')) resetPlacement(); });
   resize.addEventListener('pointerdown', (event) => beginDrag(event, 'resize'));

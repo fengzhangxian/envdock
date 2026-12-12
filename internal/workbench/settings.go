@@ -19,7 +19,30 @@ import (
 
 var errCorruptSettings = errors.New("设置记录损坏")
 
+type cachedSettingsEntry struct {
+	seq uint64
+	cfg Settings
+}
+
+func cloneSettings(cfg Settings) Settings {
+	if len(cfg.FileSearchPriorityDirs) > 0 {
+		p := make([]string, len(cfg.FileSearchPriorityDirs))
+		copy(p, cfg.FileSearchPriorityDirs)
+		cfg.FileSearchPriorityDirs = p
+	}
+	if len(cfg.FileSearchExcludeDirs) > 0 {
+		e := make([]string, len(cfg.FileSearchExcludeDirs))
+		copy(e, cfg.FileSearchExcludeDirs)
+		cfg.FileSearchExcludeDirs = e
+	}
+	return cfg
+}
+
 func (s *Service) readStoredSettings(ctx context.Context) (Settings, error) {
+	curSeq := s.store.WriteSeq()
+	if cached := s.settingsCache.Load(); cached != nil && cached.seq == curSeq {
+		return cloneSettings(cached.cfg), nil
+	}
 	cfg := Defaults()
 	rs, e := s.store.List(ctx, "settings")
 	if e != nil {
@@ -35,7 +58,18 @@ func (s *Service) readStoredSettings(ctx context.Context) (Settings, error) {
 			break
 		}
 	}
+	s.settingsCache.Store(&cachedSettingsEntry{seq: curSeq, cfg: cloneSettings(cfg)})
 	return cfg, nil
+}
+
+// StartupSettings returns persisted settings without spawning schtasks.exe,
+// keeping application cold startup fast.
+func (s *Service) StartupSettings(ctx context.Context) (Settings, error) {
+	cfg, e := s.readStoredSettings(ctx)
+	if errors.Is(e, errCorruptSettings) {
+		return Defaults(), nil
+	}
+	return cfg, e
 }
 
 // readSettings reports a corrupt settings record instead of silently using
@@ -54,8 +88,12 @@ func (s *Service) readSettings(ctx context.Context) (Settings, error) {
 }
 
 // storedSettingsFallback returns persisted settings without spawning schtasks,
-// used by quick search to avoid startup latency.
+// using the in-memory WriteSeq-validated cache for near-zero-cost reads.
 func (s *Service) storedSettingsFallback(ctx context.Context) Settings {
+	curSeq := s.store.WriteSeq()
+	if cached := s.settingsCache.Load(); cached != nil && cached.seq == curSeq {
+		return cached.cfg
+	}
 	cfg, err := s.readStoredSettings(ctx)
 	if err != nil {
 		return Defaults()
