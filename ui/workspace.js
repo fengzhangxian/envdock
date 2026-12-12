@@ -957,7 +957,7 @@ async function auditView(ctx) {
     ctx.state.auditOffset = 0;
     return auditView(ctx);
   }
-  const content = h('div', { className: 'list-stack' });
+  const content = h('div', { className: 'list-stack audit-table' });
   const columns = [{ label: '时间', key: 'time' }, { label: '调用方', key: 'caller' }, { label: '操作', key: 'action' },
     { label: '涉及对象', key: 'target' }, { label: '结果', key: 'result' }, { label: '详情', key: 'details' }];
   const accessors = {
@@ -990,17 +990,17 @@ async function auditView(ctx) {
         const callerCell = callerMeta.empty
           ? h('span', { className: 'muted', title: callerMeta.tooltip }, '—')
           : h('div', { className: 'audit-caller-cell', title: callerMeta.tooltip },
-              h('div', { className: 'audit-caller-proc' }, h('span', { className: 'audit-caller-badge mono' }, callerMeta.primary)),
-              callerMeta.secondary && h('span', { className: 'audit-caller-sub mono' }, callerMeta.secondary),
+              h('div', { className: 'audit-caller-proc' }, h('span', { className: 'audit-caller-name' }, callerMeta.primary)),
+              callerMeta.secondary && h('span', { className: 'audit-caller-sub' }, callerMeta.secondary.replace(/\s*→\s*/g, ' › ')),
             );
         const actionCell = h('div', { className: 'audit-action-cell', title: item.action },
           h('small', { className: 'tag' }, meta.categoryLabel),
-          h('span', {}, meta.label),
+          h('span', { className: 'audit-action-label' }, meta.label),
         );
-        const targetCell = h('span', { className: targetLabel === '—' || targetLabel === '全部' ? 'muted' : '', title: item.target || targetLabel }, targetLabel);
+        const targetCell = h('span', { className: targetLabel === '—' || targetLabel === '全部' ? 'muted' : 'audit-target-text', title: item.target || targetLabel }, targetLabel);
         const resultCell = h('span', { className: `audit-badge audit-badge-${resMeta.state}` }, resMeta.label);
         const detailText = formatDetails(item.details) || '—';
-        return { key: item.id, label: meta.label, cells: [timeCell, callerCell, actionCell, targetCell, resultCell, h('span', { className: 'muted' }, detailText)] };
+        return { key: item.id, label: meta.label, cells: [timeCell, callerCell, actionCell, targetCell, resultCell, h('span', { className: 'audit-detail-text' }, detailText)] };
       }),
     }) : empty(query.trim() || category || resultFilter || hideReadOnly ? '没有匹配的记录' : '没有审计记录',
       query.trim() || category || resultFilter || hideReadOnly ? '尝试放宽搜索词或筛选条件。' : 'AI 客户端通过 MCP 调用 EnvDock 时，操作记录会自动显示在这里。'));
