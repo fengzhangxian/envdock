@@ -1124,7 +1124,14 @@ function backupView(ctx) {
   };
 }
 
-const fonts = [['system', '系统默认'], ['mono', '等宽'], ['Segoe UI', 'Segoe UI'], ['Microsoft YaHei UI', '微软雅黑 UI'], ['Cascadia Mono', 'Cascadia Mono']];
+const fonts = [
+  ['mono', '等宽推荐（JetBrains Mono）'],
+  ['system', '系统默认（无衬线）'],
+  ['Consolas', 'Consolas'],
+  ['Segoe UI', 'Segoe UI'],
+  ['Microsoft YaHei UI', '微软雅黑 UI'],
+  ['Cascadia Mono', 'Cascadia Mono'],
+];
 const themeGroups = [
   {
     label: '自动',
@@ -1175,7 +1182,15 @@ export function applyAppearance(settings) {
   applyPalette(settings);
   const root = document.documentElement;
   const font = settings.font;
-  root.style.fontFamily = font === 'mono' ? 'var(--mono)' : typeof font === 'string' && font !== 'system' && /^[\p{L}\p{N} ._-]{1,100}$/u.test(font) ? `"${font}", var(--sans)` : '';
+  if (font === 'mono' || font === 'JetBrains Mono' || font === 'EnvDock Mono') {
+    root.style.fontFamily = 'var(--mono)';
+  } else if (font === 'Consolas' || font === 'Cascadia Mono') {
+    root.style.fontFamily = `"${font}", var(--mono)`;
+  } else if (typeof font === 'string' && font !== 'system' && /^[\p{L}\p{N} ._-]{1,100}$/u.test(font)) {
+    root.style.fontFamily = `"${font}", var(--sans)`;
+  } else {
+    root.style.fontFamily = '';
+  }
   root.style.fontSize = Number.isFinite(settings.fontSize) ? `${Math.min(28, Math.max(11, settings.fontSize))}px` : '';
   if (Number.isFinite(settings.lineHeight)) root.style.setProperty('--leading', Math.min(2.2, Math.max(1.1, settings.lineHeight)));
   else root.style.removeProperty('--leading');

@@ -1,4 +1,52 @@
 /* ===== EnvDock 快速搜索悬浮条（通透毛玻璃 + 舒展字距，与主窗口共享主题色系） ===== */
+@font-face {
+  font-family: 'EnvDock Mono';
+  src: url('./vendor/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
+@font-face {
+  font-family: 'EnvDock Mono';
+  src: url('./vendor/fonts/JetBrainsMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
+@font-face {
+  font-family: 'EnvDock Mono';
+  src: url('./vendor/fonts/JetBrainsMono-SemiBold.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./vendor/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./vendor/fonts/JetBrainsMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('./vendor/fonts/JetBrainsMono-SemiBold.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 94%;
+}
 :root,
 :root[data-theme="system"],
 :root[data-theme="dark"] {
@@ -24,8 +72,8 @@
   --warn-soft: rgba(248, 210, 136, 0.15);
   --glow-opacity: 0.22;
   --subtle-surface: rgba(255, 255, 255, 0.03);
-  --sans: 'Segoe UI Variable Text', 'Microsoft YaHei UI', system-ui, sans-serif;
-  --mono: 'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace;
+  --sans: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --mono: 'EnvDock Mono', 'JetBrains Mono', Consolas, 'Microsoft YaHei UI', monospace;
   --leading: 1.6;
   --card-radius: 8px;
 }

@@ -95,7 +95,7 @@ func Defaults() Settings {
 		priorityDirs = []string{}
 	}
 	cfg := Settings{
-		Theme: "dark", Accent: "teal", Glass: 36, Font: "system", FontSize: 14, LineHeight: 1.5,
+		Theme: "dark", Accent: "teal", Glass: 36, Font: "mono", FontSize: 15, LineHeight: 1.58,
 		QuickSearchHotkey: DefaultQuickSearchHotkey, CloseToTray: true, AuditRetentionDays: 30, AuditMaxEntries: 10000,
 		FavoriteSyncEnabled: false, FavoriteSyncMode: "watch", FavoriteSyncIntervalMinutes: 30, FavoriteSyncBrowsers: []string{"chrome"}, FavoriteSyncChromeBookmarks: true, FavoriteSyncChromeInfinity: true,
 		QuickSearchAppsEnabled: true, QuickSearchFilesEnabled: true, EverythingInstance: "",

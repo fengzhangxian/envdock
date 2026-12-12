@@ -315,11 +315,15 @@ function applyAppearance(settings) {
   const alpha = Math.max(0.36, Math.min(0.92, 0.88 - transparency * 0.005));
   root.style.setProperty('--glass-alpha', alpha.toFixed(2));
   const font = settings.font;
-  root.style.fontFamily = font === 'mono'
-    ? 'var(--mono)'
-    : typeof font === 'string' && font !== 'system' && /^[\p{L}\p{N} ._-]{1,100}$/u.test(font)
-      ? `"${font}", var(--sans)`
-      : '';
+  if (font === 'mono' || font === 'JetBrains Mono' || font === 'EnvDock Mono') {
+    root.style.fontFamily = 'var(--mono)';
+  } else if (font === 'Consolas' || font === 'Cascadia Mono') {
+    root.style.fontFamily = `"${font}", var(--mono)`;
+  } else if (typeof font === 'string' && font !== 'system' && /^[\p{L}\p{N} ._-]{1,100}$/u.test(font)) {
+    root.style.fontFamily = `"${font}", var(--sans)`;
+  } else {
+    root.style.fontFamily = '';
+  }
   root.style.fontSize = Number.isFinite(settings.fontSize) ? `${Math.min(24, Math.max(12, settings.fontSize))}px` : '';
   if (Number.isFinite(settings.lineHeight)) {
     root.style.setProperty('--leading', Math.min(2.0, Math.max(1.2, settings.lineHeight)));
