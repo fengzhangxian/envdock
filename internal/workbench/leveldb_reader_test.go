@@ -40,7 +40,7 @@ func buildTestLevelDBLog(seq uint64, entries []struct {
 
 func TestLevelDBReaderAndAutoDiscoverInfinity(t *testing.T) {
 	fakeLocal := t.TempDir()
-	leveldbDir := filepath.Join(fakeLocal, "Google", "Chrome", "User Data", "Default", "Local Storage", "leveldb")
+	leveldbDir := filepath.Join(testChromeProfileDir(fakeLocal, "Default"), "Local Storage", "leveldb")
 	if err := os.MkdirAll(leveldbDir, 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -3,8 +3,23 @@ package workbench
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
+
+func testChromeProfileDir(base, profile string) string {
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(base, "Google", "Chrome", profile)
+	}
+	return filepath.Join(base, "Google", "Chrome", "User Data", profile)
+}
+
+func testEdgeProfileDir(base, profile string) string {
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(base, "Microsoft Edge", profile)
+	}
+	return filepath.Join(base, "Microsoft", "Edge", "User Data", profile)
+}
 
 func TestParseInfinityBackupVariants(t *testing.T) {
 	t.Run("Infinity Pro paged sites with folders and built-in widgets", func(t *testing.T) {
@@ -137,7 +152,7 @@ func TestFavoriteImportDiscoverParseAndCommit(t *testing.T) {
 	// 模拟本机 Chrome 书签目录
 	fakeLocalAppData := t.TempDir()
 	t.Setenv("LOCALAPPDATA", fakeLocalAppData)
-	profileDir := filepath.Join(fakeLocalAppData, "Google", "Chrome", "User Data", "Default")
+	profileDir := testChromeProfileDir(fakeLocalAppData, "Default")
 	if err := os.MkdirAll(profileDir, 0700); err != nil {
 		t.Fatal(err)
 	}

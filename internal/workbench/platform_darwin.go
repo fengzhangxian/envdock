@@ -59,6 +59,9 @@ func chromiumBrowserRoots(appSupport string) []chromiumBrowserRoot {
 		if info, err := os.Stat(clean); err != nil || !info.IsDir() {
 			return false
 		}
+		if !hasChromiumProfileData(clean, flat) {
+			return false
+		}
 		seenPath[key] = true
 		seenID[id] = true
 		out = append(out, chromiumBrowserRoot{

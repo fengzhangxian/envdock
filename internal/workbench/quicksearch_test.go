@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -337,14 +338,29 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyName", "path": tmpFile})
 	must(t, s, false, "quick.fileAction", map[string]any{"action": "copyDir", "path": tmpFile})
 
-	// Native file icon extraction only targets per-file embedded icon types (.exe/.lnk/.ico),
+	// Native file icon extraction only targets per-file embedded icon types (.exe/.lnk/.ico on Windows, .app/.icns on macOS),
 	// skipping generic documents (.md) and nonexistent paths cleanly.
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	nativeIconTarget := ""
+	if runtime.GOOS == "darwin" {
+		for _, cand := range []string{"/System/Applications/Calculator.app", "/System/Applications/TextEdit.app", "/Applications/Safari.app"} {
+			if _, statErr := os.Stat(cand); statErr == nil {
+				nativeIconTarget = cand
+				break
+			}
+		}
+	} else {
+		var err error
+		nativeIconTarget, err = os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	iconQueryPaths := []string{tmpFile, filepath.Join(tmpDir, "missing.exe")}
+	if nativeIconTarget != "" {
+		iconQueryPaths = append([]string{nativeIconTarget}, iconQueryPaths...)
 	}
 	resIcons := must(t, s, false, "quick.fileIcons", map[string]any{
-		"paths": []string{exePath, tmpFile, filepath.Join(tmpDir, "missing.exe")},
+		"paths": iconQueryPaths,
 	}).(map[string]any)
 	iconsMap := resIcons["icons"].(map[string]string)
 	if _, skippedDoc := iconsMap[tmpFile]; skippedDoc {
@@ -353,8 +369,10 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	if _, hasMissing := iconsMap[filepath.Join(tmpDir, "missing.exe")]; hasMissing {
 		t.Fatalf("expected nonexistent .exe to be omitted")
 	}
-	if dataURL := iconsMap[exePath]; !strings.HasPrefix(dataURL, "data:image/png;base64,") {
-		t.Fatalf("expected native PNG data URL for %s, got %q", exePath, dataURL)
+	if nativeIconTarget != "" {
+		if dataURL := iconsMap[nativeIconTarget]; !strings.HasPrefix(dataURL, "data:image/png;base64,") {
+			t.Fatalf("expected native PNG data URL for %s, got %q", nativeIconTarget, dataURL)
+		}
 	}
 
 	// File preview: Markdown with Mermaid block, standalone .mmd, image, and binary rejection.

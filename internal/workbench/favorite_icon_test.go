@@ -32,7 +32,7 @@ func TestFavoriteFaviconsBrowserDBAndRemoteFallback(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", fakeLocal)
 
 	// 1. 构造本机 Chrome Favicons SQLite 数据库，模拟内网站点图标缓存
-	chromeDefault := filepath.Join(fakeLocal, "Google", "Chrome", "User Data", "Default")
+	chromeDefault := testChromeProfileDir(fakeLocal, "Default")
 	if err := os.MkdirAll(chromeDefault, 0700); err != nil {
 		t.Fatal(err)
 	}

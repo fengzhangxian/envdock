@@ -19,7 +19,7 @@ func TestFavoriteOneWayIncrementalSyncAndDedup(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", fakeLocal)
 
 	// 1. 构造 Chrome 书签 + Chrome Infinity 扩展数据（含重叠 URL：github.com 和 codeup.aliyun.com）
-	chromeDefault := filepath.Join(fakeLocal, "Google", "Chrome", "User Data", "Default")
+	chromeDefault := testChromeProfileDir(fakeLocal, "Default")
 	leveldbDir := filepath.Join(chromeDefault, "Local Storage", "leveldb")
 	if err := os.MkdirAll(leveldbDir, 0700); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestFavoriteMultiBrowserAndRealTimeFileWatchSync(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", fakeLocal)
 
 	// 1. Create Edge, Ego Lite (Citro Labs\ego lite\User Data\Profile 5), and an auto-discovered Chromium browser.
-	edgeDir := filepath.Join(fakeLocal, "Microsoft", "Edge", "User Data", "Default")
+	edgeDir := testEdgeProfileDir(fakeLocal, "Default")
 	egoDir := filepath.Join(fakeLocal, "Citro Labs", "ego lite", "User Data", "Profile 5")
 	customUserData := filepath.Join(fakeLocal, "CustomBrowser", "User Data")
 	customDir := filepath.Join(customUserData, "Default")

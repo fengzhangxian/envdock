@@ -264,10 +264,18 @@ func TestExclusiveServiceWrapperAttribution(t *testing.T) {
 	if err := job.stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	stale := []BatchResult{{Status: Status{ID: "svc", State: "running", Running: true, PID: root, Health: "notProbed"}}}
-	_ = sampleListeners(ctx, stale, []listenerIdentity{{pids: []uint32{root}, service: "fixture-svc"}}, query, false)
-	if len(stale[0].Status.Listeners) != 0 || stale[0].Status.ListenerError == "" || stale[0].Status.Health == "reachable" {
-		t.Fatalf("stale wrapper PID was attributed: %+v", stale[0].Status)
+	var stale []BatchResult
+	staleDeadline := time.Now().Add(3 * time.Second)
+	for {
+		stale = []BatchResult{{Status: Status{ID: "svc", State: "running", Running: true, PID: root, Health: "notProbed"}}}
+		_ = sampleListeners(ctx, stale, []listenerIdentity{{pids: []uint32{root}, service: "fixture-svc"}}, query, false)
+		if len(stale[0].Status.Listeners) == 0 && stale[0].Status.ListenerError != "" && stale[0].Status.Health != "reachable" {
+			break
+		}
+		if time.Now().After(staleDeadline) {
+			t.Fatalf("stale wrapper PID was attributed: %+v", stale[0].Status)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

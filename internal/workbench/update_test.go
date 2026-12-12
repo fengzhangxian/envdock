@@ -63,6 +63,9 @@ func TestUpdateCheckDownloadVerifyAndInstallFlow(t *testing.T) {
 	sum := sha256.Sum256(payloadBytes)
 	expectedSHA := hex.EncodeToString(sum[:])
 	assetName := fmt.Sprintf("EnvDock-v0.5.0-windows-%s-setup.exe", runtime.GOARCH)
+	if runtime.GOOS == "darwin" {
+		assetName = fmt.Sprintf("EnvDock-v0.5.0-darwin-%s.zip", runtime.GOARCH)
+	}
 
 	var srv *httptest.Server
 	var serveCorrupt bool

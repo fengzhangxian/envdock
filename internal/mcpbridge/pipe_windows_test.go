@@ -317,7 +317,11 @@ func TestLocalPipeSecurityAndCapacity(t *testing.T) {
 		t.Fatalf("wrong pipe owner: %v, %v", owner, err)
 	}
 	acl := sd.String()
-	if !strings.Contains(acl, "D:P(") || strings.Count(acl, "(") != 1 || !strings.Contains(acl, ";;;"+sid.String()+")") {
+	// Windows SDDL abbreviates the built-in Administrator SID (...-500) as "LA"
+	// (e.g. GitHub Actions windows-latest runner), which already matched owner.Equals(sid) above.
+	hasOwnerACE := strings.Contains(acl, ";;;"+sid.String()+")") ||
+		(strings.HasSuffix(sid.String(), "-500") && strings.Contains(acl, ";;;LA)"))
+	if !strings.Contains(acl, "D:P(") || strings.Count(acl, "(") != 1 || !hasOwnerACE {
 		t.Fatalf("pipe DACL is not user-only: %s", acl)
 	}
 }

@@ -2,6 +2,8 @@ package winsys
 
 import (
 	"context"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -253,6 +255,9 @@ func TestScoreEnglishFuzzyAndQueryBuilder(t *testing.T) {
 }
 
 func TestEverythingLiveEnglishFuzzyQueryIfRunning(t *testing.T) {
+	if runtime.GOOS != "windows" || os.Getenv("CI") != "" {
+		t.Skip("live Everything query relies on local developer Windows index")
+	}
 	st := DetectEverything("")
 	if !st.Available {
 		t.Skip("Everything not running on test machine")
