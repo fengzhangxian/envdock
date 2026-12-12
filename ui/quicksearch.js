@@ -192,6 +192,10 @@ function resetQuickUI() {
   dragCandidate = null;
   clearTimeout(state.focusTimer);
   state.focusTimer = null;
+  if (state.focusRaf) {
+    cancelAnimationFrame(state.focusRaf);
+    state.focusRaf = 0;
+  }
   clearTimeout(state.resizeTimer);
   state.resizeTimer = null;
   clearTimeout(state.toastTimer);
@@ -3218,6 +3222,40 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+function focusSearchInput(moveCaretToEnd = false) {
+  if (state.mode === 'dialog-dock' || state.actionTarget) return;
+  try { window.focus(); } catch {}
+  const wasFocused = document.activeElement === input;
+  if (!wasFocused) {
+    input.focus({ preventScroll: true });
+  }
+  if (moveCaretToEnd || !wasFocused) {
+    const len = input.value.length;
+    try { input.setSelectionRange(len, len); } catch {}
+  }
+}
+
+function scheduleInputFocus(moveCaretToEnd = false) {
+  focusSearchInput(moveCaretToEnd);
+  if (state.focusRaf) cancelAnimationFrame(state.focusRaf);
+  state.focusRaf = requestAnimationFrame(() => {
+    state.focusRaf = 0;
+    focusSearchInput(false);
+  });
+  clearTimeout(state.focusTimer);
+  state.focusTimer = setTimeout(() => {
+    state.focusTimer = null;
+    focusSearchInput(false);
+  }, 55);
+}
+
+window.addEventListener('focus', () => {
+  if (state.mode === 'dialog-dock' || state.actionTarget) return;
+  if (document.activeElement !== input) {
+    focusSearchInput(false);
+  }
+});
+
 window.addEventListener('envdock:quick-open', (event) => {
   const detail = event.detail || {};
   if (typeof detail.gen === 'number' && detail.gen > 0) {
@@ -3239,9 +3277,7 @@ window.addEventListener('envdock:quick-open', (event) => {
     input.value = state.query;
     state.lastW = EXPLORER_FILTER_WIDTH;
     updatePlaceholderForMode();
-    input.focus();
-    const len = input.value.length;
-    input.setSelectionRange(len, len);
+    scheduleInputFocus(true);
     void loadExplorerContext(state.explorerHwnd, state.explorerDir);
     if (!state.editors.length && !state.items.length) {
       void refreshSnapshot({ skipMiddlewareProbe: true });
@@ -3278,7 +3314,7 @@ window.addEventListener('envdock:quick-open', (event) => {
     state.lastW = QUICK_SWITCH_WIDTH;
     state.lastH = 360;
     updatePlaceholderForMode();
-    input.focus();
+    scheduleInputFocus(true);
     void loadQuickSwitchContext(Number(detail.activeDialog?.hwnd) || 0);
     if (!state.editors.length && !state.items.length) {
       void refreshSnapshot({ skipMiddlewareProbe: true });
@@ -3286,12 +3322,7 @@ window.addEventListener('envdock:quick-open', (event) => {
     return;
   }
   updatePlaceholderForMode();
-  state.focusTimer = setTimeout(() => {
-    state.focusTimer = null;
-    input.focus();
-    const len = input.value.length;
-    input.setSelectionRange(len, len);
-  }, 10);
+  scheduleInputFocus(true);
   void refreshSnapshot();
 });
 

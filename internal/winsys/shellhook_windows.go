@@ -56,12 +56,19 @@ type ShellEvent struct {
 }
 
 var (
-	procSetWinEventHook    = user32DLL.NewProc("SetWinEventHook")
-	procUnhookWinEvent     = user32DLL.NewProc("UnhookWinEvent")
-	procSetWindowsHookExW  = user32DLL.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHook  = user32DLL.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx     = user32DLL.NewProc("CallNextHookEx")
-	procGetMessageW        = user32DLL.NewProc("GetMessageW")
+	procSetWinEventHook   = user32DLL.NewProc("SetWinEventHook")
+	procUnhookWinEvent    = user32DLL.NewProc("UnhookWinEvent")
+	procSetWindowsHookExW = user32DLL.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHook = user32DLL.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx    = user32DLL.NewProc("CallNextHookEx")
+	procGetMessageW       = user32DLL.NewProc("GetMessageW")
+	procAttachThreadInput = user32DLL.NewProc("AttachThreadInput")
+	procBringWindowToTop  = user32DLL.NewProc("BringWindowToTop")
+	procSetActiveWindow   = user32DLL.NewProc("SetActiveWindow")
+	procSetFocus          = user32DLL.NewProc("SetFocus")
+	procIsIconic          = user32DLL.NewProc("IsIconic")
+	procShowWindowWin     = user32DLL.NewProc("ShowWindow")
+	procSendInput         = user32DLL.NewProc("SendInput")
 )
 
 const (
@@ -872,4 +879,98 @@ func printableSearchRune(vk uint32) (rune, bool) {
 // GetWindowBounds returns the screen bounding box of hwnd.
 func GetWindowBounds(hwnd uintptr) (WindowRect, bool) {
 	return getWindowRectWin(hwnd)
+}
+
+type winKeybdInput struct {
+	typ     uint32
+	_       uint32
+	wVk     uint16
+	wScan   uint16
+	dwFlags uint32
+	time    uint32
+	extra   uintptr
+	_       [8]byte // union padding so sizeof(INPUT) == 40 on 64-bit Windows
+}
+
+// ForceForegroundWindow reliably activates hwnd and gives it Win32 keyboard
+// focus even when triggered from a background WH_KEYBOARD_LL hook (Double-Ctrl,
+// Ctrl+G, or Explorer type-to-search) where Windows' foreground-lock policy
+// silently refuses plain SetForegroundWindow.
+func ForceForegroundWindow(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		_, _, _ = procShowWindowWin.Call(hwnd, 9) // SW_RESTORE
+	}
+	if cur, _, _ := procGetForegroundWindow.Call(); cur == hwnd {
+		_, _, _ = procBringWindowToTop.Call(hwnd)
+		_, _, _ = procSetActiveWindow.Call(hwnd)
+		return true
+	}
+
+	// Attempt 1: direct SetForegroundWindow (fast path for WM_HOTKEY wakeups).
+	_, _, _ = procSetForegroundWin2.Call(hwnd)
+	if cur, _, _ := procGetForegroundWindow.Call(); cur == hwnd {
+		_, _, _ = procBringWindowToTop.Call(hwnd)
+		_, _, _ = procSetActiveWindow.Call(hwnd)
+		return true
+	}
+
+	// Attempt 2: AttachThreadInput to the current foreground window's thread so
+	// Windows transfers foreground activation cleanly from Chrome/VSCode/Explorer/etc.
+	curTID := uintptr(windows.GetCurrentThreadId())
+	fg, _, _ := procGetForegroundWindow.Call()
+	var fgPID uint32
+	var fgTID uintptr
+	if fg != 0 {
+		fgTID, _, _ = procGetWindowThreadPID.Call(fg, uintptr(unsafe.Pointer(&fgPID)))
+	}
+	var targetPID uint32
+	targetTID, _, _ := procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&targetPID)))
+
+	attachedFg := false
+	attachedTarget := false
+	if fgTID != 0 && fgTID != curTID {
+		if r, _, _ := procAttachThreadInput.Call(curTID, fgTID, 1); r != 0 {
+			attachedFg = true
+		}
+	}
+	if targetTID != 0 && targetTID != curTID && targetTID != fgTID {
+		if r, _, _ := procAttachThreadInput.Call(curTID, targetTID, 1); r != 0 {
+			attachedTarget = true
+		}
+	}
+
+	_, _, _ = procAllowSetForeground.Call(^uintptr(0)) // ASFW_ANY
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWin2.Call(hwnd)
+	_, _, _ = procSetActiveWindow.Call(hwnd)
+	_, _, _ = procSetFocus.Call(hwnd)
+
+	if attachedTarget {
+		_, _, _ = procAttachThreadInput.Call(curTID, targetTID, 0)
+	}
+	if attachedFg {
+		_, _, _ = procAttachThreadInput.Call(curTID, fgTID, 0)
+	}
+	if cur, _, _ := procGetForegroundWindow.Call(); cur == hwnd {
+		return true
+	}
+
+	// Attempt 3: last resort when foreground is Desktop/Taskbar/UWP and
+	// AttachThreadInput was declined — send a harmless standalone Alt key-up
+	// (never toggles menu bars) so Windows unlocks SetForegroundWindow.
+	const (
+		inputKeyboard  = 1
+		keyeventfKeyUp = 0x0002
+	)
+	inp := winKeybdInput{typ: inputKeyboard, wVk: vkMenu, dwFlags: keyeventfKeyUp}
+	_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWin2.Call(hwnd)
+	_, _, _ = procSetActiveWindow.Call(hwnd)
+	_, _, _ = procSetFocus.Call(hwnd)
+	cur, _, _ := procGetForegroundWindow.Call()
+	return cur == hwnd
 }

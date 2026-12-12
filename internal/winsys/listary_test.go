@@ -2,6 +2,8 @@ package winsys
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -949,4 +951,74 @@ func TestDoubleCtrlDetector(t *testing.T) {
 			t.Fatal("expected double-ctrl across uint32 wraparound to fire")
 		}
 	})
+}
+
+func TestForceForegroundWindow(t *testing.T) {
+	if sz := unsafe.Sizeof(winKeybdInput{}); sz != 40 {
+		t.Fatalf("sizeof(winKeybdInput) = %d, want 40", sz)
+	}
+	if ForceForegroundWindow(0) {
+		t.Fatal("ForceForegroundWindow(0) should return false")
+	}
+
+	origFg := ForegroundWindow()
+	defer func() {
+		if origFg != 0 {
+			_ = ForceForegroundWindow(origFg)
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		clsName, _ := windows.UTF16PtrFromString("STATIC")
+		title, _ := windows.UTF16PtrFromString("EnvDockFocusTestWindow")
+		hInst, _, _ := procGetModuleHandleW.Call(0)
+		const (
+			wsPopup         = 0x80000000
+			wsExTopmost     = 0x00000008
+			wsExToolWindow  = 0x00000080
+			swShowNoAct     = 4
+		)
+		hwnd, _, callErr := procCreateWindowExW.Call(
+			wsExTopmost|wsExToolWindow,
+			uintptr(unsafe.Pointer(clsName)),
+			uintptr(unsafe.Pointer(title)),
+			wsPopup,
+			20, 20, 120, 40,
+			0, 0, hInst, 0,
+		)
+		if hwnd == 0 {
+			done <- callErr
+			return
+		}
+		defer procDestroyWindow.Call(hwnd)
+
+		// Show without activating (reproduces foreground-locked visible topmost bar).
+		_, _, _ = procShowWindowWin.Call(hwnd, swShowNoAct)
+		var m winMsg
+		for {
+			r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, pmRemove)
+			if r == 0 {
+				break
+			}
+			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+		if !ForceForegroundWindow(hwnd) {
+			done <- errors.New("ForceForegroundWindow returned false")
+			return
+		}
+		if cur := ForegroundWindow(); cur != hwnd {
+			done <- fmt.Errorf("ForegroundWindow = 0x%x, want 0x%x", cur, hwnd)
+			return
+		}
+		done <- nil
+	}()
+
+	if err := <-done; err != nil {
+		t.Fatalf("ForceForegroundWindow live check failed: %v", err)
+	}
 }

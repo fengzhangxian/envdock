@@ -212,6 +212,38 @@ func (s *Services) toggleQuickSearchOnMain() {
 	s.showQuickSearchOnMain()
 }
 
+func (s *Services) activateQuickWindowOnMain(win *mygo.Window, sessionGen uint64, dialogMode bool) {
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	win.Show()
+	winsys.ForceForegroundWindow(win.NativeHandle())
+	win.Focus()
+	// Confirm foreground + WebView2 MoveFocus once after SW_SHOW/DWM settle so
+	// waking from WH_KEYBOARD_LL (Double-Ctrl / Explorer / Ctrl+G) always leaves
+	// the search input ready for immediate typing without clicking.
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		mygo.RunOnMain(func() {
+			if s.quickSessionGen.Load() != sessionGen || s.quickHiding.Load() {
+				return
+			}
+			if !dialogMode && s.dialogDockedActive.Load() {
+				return
+			}
+			cur := s.quickWindow.Load()
+			if cur == nil || cur.IsDestroyed() || !cur.IsVisible() {
+				return
+			}
+			hwnd := cur.NativeHandle()
+			if winsys.ForegroundWindow() != hwnd {
+				winsys.ForceForegroundWindow(hwnd)
+			}
+			cur.Focus()
+		})
+	}()
+}
+
 func (s *Services) showQuickSearchOnMain() {
 	win := s.quickWindow.Load()
 	if win == nil || win.IsDestroyed() {
@@ -245,8 +277,7 @@ func (s *Services) showQuickSearchOnMain() {
 	win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: h})
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
-	win.Show()
-	win.Focus()
+	s.activateQuickWindowOnMain(win, sessionGen, false)
 	cornerRadius := int(win.CornerRadius())
 	detailBytes, _ := json.Marshal(struct {
 		Gen          uint64                 `json:"gen"`
@@ -422,8 +453,7 @@ func (s *Services) showExplorerFilterOnMain(explorerHWND uintptr, dir string, rc
 	win.SetBounds(bounds)
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
-	win.Show()
-	win.Focus()
+	s.activateQuickWindowOnMain(win, sessionGen, false)
 
 	detailBytes, _ := json.Marshal(struct {
 		Gen          uint64 `json:"gen"`
@@ -467,8 +497,7 @@ func (s *Services) showQuickSwitchOnMain(dlg winsys.FileDialogInfo) {
 	win.SetBounds(bounds)
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
-	win.Show()
-	win.Focus()
+	s.activateQuickWindowOnMain(win, sessionGen, true)
 
 	detailBytes, _ := json.Marshal(struct {
 		Gen          uint64                `json:"gen"`
@@ -878,8 +907,7 @@ func (s *Services) EndQuickDrag(dropped bool) {
 		if !s.quickHiding.Load() {
 			s.quickShownAt.Store(time.Now().UnixMilli())
 			win.SetOpacity(1)
-			win.Show()
-			win.Focus()
+			s.activateQuickWindowOnMain(win, s.quickSessionGen.Load(), s.dialogDockedActive.Load())
 		}
 	})
 }

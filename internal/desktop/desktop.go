@@ -201,6 +201,7 @@ func showWindow(win *mygo.Window) {
 		win.Restore()
 	}
 	win.Show()
+	winsys.ForceForegroundWindow(win.NativeHandle())
 	win.Focus()
 }
 
