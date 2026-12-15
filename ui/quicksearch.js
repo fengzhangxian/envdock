@@ -29,7 +29,7 @@ const FILE_SEARCH_DEBOUNCE_MS = 35;
 const SENSITIVE_ENV_RE = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|ACCESS_KEY|API_KEY)(?:$|_)/i;
 
 const COMPACT_WIDTH = 700;
-const EXPLORER_FILTER_WIDTH = 520;
+const EXPLORER_FILTER_WIDTH = 540;
 const QUICK_SWITCH_WIDTH = 620;
 const DETAIL_WIDTH = 960;
 const COMPACT_HEIGHT = 68;
@@ -169,6 +169,7 @@ const state = {
   pendingResize: null,
   lastW: COMPACT_WIDTH,
   lastH: COMPACT_HEIGHT,
+  maxExpandedHeight: MAX_EXPANDED_HEIGHT,
   resizeTimer: null,
   toastTimer: null,
 };
@@ -221,7 +222,7 @@ function clearSecretsInMemory() {
 function resetQuickUI() {
   closeMermaidModal(false);
   closeContextMenu(false);
-  dragCandidate = null;
+  clearDragCandidate();
   state.showRecentOnEmpty = false;
   state.filePreviewSeq++;
   if (state.filePreviewCache.size > 20) state.filePreviewCache.clear();
@@ -285,6 +286,7 @@ function resetQuickUI() {
   clearSecretsInMemory();
   state.lastW = COMPACT_WIDTH;
   state.lastH = COMPACT_HEIGHT;
+  state.maxExpandedHeight = MAX_EXPANDED_HEIGHT;
   input.value = '';
   input.placeholder = DEFAULT_PLACEHOLDER;
   clearBtn.hidden = true;
@@ -472,6 +474,7 @@ function applyFileIconToIconBox(box, dataURL, fallbackKind = 'file') {
     className: 'item-favicon',
     src,
     alt: '',
+    draggable: false,
     decoding: 'async',
     onError: () => {
       box.classList.remove('has-icon');
@@ -536,6 +539,7 @@ function applyAppIconToIconBox(box, dataURL) {
     className: 'item-favicon',
     src,
     alt: '',
+    draggable: false,
     decoding: 'async',
     onError: () => {
       box.classList.remove('has-icon');
@@ -601,6 +605,7 @@ function applyFaviconToIconBox(box, dataURL, fallbackGlyph, glowBox = null) {
     className: 'item-favicon',
     src,
     alt: '',
+    draggable: false,
     decoding: 'async',
     onError: () => {
       box.classList.remove('has-icon');
@@ -1155,7 +1160,7 @@ function buildActionsForItem(item) {
         sub: state.activeDialog.title || '打开/保存对话框',
         hint: 'Ctrl+G',
         run: () => call('quick.fileAction', { action: 'navigateDialog', path, targetHwnd: state.activeDialog.hwnd }),
-        hideAfter: true,
+        hideAfter: false,
       });
     }
     const isMac = state.platform === 'darwin';
@@ -1459,11 +1464,11 @@ function updatePlaceholderForMode() {
   if (state.actionTarget) {
     input.placeholder = '输入筛选动作（支持拼音，Enter 执行，← 返回）';
   } else if (state.mode === 'dialog-dock') {
-    input.placeholder = '搜索目录快速跳转…';
+    input.placeholder = '搜索目录或文件快速跳转…';
   } else if (state.mode === 'explorer-filter') {
     input.placeholder = state.explorerRecursive ? '在当前目录及子目录中搜索…' : '输入关键词或拼音筛选当前文件夹…';
   } else if (state.mode === 'quick-switch') {
-    input.placeholder = '选择资源管理器窗口 / 常用目录，或输入拼音搜任意目录…';
+    input.placeholder = '选择常用目录，或输入关键词/拼音搜任意目录与文件…';
   } else if (state.scopedFileDir) {
     input.placeholder = `在「${state.scopedFileDir}」中搜索文件…`;
   } else if (state.mode === 'launcher' && state.category !== 'all' && CATEGORY_PLACEHOLDERS[state.category]) {
@@ -1497,7 +1502,9 @@ async function loadExplorerContext(hwnd, dir) {
 async function loadQuickSwitchContext(dialogHwnd) {
   const seq = ++state.quickSwitchSeq;
   state.quickSwitchLoading = true;
-  render({ resetScroll: true, skipFileSchedule: true });
+  if (state.mode !== 'dialog-dock') {
+    render({ resetScroll: true, skipFileSchedule: true });
+  }
   try {
     const res = await call('quick.quickSwitchContext', { dialogHwnd });
     if (seq !== state.quickSwitchSeq) return;
@@ -1513,23 +1520,37 @@ async function loadQuickSwitchContext(dialogHwnd) {
   } catch (err) {
     if (seq !== state.quickSwitchSeq) return;
     state.quickSwitchLoading = false;
+    if (state.mode === 'dialog-dock') return;
     showToast(err?.message || '读取对话框上下文失败', true);
     render({ resetScroll: true, skipFileSchedule: true });
   }
 }
 
+function formatRelativeSubdir(fullDir, baseDir) {
+  const f = String(fullDir || '').replace(/[\\/]+$/, '');
+  const b = String(baseDir || '').replace(/[\\/]+$/, '');
+  if (!f || !b) return formatCompactPath(fullDir, 46);
+  const fl = f.toLowerCase();
+  const bl = b.toLowerCase();
+  if (fl === bl) return '当前目录';
+  if (fl.startsWith(bl + '\\') || fl.startsWith(bl + '/')) {
+    return `.\\${f.slice(b.length + 1)}`;
+  }
+  return formatCompactPath(fullDir, 46);
+}
+
 function computeExplorerFilterMatches() {
   const text = state.query.trim();
-  if (state.explorerRecursive && text) {
-    const cacheKey = `${state.explorerDir}|${text}`;
-    const items = state.fileQuery === cacheKey ? state.fileResults : [];
-    return sortFileEntriesByUsage(items.map((f, idx) => buildFileEntry(f, idx, text)), text);
-  }
   const entries = [];
+  const seenPaths = new Set();
+
+  // 1. Always match immediate children of the current folder first (0ms latency).
   for (let i = 0; i < state.explorerItems.length; i++) {
     const f = state.explorerItems[i];
     if (!text) {
       const entry = buildFileEntry(f, i, '');
+      entry.item.subtitle = f.isDir ? '当前目录 · 文件夹' : [formatFileSize(f.size), '当前目录'].filter(Boolean).join(' · ');
+      seenPaths.add(String(f.path || '').toLowerCase());
       entries.push({ ...entry, score: (f.isDir ? 40 : 20) + usageBoost(entry.item.key, '') - i * 0.01 });
       continue;
     }
@@ -1538,13 +1559,37 @@ function computeExplorerFilterMatches() {
     const hit = matchWithHighlights(f.name, text);
     if (!hit.matched) continue;
     const entry = buildFileEntry(f, i, '');
+    entry.item.subtitle = f.isDir ? '当前目录 · 文件夹' : [formatFileSize(f.size), '当前目录'].filter(Boolean).join(' · ');
+    seenPaths.add(String(f.path || '').toLowerCase());
     entries.push({
       item: entry.item,
-      score: hit.score + (f.isDir ? 8 : 0) + usageBoost(entry.item.key, text),
+      score: 120 + hit.score + (f.isDir ? 10 : 0) + usageBoost(entry.item.key, text),
       titleRanges: hit.ranges,
       subRanges: [],
     });
   }
+
+  // 2. When recursive mode is active (default Listary-style), seamlessly append
+  //    nested files & folders under the current path from Everything below direct hits.
+  if (state.explorerRecursive && text) {
+    const cacheKey = `${state.explorerDir}|${text}`;
+    const items = state.fileQuery === cacheKey ? state.fileResults : [];
+    for (let idx = 0; idx < items.length; idx++) {
+      const f = items[idx];
+      const low = String(f.path || '').toLowerCase();
+      if (!low || seenPaths.has(low)) continue;
+      seenPaths.add(low);
+      const entry = buildFileEntry(f, idx, text);
+      const rel = formatRelativeSubdir(f.dir, state.explorerDir);
+      const sizeText = f.isDir ? '文件夹' : formatFileSize(f.size);
+      entry.item.subtitle = [rel, sizeText].filter(Boolean).join(' · ');
+      entries.push({
+        ...entry,
+        score: entry.score + (f.isDir ? 8 : 0),
+      });
+    }
+  }
+
   if (text) {
     entries.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'zh-CN'));
   }
@@ -2194,6 +2239,15 @@ function draggableFilePath(item) {
 
 let dragCandidate = null;
 
+function releaseDragPointerCapture(cand) {
+  if (!cand || cand.pointerId == null) return;
+  try {
+    if (document.documentElement.hasPointerCapture?.(cand.pointerId)) {
+      document.documentElement.releasePointerCapture(cand.pointerId);
+    }
+  } catch {}
+}
+
 async function startNativeFileDrag(item, path) {
   if (!path || state.draggingFile) return;
   const batch = getBatchSelectedFileItems(item);
@@ -2209,27 +2263,35 @@ async function startNativeFileDrag(item, path) {
     showToast(err?.message || '拖出文件失败', true);
   } finally {
     state.draggingFile = false;
+    state.suppressClickUntil = Date.now() + 350;
   }
 }
 
 window.addEventListener('pointermove', (e) => {
   if (!dragCandidate || !dragCandidate.active || dragCandidate.started) return;
+  if (dragCandidate.pointerId != null && e.pointerId !== dragCandidate.pointerId) return;
   if ((e.buttons & 1) === 0) {
-    dragCandidate = null;
+    clearDragCandidate();
     return;
   }
   const dx = e.clientX - dragCandidate.startX;
   const dy = e.clientY - dragCandidate.startY;
-  if (Math.hypot(dx, dy) < 6) return;
+  if (Math.hypot(dx, dy) < 4) return;
   dragCandidate.started = true;
-  state.suppressClickUntil = Date.now() + 450;
-  const { item, path } = dragCandidate;
+  state.suppressClickUntil = Date.now() + 600;
+  const cand = dragCandidate;
   dragCandidate = null;
+  releaseDragPointerCapture(cand);
   e.preventDefault();
-  void startNativeFileDrag(item, path);
+  void startNativeFileDrag(cand.item, cand.path);
 });
 
-const clearDragCandidate = () => { dragCandidate = null; };
+function clearDragCandidate() {
+  if (dragCandidate) {
+    releaseDragPointerCapture(dragCandidate);
+    dragCandidate = null;
+  }
+}
 window.addEventListener('pointerup', clearDragCandidate);
 window.addEventListener('pointercancel', clearDragCandidate);
 window.addEventListener('blur', clearDragCandidate);
@@ -2240,7 +2302,6 @@ async function triggerPrimaryAction(item) {
     recordUse(item.key);
     try {
       await call('quick.fileAction', { action: 'navigateDialog', path: item.data.path, targetHwnd: state.activeDialog.hwnd });
-      requestHide();
     } catch (err) {
       showToast(err?.message || '切换对话框目录失败', true);
     }
@@ -3136,15 +3197,20 @@ function measureChromeHeight() {
   return searchH + modeH + filterH + footerH + 4;
 }
 
+function currentMaxExpandedHeight() {
+  return Math.max(220, Math.min(MAX_EXPANDED_HEIGHT, Number(state.maxExpandedHeight) || MAX_EXPANDED_HEIGHT));
+}
+
 function estimateExpandedHeight(rowCount, withDetail) {
+  const capH = currentMaxExpandedHeight();
   const chromeH = measureChromeHeight();
-  const maxBodyH = Math.max(200, MAX_EXPANDED_HEIGHT - chromeH);
+  const maxBodyH = Math.max(120, capH - chromeH);
   const listH = rowCount === 0
     ? 128
     : Math.min(maxBodyH, Math.max(96, rowCount * 62 + 20));
   const detailH = withDetail ? Math.min(maxBodyH, 420) : 0;
   const bodyH = Math.max(listH, detailH);
-  return Math.min(MAX_EXPANDED_HEIGHT, Math.max(220, chromeH + bodyH));
+  return Math.min(capH, Math.max(210, chromeH + bodyH));
 }
 
 function flushPendingResize() {
@@ -3193,7 +3259,9 @@ function applyWindowSize(targetW, targetH) {
 
 function scheduleWindowResize(immediate = false) {
   clearTimeout(state.resizeTimer);
+  if (state.mode === 'dialog-dock') return;
   const baseW = currentBaseWidth();
+  const capH = currentMaxExpandedHeight();
   // 首次由单行展开期间，不让中间状态把窗口缩回 68px；改为按当前详情宽度更新展开目标高度。
   if (dropdown.hidden && shouldShowDropdown()) {
     const withDetail = !detailPane.hidden;
@@ -3212,7 +3280,7 @@ function scheduleWindowResize(immediate = false) {
     if (expanded) {
       // 使用不随外层 flex/grid 拉伸的内层容器测量真实内容高度，保证列表变短时窗口平滑回缩
       const chromeH = measureChromeHeight();
-      const maxBodyH = Math.max(200, MAX_EXPANDED_HEIGHT - chromeH);
+      const maxBodyH = Math.max(120, capH - chromeH);
       const listH = Math.min(maxBodyH, Math.max(96, resultListInner.offsetHeight));
       const detailScroll = detailPaneInner.querySelector('.detail-scroll-body');
       const detailHead = detailPaneInner.querySelector('.detail-head');
@@ -3222,9 +3290,9 @@ function scheduleWindowResize(immediate = false) {
         : 0;
       const detailH = withDetail ? Math.min(maxBodyH, Math.max(320, detailNaturalH)) : 0;
       const bodyH = Math.max(listH, detailH);
-      targetH = Math.min(MAX_EXPANDED_HEIGHT, Math.max(210, chromeH + bodyH));
+      targetH = Math.min(capH, Math.max(210, chromeH + bodyH));
       if (state.ctxMenuOpen && state.ctxMenuMinHeight > targetH) {
-        targetH = Math.min(MAX_EXPANDED_HEIGHT, state.ctxMenuMinHeight);
+        targetH = Math.min(capH, state.ctxMenuMinHeight);
       }
     }
     return { targetW, targetH, expanded };
@@ -3350,7 +3418,19 @@ function buildResultRow(entry, idx) {
     onPointerDown: dragPath ? (e) => {
       if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.target?.closest?.('button')) return;
       e.preventDefault();
-      dragCandidate = { item, path: dragPath, startX: e.clientX, startY: e.clientY, active: true, started: false };
+      clearDragCandidate();
+      dragCandidate = {
+        item,
+        path: dragPath,
+        startX: e.clientX,
+        startY: e.clientY,
+        pointerId: e.pointerId,
+        active: true,
+        started: false,
+      };
+      try {
+        document.documentElement.setPointerCapture(e.pointerId);
+      } catch {}
     } : null,
     onDragStart: dragPath ? (e) => { e.preventDefault(); } : null,
     onClick: (e) => {
@@ -3714,6 +3794,7 @@ function renderFooterKeys(hasResults = true, hasOtherTabs = true, selectedItem =
     footerKeys.replaceChildren(
       keySpan(['Enter'], '打开'),
       keySpan(['Ctrl+Enter'], '定位'),
+      keySpan(['Tab'], state.explorerRecursive ? '仅当前目录' : '含子目录'),
       keySpan(['→'], '动作'),
       keySpan(['Esc'], '收起'),
     );
@@ -4384,7 +4465,6 @@ window.addEventListener('keydown', (e) => {
       const targetPath = state.actionTarget.data?.path || state.actionTarget.id;
       recordUse(state.actionTarget.key);
       void call('quick.fileAction', { action: 'navigateDialog', path: targetPath, targetHwnd: state.activeDialog.hwnd })
-        .then(() => requestHide())
         .catch((err) => showToast(err?.message || '对话框跳转失败', true));
       return;
     }
@@ -4429,6 +4509,9 @@ window.addEventListener('keydown', (e) => {
       state.category = 'all';
       render({ resetScroll: true, skipFileSchedule: true });
       input.focus();
+    } else if (state.mode === 'quick-switch' && state.activeDialog?.hwnd) {
+      const gen = state.sessionGen;
+      void call('quick.collapseDialogDock', { gen }).catch(() => requestHide());
     } else {
       requestHide();
     }
@@ -4483,7 +4566,6 @@ window.addEventListener('keydown', (e) => {
       e.preventDefault();
       recordUse(cur.key);
       void call('quick.fileAction', { action: 'navigateDialog', path: cur.data.path, targetHwnd: state.activeDialog.hwnd })
-        .then(() => requestHide())
         .catch((err) => showToast(err?.message || '对话框跳转失败', true));
       return;
     }
@@ -4632,13 +4714,17 @@ window.addEventListener('envdock:quick-open', (event) => {
     state.explorerHwnd = Number(detail.explorerHwnd) || 0;
     state.explorerDir = detail.dir || '';
     state.explorerDirName = (state.explorerDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop()) || state.explorerDir;
+    state.explorerRecursive = true;
     state.query = detail.initialChar || '';
     input.value = state.query;
+    if (typeof detail.maxHeight === 'number' && detail.maxHeight >= 220) {
+      state.maxExpandedHeight = detail.maxHeight;
+    }
     state.lastW = EXPLORER_FILTER_WIDTH;
     updatePlaceholderForMode();
     scheduleInputFocus(true);
     void loadExplorerContext(state.explorerHwnd, state.explorerDir);
-    if (!state.editors.length && !state.items.length) {
+    if (!state.everythingStatus?.available || (!state.editors.length && !state.items.length)) {
       void refreshSnapshot({ skipMiddlewareProbe: true });
     }
     return;
@@ -4649,6 +4735,7 @@ window.addEventListener('envdock:quick-open', (event) => {
     dropdown.hidden = true;
     state.lastW = window.innerWidth || 520;
     state.lastH = 46;
+    try { input.blur(); } catch {}
     updatePlaceholderForMode();
     renderDockChips();
     if (state.autoSyncedDir) {
@@ -4662,7 +4749,7 @@ window.addEventListener('envdock:quick-open', (event) => {
       }, 2600);
     }
     void loadQuickSwitchContext(Number(detail.activeDialog?.hwnd) || 0);
-    if (!state.editors.length && !state.items.length) {
+    if (!state.everythingStatus?.available || (!state.editors.length && !state.items.length)) {
       void refreshSnapshot({ skipMiddlewareProbe: true });
     }
     return;
@@ -4670,12 +4757,15 @@ window.addEventListener('envdock:quick-open', (event) => {
   if (state.mode === 'quick-switch') {
     card.classList.remove('is-dialog-dock');
     dockChips.hidden = true;
+    if (typeof detail.maxHeight === 'number' && detail.maxHeight >= 220) {
+      state.maxExpandedHeight = detail.maxHeight;
+    }
     state.lastW = QUICK_SWITCH_WIDTH;
-    state.lastH = 360;
+    state.lastH = Math.min(360, currentMaxExpandedHeight());
     updatePlaceholderForMode();
     scheduleInputFocus(true);
     void loadQuickSwitchContext(Number(detail.activeDialog?.hwnd) || 0);
-    if (!state.editors.length && !state.items.length) {
+    if (!state.everythingStatus?.available || (!state.editors.length && !state.items.length)) {
       void refreshSnapshot({ skipMiddlewareProbe: true });
     }
     return;
@@ -5471,24 +5561,59 @@ window.addEventListener('resize', () => {
 
 function expandDialogDockToQuickSwitch(initialText = '') {
   if (state.mode !== 'dialog-dock') return;
+  const gen = state.sessionGen;
   state.mode = 'quick-switch';
   state.autoSyncedDir = '';
   card.classList.remove('is-dialog-dock');
   dockChips.hidden = true;
   dockChips.replaceChildren();
   state.query = initialText;
-  input.value = initialText;
+  if (input.value !== initialText) {
+    input.value = initialText;
+  }
   state.selectedIndex = 0;
   updatePlaceholderForMode();
-  render({ resetScroll: true });
-  scheduleWindowResize(true);
-  input.focus();
+  const estCount = Math.max(state.quickSwitchFolders.length + state.quickSwitchPriorityDirs.length, 2);
+  const estH = Math.min(380, estimateExpandedHeight(estCount, false));
+  state.expandSeq++;
+  state.lastW = QUICK_SWITCH_WIDTH;
+  state.lastH = estH;
+  void call('quick.expandDialogDock', { width: QUICK_SWITCH_WIDTH, height: estH, gen })
+    .then((res) => {
+      if (state.sessionGen !== gen || state.mode !== 'quick-switch') return;
+      if (typeof res?.maxHeight === 'number' && res.maxHeight >= 220) {
+        state.maxExpandedHeight = res.maxHeight;
+      }
+      state.lastW = QUICK_SWITCH_WIDTH;
+      state.lastH = Math.min(estH, currentMaxExpandedHeight());
+      dropdown.hidden = false;
+      render({ resetScroll: false });
+      requestAnimationFrame(() => {
+        if (state.sessionGen !== gen || state.mode !== 'quick-switch') return;
+        scheduleWindowResize(true);
+      });
+    })
+    .catch(() => {
+      if (state.sessionGen !== gen || state.mode !== 'quick-switch') return;
+      dropdown.hidden = false;
+      render({ resetScroll: false });
+    });
+  if (document.activeElement !== input) {
+    input.focus();
+  }
   const len = input.value.length;
-  input.setSelectionRange(len, len);
+  try { input.setSelectionRange(len, len); } catch {}
 }
 
 input.addEventListener('focus', () => {
   if (state.mode === 'dialog-dock') {
+    expandDialogDockToQuickSwitch(input.value || '');
+  }
+});
+
+$('search-bar')?.addEventListener('pointerdown', (e) => {
+  if (state.mode === 'dialog-dock' && e.button === 0 && e.target !== input) {
+    e.preventDefault();
     expandDialogDockToQuickSwitch(input.value || '');
   }
 });

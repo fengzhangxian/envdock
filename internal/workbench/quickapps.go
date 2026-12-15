@@ -972,7 +972,11 @@ func (s *Service) quickFileAction(ctx context.Context, raw json.RawMessage) (any
 			return nil, errors.New("当前没有活跃的打开/保存文件对话框")
 		}
 		s.platform.HideQuickSearch(0)
-		return done, winsys.NavigateFileDialog(hwnd, clean)
+		err := winsys.NavigateFileDialog(hwnd, clean)
+		if err == nil {
+			s.platform.RestoreDialogDockAfterNavigate(hwnd)
+		}
+		return done, err
 	default:
 		return nil, errors.New("不支持的文件动作")
 	}

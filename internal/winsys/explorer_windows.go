@@ -899,47 +899,51 @@ func NavigateFileDialog(dlgHwnd uintptr, targetPath string) error {
 		savedText = ""
 	}
 	addrBefore := getFileDialogAddressText(dlgHwnd)
+	curDir := extractExistingDirFromText(addrBefore)
 
-	_, _, _ = procSetForegroundWin2.Call(dlgHwnd)
+	ForceForegroundWindow(dlgHwnd)
 
-	// Append trailing backslash and notify EN_CHANGE / CBN_EDITCHANGE so Windows 11
-	// Common Item Dialog (DirectUI FloatNotifySink) commits the folder navigation
-	// instead of accepting the old Save As filename and closing the dialog.
-	navPath := folderPath
-	if !strings.HasSuffix(navPath, `\`) {
-		navPath += `\`
-	}
-	if err := setEditText(editHwnd, navPath); err != nil {
-		return err
-	}
-	if comboHwnd != 0 {
-		edID, _, _ := procGetDlgCtrlID.Call(editHwnd)
-		_, _ = sendMsgTimeout(comboHwnd, wmCommand, uintptr((enChange<<16)|(edID&0xFFFF)), editHwnd, 250)
-		if cbPar, _, _ := procGetParent.Call(comboHwnd); cbPar != 0 {
-			cbID, _, _ := procGetDlgCtrlID.Call(comboHwnd)
-			_, _ = sendMsgTimeout(cbPar, wmCommand, uintptr((cbnEditChange<<16)|(cbID&0xFFFF)), comboHwnd, 250)
+	alreadyInDir := curDir != "" && strings.EqualFold(filepath.Clean(curDir), filepath.Clean(folderPath))
+	if !alreadyInDir {
+		// Append trailing backslash and notify EN_CHANGE / CBN_EDITCHANGE so Windows 11
+		// Common Item Dialog (DirectUI FloatNotifySink) commits the folder navigation
+		// instead of accepting the old Save As filename and closing the dialog.
+		navPath := folderPath
+		if !strings.HasSuffix(navPath, `\`) {
+			navPath += `\`
 		}
-	}
-	okBtn, _, _ := procGetDlgItem.Call(dlgHwnd, idOK)
-	_, _, _ = procPostMessageW.Call(dlgHwnd, wmCommand, idOK, okBtn)
+		if err := setEditText(editHwnd, navPath); err != nil {
+			return err
+		}
+		if comboHwnd != 0 {
+			edID, _, _ := procGetDlgCtrlID.Call(editHwnd)
+			_, _ = sendMsgTimeout(comboHwnd, wmCommand, uintptr((enChange<<16)|(edID&0xFFFF)), editHwnd, 250)
+			if cbPar, _, _ := procGetParent.Call(comboHwnd); cbPar != 0 {
+				cbID, _, _ := procGetDlgCtrlID.Call(comboHwnd)
+				_, _ = sendMsgTimeout(cbPar, wmCommand, uintptr((cbnEditChange<<16)|(cbID&0xFFFF)), comboHwnd, 250)
+			}
+		}
+		okBtn, _, _ := procGetDlgItem.Call(dlgHwnd, idOK)
+		_, _, _ = procPostMessageW.Call(dlgHwnd, wmCommand, idOK, okBtn)
 
-	// Poll up to 450ms for the shell view address bar or edit box to reflect navigation.
-	wantBase := strings.ToLower(filepath.Base(folderPath))
-	time.Sleep(60 * time.Millisecond)
-	deadline := time.Now().Add(400 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if alive, _, _ := procIsWindow.Call(dlgHwnd); alive == 0 {
-			return nil
+		// Poll up to 450ms for the shell view address bar or edit box to reflect navigation.
+		wantBase := strings.ToLower(filepath.Base(folderPath))
+		time.Sleep(60 * time.Millisecond)
+		deadline := time.Now().Add(400 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if alive, _, _ := procIsWindow.Call(dlgHwnd); alive == 0 {
+				return nil
+			}
+			addrNow := getFileDialogAddressText(dlgHwnd)
+			if addrNow != "" && addrNow != addrBefore && (wantBase == "" || strings.Contains(strings.ToLower(addrNow), wantBase)) {
+				break
+			}
+			curEd := strings.TrimSpace(getEditText(editHwnd))
+			if curEd == "" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		addrNow := getFileDialogAddressText(dlgHwnd)
-		if addrNow != "" && addrNow != addrBefore && (wantBase == "" || strings.Contains(strings.ToLower(addrNow), wantBase)) {
-			break
-		}
-		curEd := strings.TrimSpace(getEditText(editHwnd))
-		if curEd == "" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
 
 	if alive, _, _ := procIsWindow.Call(dlgHwnd); alive == 0 {
@@ -967,6 +971,12 @@ func NavigateFileDialog(dlgHwnd uintptr, targetPath string) error {
 				_, _ = sendMsgTimeout(comboHwnd, wmCommand, uintptr((enChange<<16)|(edID&0xFFFF)), editHwnd, 250)
 			}
 			_, _ = sendMsgTimeout(editHwnd, emSetSel, 0, ^uintptr(0), 200)
+		}
+	} else if !alreadyInDir {
+		// Clear leftover folder path from the filename box if the dialog didn't clear it.
+		cur := strings.TrimSpace(getEditText(editHwnd))
+		if cur != "" && strings.EqualFold(filepath.Clean(cur), folderPath) {
+			_ = setEditText(editHwnd, "")
 		}
 	}
 	return nil

@@ -49,7 +49,6 @@ var (
 	procGlobalLock            = kernel32DLL.NewProc("GlobalLock")
 	procGlobalUnlock             = kernel32DLL.NewProc("GlobalUnlock")
 	procGlobalFree               = kernel32DLL.NewProc("GlobalFree")
-	procSetProcessWorkingSetSize = kernel32DLL.NewProc("SetProcessWorkingSetSize")
 )
 
 const (
@@ -80,6 +79,8 @@ const (
 	colorKeyNone               = uint32(0xFFFFFFFF)
 	tymedHGlobal               = uint32(1)
 	dvAspectContent            = uint32(1)
+	siigbfInCacheOnly          = uint32(0x00000100)
+	dragFastFlickMinDistSq     = int64(40 * 40)
 )
 
 var (
@@ -446,11 +447,13 @@ func attachShellDragImage(dataObj *iDataObject, filePath string) error {
 	const iconSize = 96
 	sizeArg := uintptr(uint32(iconSize)) | (uintptr(uint32(iconSize)) << 32)
 	var hbm uintptr
+	// Try the instant Shell thumbnail cache first; never block SHDoDragDrop on
+	// slow on-disk decoding of large images/videos/PDFs/cloud files.
 	r1, _, _ = syscall.SyscallN(
 		factory.vtbl.getImage,
 		uintptr(factoryPtr),
 		sizeArg,
-		uintptr(siigbfBiggerSizeOK),
+		uintptr(siigbfBiggerSizeOK|siigbfInCacheOnly),
 		uintptr(unsafe.Pointer(&hbm)),
 	)
 	if int32(r1) < 0 || hbm == 0 {
@@ -567,10 +570,12 @@ type iDropSourceVtbl struct {
 // essential when drag-broker initiates SHDoDragDrop after the WM_LBUTTONDOWN
 // originally occurred in EnvDock's WebView2 process.
 type goDropSource struct {
-	vtbl       *iDropSourceVtbl
-	refCount   int32
-	primaryVK  uint32
-	queryCount int32
+	vtbl         *iDropSourceVtbl
+	refCount     int32
+	primaryVK    uint32
+	primaryMK    uint32
+	queryCount   int32
+	releaseMoves int32
 }
 
 var (
@@ -675,12 +680,16 @@ func ensureDropSourceVtbl() *iDropSourceVtbl {
 					return uintptr(uint32(dragDropSCancel))
 				}
 				var vk uint32
+				var primaryMK uint32
 				var qc int32
-				if s := lookupDropSource(this); s != nil {
+				var s *goDropSource
+				if s = lookupDropSource(this); s != nil {
 					vk = s.primaryVK
+					primaryMK = s.primaryMK
 					qc = atomic.AddInt32(&s.queryCount, 1)
 				} else {
 					_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&vk)), this+unsafe.Offsetof(goDropSource{}.primaryVK), 4)
+					_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&primaryMK)), this+unsafe.Offsetof(goDropSource{}.primaryMK), 4)
 					_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&qc)), this+unsafe.Offsetof(goDropSource{}.queryCount), 4)
 					qc++
 					_, _, _ = procRtlMoveMemory.Call(this+unsafe.Offsetof(goDropSource{}.queryCount), uintptr(unsafe.Pointer(&qc)), 4)
@@ -688,11 +697,29 @@ func ensureDropSourceVtbl() *iDropSourceVtbl {
 				if vk == 0 {
 					vk = vkLButton
 				}
+				if primaryMK == 0 {
+					primaryMK = mkLButton
+				}
 				if !isKeyPhysicallyDown(vk) {
-					// On the very first callback, let OLE finish updating the
-					// drop target at the release coordinates before dropping.
+					// On initial entry, let OLE finish initializing and allow up to
+					// 2 final WM_MOUSEMOVE updates (carrying primaryMK) to run
+					// IDropTarget::DragEnter/DragOver at the release coordinates
+					// before WM_LBUTTONUP (primaryMK cleared) triggers Drop.
 					if qc <= 1 {
 						return 0
+					}
+					if uint32(grfKeyState)&primaryMK != 0 {
+						var rm int32
+						if s != nil {
+							rm = atomic.AddInt32(&s.releaseMoves, 1)
+						} else {
+							_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&rm)), this+unsafe.Offsetof(goDropSource{}.releaseMoves), 4)
+							rm++
+							_, _, _ = procRtlMoveMemory.Call(this+unsafe.Offsetof(goDropSource{}.releaseMoves), uintptr(unsafe.Pointer(&rm)), 4)
+						}
+						if rm <= 2 {
+							return 0
+						}
 					}
 					return uintptr(uint32(dragDropSDrop))
 				}
@@ -719,7 +746,7 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 	doneCh := make(chan struct{})
 	go func() {
 		defer close(doneCh)
-		ticker := time.NewTicker(8 * time.Millisecond)
+		ticker := time.NewTicker(6 * time.Millisecond)
 		defer ticker.Stop()
 
 		upMsg := uint32(wmLButtonUp)
@@ -746,13 +773,7 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 		upPosts := 0
 		var lastUpAt time.Time
 
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ticker.C:
-			}
-
+		step := func() {
 			var gti guiThreadInfo
 			gti.cbSize = uint32(unsafe.Sizeof(gti))
 			_, _, _ = procGetGUIThreadInfo.Call(uintptr(dragTID), uintptr(unsafe.Pointer(&gti)))
@@ -760,7 +781,7 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 			if target == 0 {
 				// Either SHDoDragDrop has not yet acquired capture, or OLE has
 				// already released capture to execute IDropTarget::Drop.
-				continue
+				return
 			}
 
 			var pt winPoint
@@ -776,7 +797,7 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 
 			if isKeyPhysicallyDown(vkEscape) {
 				_, _, _ = procPostMessageW.Call(target, uintptr(wmKeyDown), uintptr(vkEscape), 0)
-				continue
+				return
 			}
 
 			if isKeyPhysicallyDown(primaryVK) {
@@ -787,22 +808,34 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 					lastMods = mods
 					sentMove = true
 				}
-				continue
+				return
 			}
 
 			// Physical mouse button released: deliver final hover coordinates
-			// (if changed or not yet sent) followed by gated button-up retries.
+			// (if changed or not yet sent) followed by button-up retries until
+			// SHDoDragDrop exits (even if the target's DragEnter is slow).
 			if !sentMove || pt != lastPt || mods != lastMods {
 				postAt(target, wmMouseMove, uintptr(btnFlag|mods), pt)
 				lastPt = pt
 				lastMods = mods
 				sentMove = true
 			}
-			if upPosts == 0 || (upPosts < 6 && time.Since(lastUpAt) >= 40*time.Millisecond) {
+			if upPosts == 0 || (upPosts < 150 && time.Since(lastUpAt) >= 40*time.Millisecond) {
 				postAt(target, upMsg, uintptr(mods), pt)
 				upPosts++
 				lastUpAt = time.Now()
 			}
+		}
+
+		time.Sleep(1 * time.Millisecond)
+		step()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+			}
+			step()
 		}
 	}()
 	return func() {
@@ -811,9 +844,81 @@ func startDragInputPump(dragTID uint32, primaryVK uint32) func() {
 	}
 }
 
+// dragFilesOnOLEThread runs a native Windows Shell SHDoDragDrop session on the
+// caller's already-initialized OLE STA thread.
+func dragFilesOnOLEThread(cleanPaths []string, hasStartPt bool, startPt winPoint) (bool, error) {
+	dragTID := windows.GetCurrentThreadId()
+	primaryVK := primaryMouseButtonVK()
+	primaryMK := mkLButton
+	if primaryVK == vkRButton {
+		primaryMK = mkRButton
+	}
+	if !isKeyPhysicallyDown(primaryVK) {
+		// Allow a deliberate fast flick-drop where the user already dragged
+		// >=40px away onto another window and released during IPC handoff,
+		// while still aborting accidental in-place clicks/cancels.
+		if !hasStartPt {
+			return false, nil
+		}
+		var curPt winPoint
+		_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&curPt)))
+		dx := int64(curPt.x) - int64(startPt.x)
+		dy := int64(curPt.y) - int64(startPt.y)
+		if dx*dx+dy*dy < dragFastFlickMinDistSq {
+			return false, nil
+		}
+	}
+
+	dataObj, err := createShellFilesDataObject(cleanPaths)
+	if err != nil {
+		return false, err
+	}
+	defer comRelease(unsafe.Pointer(dataObj))
+
+	// Attach instant cached thumbnail or native shell icon + drop description.
+	_ = attachShellDragImage(dataObj, cleanPaths[0])
+
+	src := &goDropSource{
+		vtbl:      ensureDropSourceVtbl(),
+		refCount:  1,
+		primaryVK: primaryVK,
+		primaryMK: primaryMK,
+	}
+	var pinner runtime.Pinner
+	pinner.Pin(src.vtbl)
+	pinner.Pin(src)
+	defer pinner.Unpin()
+	unregister := registerDropSource(src)
+	defer unregister()
+
+	stopPump := startDragInputPump(dragTID, primaryVK)
+	defer stopPump()
+
+	var effect uint32
+	r1, _, _ := procSHDoDragDrop.Call(
+		0,
+		uintptr(unsafe.Pointer(dataObj)),
+		uintptr(unsafe.Pointer(src)),
+		uintptr(dropEffectCopy|dropEffectLink),
+		uintptr(unsafe.Pointer(&effect)),
+	)
+	runtime.KeepAlive(src)
+	hr := int32(r1)
+	if hr == dragDropSDrop {
+		// ole32!DoDragDrop returns DRAGDROP_S_DROP only after DragOver accepted
+		// the target and IDropTarget::Drop returned S_OK. Async targets (such as
+		// Chromium/Electron/WeChat) may leave *pdwEffect == 0 on S_OK.
+		return true, nil
+	}
+	if hr == dragDropSCancel || hr == 0 {
+		return false, nil
+	}
+	return false, formatHRESULT("SHDoDragDrop", hr)
+}
+
 // dragFilesInCurrentProcess runs a native Windows Shell SHDoDragDrop session for
 // one or more local files/folders on an OLE STA thread at Medium Integrity.
-func dragFilesInCurrentProcess(paths []string) (bool, error) {
+func dragFilesInCurrentProcess(paths []string, hasStartPt bool, startPt winPoint) (bool, error) {
 	cleanPaths, err := normalizeExistingLocalPaths(paths, 200)
 	if err != nil {
 		return false, err
@@ -827,7 +932,6 @@ func dragFilesInCurrentProcess(paths []string) (bool, error) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		dragTID := windows.GetCurrentThreadId()
 
 		r1, _, _ := procOleInitialize.Call(0)
 		hrOle := int32(r1)
@@ -839,56 +943,8 @@ func dragFilesInCurrentProcess(paths []string) (bool, error) {
 			defer procOleUninitialize.Call()
 		}
 
-		primaryVK := primaryMouseButtonVK()
-		if !isKeyPhysicallyDown(primaryVK) {
-			ch <- result{dropped: false, err: nil}
-			return
-		}
-
-		dataObj, err := createShellFilesDataObject(cleanPaths)
-		if err != nil {
-			ch <- result{err: err}
-			return
-		}
-		defer comRelease(unsafe.Pointer(dataObj))
-
-		// Attach native 96x96 file icon / image thumbnail and Shell drop-description badge.
-		_ = attachShellDragImage(dataObj, cleanPaths[0])
-
-		src := &goDropSource{
-			vtbl:      ensureDropSourceVtbl(),
-			refCount:  1,
-			primaryVK: primaryVK,
-		}
-		var pinner runtime.Pinner
-		pinner.Pin(src.vtbl)
-		pinner.Pin(src)
-		defer pinner.Unpin()
-		unregister := registerDropSource(src)
-		defer unregister()
-
-		stopPump := startDragInputPump(dragTID, primaryVK)
-		defer stopPump()
-
-		var effect uint32
-		r1, _, _ = procSHDoDragDrop.Call(
-			0,
-			uintptr(unsafe.Pointer(dataObj)),
-			uintptr(unsafe.Pointer(src)),
-			uintptr(dropEffectCopy|dropEffectLink),
-			uintptr(unsafe.Pointer(&effect)),
-		)
-		runtime.KeepAlive(src)
-		hr := int32(r1)
-		if hr == dragDropSDrop {
-			ch <- result{dropped: effect != 0}
-			return
-		}
-		if hr == dragDropSCancel || hr == 0 {
-			ch <- result{dropped: false}
-			return
-		}
-		ch <- result{err: formatHRESULT("SHDoDragDrop", hr)}
+		dropped, err := dragFilesOnOLEThread(cleanPaths, hasStartPt, startPt)
+		ch <- result{dropped: dropped, err: err}
 	}()
 	res := <-ch
 	return res.dropped, res.err
@@ -897,11 +953,14 @@ func dragFilesInCurrentProcess(paths []string) (bool, error) {
 // --- Medium-Integrity Drag Broker (bridges elevated EnvDock -> medium apps) ---
 
 type dragBrokerRequest struct {
-	Op    string   `json:"op,omitempty"` // "" or "drag", "contextMenu", "properties"
-	Path  string   `json:"path,omitempty"`
-	Paths []string `json:"paths,omitempty"`
-	X     int32    `json:"x,omitempty"`
-	Y     int32    `json:"y,omitempty"`
+	Op         string   `json:"op,omitempty"` // "" or "drag", "contextMenu", "properties"
+	Path       string   `json:"path,omitempty"`
+	Paths      []string `json:"paths,omitempty"`
+	X          int32    `json:"x,omitempty"`
+	Y          int32    `json:"y,omitempty"`
+	HasStartPt bool     `json:"hasStartPt,omitempty"`
+	StartX     int32    `json:"startX,omitempty"`
+	StartY     int32    `json:"startY,omitempty"`
 }
 
 type dragBrokerResponse struct {
@@ -924,7 +983,33 @@ type dragBrokerHost struct {
 	brokerPID      uint32
 }
 
-var defaultDragBroker dragBrokerHost
+var (
+	defaultDragBroker dragBrokerHost
+	dragStartMu       sync.Mutex
+	dragStartPt       winPoint
+	dragStartAt       time.Time
+)
+
+func recordDragStartCursor() {
+	var pt winPoint
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	dragStartMu.Lock()
+	dragStartPt = pt
+	dragStartAt = time.Now()
+	dragStartMu.Unlock()
+}
+
+func consumeDragStartCursor() (winPoint, bool) {
+	dragStartMu.Lock()
+	defer dragStartMu.Unlock()
+	if dragStartAt.IsZero() || time.Since(dragStartAt) > 3*time.Second {
+		dragStartAt = time.Time{}
+		return winPoint{}, false
+	}
+	pt := dragStartPt
+	dragStartAt = time.Time{}
+	return pt, true
+}
 
 func (b *dragBrokerHost) getCloseEvent() windows.Handle {
 	b.closeEventOnce.Do(func() {
@@ -936,12 +1021,26 @@ func (b *dragBrokerHost) getCloseEvent() windows.Handle {
 }
 
 // WarmDragBroker pre-starts the lightweight Medium-Integrity drag helper when
-// EnvDock runs elevated, so the very first file drag starts in <2ms.
+// EnvDock runs elevated, so the very first file drag starts in <5ms.
 func WarmDragBroker() {
 	if !IsElevated() {
 		return
 	}
-	_ = defaultDragBroker.ensureConnected()
+	backoffs := []time.Duration{0, 1500 * time.Millisecond, 4 * time.Second}
+	for _, d := range backoffs {
+		if defaultDragBroker.closed.Load() {
+			return
+		}
+		if d > 0 {
+			time.Sleep(d)
+			if defaultDragBroker.closed.Load() {
+				return
+			}
+		}
+		if err := defaultDragBroker.ensureConnected(); err == nil {
+			return
+		}
+	}
 }
 
 // CloseDragBroker closes the broker pipe so the helper process exits cleanly.
@@ -952,6 +1051,7 @@ func CloseDragBroker() {
 // PrepareFileDrag ensures the Medium-Integrity drag broker is connected and
 // grants it foreground activation rights BEFORE the quick search window hides.
 func PrepareFileDrag() error {
+	recordDragStartCursor()
 	if !IsElevated() {
 		return nil
 	}
@@ -970,10 +1070,11 @@ func StartFilesDrag(paths []string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	startPt, hasStartPt := consumeDragStartCursor()
 	if !IsElevated() {
-		return dragFilesInCurrentProcess(cleanPaths)
+		return dragFilesInCurrentProcess(cleanPaths, hasStartPt, startPt)
 	}
-	return defaultDragBroker.drag(cleanPaths)
+	return defaultDragBroker.drag(cleanPaths, hasStartPt, startPt)
 }
 
 func (b *dragBrokerHost) close() {
@@ -1179,8 +1280,14 @@ func (b *dragBrokerHost) prepareForeground() error {
 	return nil
 }
 
-func (b *dragBrokerHost) drag(paths []string) (bool, error) {
-	req := dragBrokerRequest{Op: "drag", Paths: paths}
+func (b *dragBrokerHost) drag(paths []string, hasStartPt bool, startPt winPoint) (bool, error) {
+	req := dragBrokerRequest{
+		Op:         "drag",
+		Paths:      paths,
+		HasStartPt: hasStartPt,
+		StartX:     startPt.x,
+		StartY:     startPt.y,
+	}
 	if len(paths) > 0 {
 		req.Path = paths[0]
 	}
@@ -1358,8 +1465,63 @@ func runDragBrokerLoop(pipeName string) error {
 		return err
 	}
 
+	// Keep a single persistent OLE STA worker thread pre-warmed so SHDoDragDrop
+	// starts in <5ms instead of paying OleInitialize + DLL page-in latency per drag.
+	type dragJob struct {
+		paths      []string
+		hasStartPt bool
+		startPt    winPoint
+		done       chan struct {
+			dropped bool
+			err     error
+		}
+	}
+	dragJobs := make(chan dragJob)
+	defer close(dragJobs)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		r1, _, _ := procOleInitialize.Call(0)
+		hrOle := int32(r1)
+		if hrOle >= 0 {
+			defer procOleUninitialize.Call()
+		}
+		// Warm DragDropHelper COM server once so the first drag has zero cold delay.
+		var helperPtr unsafe.Pointer
+		if r, _, _ := procCoCreateInstance.Call(
+			uintptr(unsafe.Pointer(&clsidDragDropHelper)),
+			0,
+			clsctxInprocServer,
+			uintptr(unsafe.Pointer(&iidIDragSourceHelp2)),
+			uintptr(unsafe.Pointer(&helperPtr)),
+		); int32(r) >= 0 && helperPtr != nil {
+			comRelease(helperPtr)
+		}
+		for job := range dragJobs {
+			if hrOle < 0 && hrOle != rpcEChangedMode {
+				job.done <- struct {
+					dropped bool
+					err     error
+				}{err: formatHRESULT("OleInitialize", hrOle)}
+				continue
+			}
+			cleanPaths, err := normalizeExistingLocalPaths(job.paths, 200)
+			if err != nil {
+				job.done <- struct {
+					dropped bool
+					err     error
+				}{err: err}
+				continue
+			}
+			dropped, err := dragFilesOnOLEThread(cleanPaths, job.hasStartPt, job.startPt)
+			job.done <- struct {
+				dropped bool
+				err     error
+			}{dropped: dropped, err: err}
+		}
+	}()
+
 	rd := bufio.NewReader(rw)
-	trimBrokerIdleMemory()
 	for {
 		line, err := rd.ReadBytes('\n')
 		if err != nil {
@@ -1383,7 +1545,18 @@ func runDragBrokerLoop(pipeName string) error {
 			if len(dragPaths) == 0 && req.Path != "" {
 				dragPaths = []string{req.Path}
 			}
-			dropped, opErr = dragFilesInCurrentProcess(dragPaths)
+			doneCh := make(chan struct {
+				dropped bool
+				err     error
+			}, 1)
+			dragJobs <- dragJob{
+				paths:      dragPaths,
+				hasStartPt: req.HasStartPt,
+				startPt:    winPoint{x: req.StartX, y: req.StartY},
+				done:       doneCh,
+			}
+			res := <-doneCh
+			dropped, opErr = res.dropped, res.err
 		}
 		respObj := dragBrokerResponse{Dropped: dropped}
 		if opErr != nil {
@@ -1393,15 +1566,7 @@ func runDragBrokerLoop(pipeName string) error {
 		if _, err := rw.Write(append(resp, '\n')); err != nil {
 			return nil
 		}
-		trimBrokerIdleMemory()
 	}
-}
-
-func trimBrokerIdleMemory() {
-	runtime.GC()
-	debug.FreeOSMemory()
-	hProc := windows.CurrentProcess()
-	_, _, _ = procSetProcessWorkingSetSize.Call(uintptr(hProc), ^uintptr(0), ^uintptr(0))
 }
 
 type overlappedPipeRW struct {

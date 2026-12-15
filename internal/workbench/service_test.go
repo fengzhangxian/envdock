@@ -147,6 +147,12 @@ func (p *fakePlatform) ResizeQuickSearch(w, h int, _, _ uint64) bool {
 	p.quickW, p.quickH = w, h
 	return true
 }
+func (p *fakePlatform) ExpandDialogDock(w, h int, _ uint64) (int, bool) {
+	p.quickW, p.quickH = w, h
+	return 620, true
+}
+func (p *fakePlatform) CollapseDialogDock(uint64) bool        { p.quickHidden = true; return true }
+func (p *fakePlatform) RestoreDialogDockAfterNavigate(uintptr) {}
 func (p *fakePlatform) OpenMainWindow(page, q, scope string)      { p.openedPage, p.openedQ, p.openedScope = page, q, scope }
 func (p *fakePlatform) NotifyQuickSearchSettingsChanged()         { p.settingsNotified++ }
 func (p *fakePlatform) NotifyUpdateAvailable(version string)      { p.updateNotifiedVersion = version }

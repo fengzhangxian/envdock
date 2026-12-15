@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -1060,5 +1061,75 @@ func TestForceForegroundWindow(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Fatalf("ForceForegroundWindow live check failed: %v", err)
+	}
+}
+
+func TestDropSourceAllowsFinalHoverMoveBeforeDrop(t *testing.T) {
+	// Verify QueryContinueDrag allows initial entry + final WM_MOUSEMOVE
+	// (with primaryMK set) to update IDropTarget at release coordinates before
+	// WM_LBUTTONUP (primaryMK cleared) triggers DRAGDROP_S_DROP.
+	src := &goDropSource{
+		vtbl:      ensureDropSourceVtbl(),
+		refCount:  1,
+		primaryVK: 0xFE, // unassigned virtual key (always physically UP)
+		primaryMK: mkLButton,
+	}
+	var pinner runtime.Pinner
+	pinner.Pin(src.vtbl)
+	pinner.Pin(src)
+	defer pinner.Unpin()
+	unregister := registerDropSource(src)
+	defer unregister()
+
+	callQ := func(esc uintptr, keyState uintptr) int32 {
+		r1, _, _ := syscall.SyscallN(src.vtbl.queryContinueDrag, uintptr(unsafe.Pointer(src)), esc, keyState)
+		return int32(r1)
+	}
+
+	// 1st call (entry): always S_OK so OLE initializes drop target.
+	if hr := callQ(0, 0); hr != 0 {
+		t.Fatalf("entry QueryContinueDrag = 0x%x, want S_OK", uint32(hr))
+	}
+	// 2nd call (final WM_MOUSEMOVE with MK_LBUTTON): S_OK so target gets DragEnter/DragOver.
+	if hr := callQ(0, uintptr(mkLButton)); hr != 0 {
+		t.Fatalf("final move QueryContinueDrag = 0x%x, want S_OK", uint32(hr))
+	}
+	// 3rd call (WM_LBUTTONUP with keyState=0): DRAGDROP_S_DROP.
+	if hr := callQ(0, 0); hr != dragDropSDrop {
+		t.Fatalf("button-up QueryContinueDrag = 0x%x, want DRAGDROP_S_DROP (0x%x)", uint32(hr), uint32(dragDropSDrop))
+	}
+	// Escape always cancels immediately.
+	if hr := callQ(1, uintptr(mkLButton)); hr != dragDropSCancel {
+		t.Fatalf("escape QueryContinueDrag = 0x%x, want DRAGDROP_S_CANCEL (0x%x)", uint32(hr), uint32(dragDropSCancel))
+	}
+}
+
+func TestPrintableSearchRuneForExplorer(t *testing.T) {
+	cases := []struct {
+		vk    uint32
+		shift bool
+		want  rune
+		ok    bool
+	}{
+		{'A', false, 'a', true},
+		{'A', true, 'A', true},
+		{'5', false, '5', true},
+		{'8', true, '*', true},
+		{vkNumpad0, false, '0', true},
+		{vkNumpad9, false, '9', true},
+		{vkDecimal, false, '.', true},
+		{vkMultiply, false, '*', true},
+		{vkOemPeriod, false, '.', true},
+		{vkOemMinus, false, '-', true},
+		{vkOemMinus, true, '_', true},
+		{vkEscape, false, 0, false},
+		{vkReturnKey, false, 0, false},
+		{0x20, false, 0, false}, // Space must not trigger
+	}
+	for _, tc := range cases {
+		got, ok := printableSearchRune(tc.vk, tc.shift)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("printableSearchRune(0x%x, shift=%v) = (%q, %v); want (%q, %v)", tc.vk, tc.shift, got, ok, tc.want, tc.ok)
+		}
 	}
 }

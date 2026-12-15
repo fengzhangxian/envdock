@@ -84,12 +84,25 @@ const (
 	wmQuit                    = 0x0012
 	llkhfInjected             = 0x00000010
 	vkMButton                 = 0x04
+	vkReturnKey               = 0x0D
 	vkMenu                    = 0x12 // Alt
 	vkLWin                    = 0x5B
 	vkRWin                    = 0x5C
+	vkNumpad0                 = 0x60
+	vkNumpad9                 = 0x69
+	vkMultiply                = 0x6A
+	vkAdd                     = 0x6B
+	vkSubtract                = 0x6D
+	vkDecimal                 = 0x6E
 	vkF2                      = 0x71
 	vkLControl                = 0xA2
 	vkRControl                = 0xA3
+	vkOemPlus                 = 0xBB
+	vkOemMinus                = 0xBD
+	vkOemPeriod               = 0xBE
+	vkOem3                    = 0xC0 // `~
+	vkOem4                    = 0xDB // [{
+	vkOem6                    = 0xDD // ]}
 	guiInMoveSize             = 0x00000002
 	guiInMenuMode             = 0x00000004
 	guiPopupMenuMode          = 0x00000010
@@ -226,8 +239,9 @@ const (
 )
 
 type virtualExplorerState struct {
-	hwnd  uintptr
-	title string
+	hwnd     uintptr
+	title    string
+	markedAt time.Time
 }
 
 type kbdLLHookStruct struct {
@@ -267,6 +281,7 @@ type ShellWatcher struct {
 	thirdPartyFocusEditable atomic.Bool
 	focusProbeRunning       atomic.Bool
 	virtualProbeRunning     atomic.Bool
+	lastThirdPartyProbeMs   atomic.Int64
 	virtualExplorer         atomic.Pointer[virtualExplorerState]
 
 	emitMu   sync.RWMutex
@@ -496,8 +511,9 @@ func (w *ShellWatcher) MarkExplorerVirtual(hwnd uintptr) {
 		return
 	}
 	w.virtualExplorer.Store(&virtualExplorerState{
-		hwnd:  hwnd,
-		title: windowText(hwnd),
+		hwnd:     hwnd,
+		title:    windowText(hwnd),
+		markedAt: time.Now(),
 	})
 }
 
@@ -561,17 +577,26 @@ func rootHWND(hwnd uintptr) uintptr {
 }
 
 func (w *ShellWatcher) scheduleThirdPartyFocusProbe(target uintptr) {
+	w.scheduleThirdPartyFocusProbeDelayed(target, 0)
+}
+
+func (w *ShellWatcher) scheduleThirdPartyFocusProbeDelayed(target uintptr, delay time.Duration) {
 	if !w.focusProbeRunning.CompareAndSwap(false, true) {
 		return
 	}
+	w.lastThirdPartyProbeMs.Store(time.Now().UnixMilli())
 	go func() {
 		defer w.focusProbeRunning.Store(false)
-		if w.stopped.Load() {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if w.stopped.Load() || w.fgHWND.Load() != target {
 			return
 		}
 		editable := IsThirdPartyFMFocusEditable(target)
 		if w.fgHWND.Load() == target {
 			w.thirdPartyFocusEditable.Store(editable)
+			w.lastThirdPartyProbeMs.Store(time.Now().UnixMilli())
 		}
 	}()
 }
@@ -787,30 +812,41 @@ func (w *ShellWatcher) handleLowLevelKey(wParam, lParam uintptr) bool {
 	if (kind != fgKindExplorer && kind != fgKindThirdPartyFM) || !expOn || curFg != w.fgHWND.Load() {
 		return false
 	}
-	// Proactively mark third-party file manager focus as editable when the user
-	// triggers Search (Ctrl+F), Address Bar (Ctrl+L), or Rename (F2) so rapid
-	// follow-up typing is never hijacked before EVENT_OBJECT_FOCUS fires.
+	// Proactively track editable focus in third-party file managers (e.g. Arke):
+	// Ctrl+F / Ctrl+L / F2 enter an input box, while Esc / Enter leave it.
 	if kind == fgKindThirdPartyFM {
 		if (ctrlDown && !altDown && !winDown && (kb.vkCode == 'F' || kb.vkCode == 'L')) || (!ctrlDown && !altDown && !winDown && kb.vkCode == vkF2) {
 			w.thirdPartyFocusEditable.Store(true)
 			return false
 		}
+		if !ctrlDown && !altDown && !winDown && (kb.vkCode == vkEscape || kb.vkCode == vkReturnKey) {
+			if w.thirdPartyFocusEditable.Load() {
+				w.thirdPartyFocusEditable.Store(false)
+				w.scheduleThirdPartyFocusProbeDelayed(curFg, 60*time.Millisecond)
+			}
+			return false
+		}
 		if w.thirdPartyFocusEditable.Load() {
+			if time.Now().UnixMilli()-w.lastThirdPartyProbeMs.Load() >= 400 {
+				w.scheduleThirdPartyFocusProbe(curFg)
+			}
 			return false
 		}
 	}
 	if v := w.virtualExplorer.Load(); v != nil && v.hwnd == curFg {
-		if windowText(curFg) == v.title {
+		if windowText(curFg) == v.title && time.Since(v.markedAt) < 2500*time.Millisecond {
 			return false
 		}
 		w.virtualExplorer.Store(nil)
 	}
 
-	// 2. Find-as-you-type inside File Explorer or supported third-party file managers: printable A-Z / 0-9 only.
-	if ctrlDown || altDown || winDown || isKeyPhysicallyDown(vkShift) {
+	// 2. Find-as-you-type inside File Explorer or supported third-party file managers:
+	// accept printable filename/search characters (letters, digits, numpad, ., -, _, *, etc.).
+	if ctrlDown || altDown || winDown {
 		return false
 	}
-	ch, ok := printableSearchRune(kb.vkCode)
+	shiftDown := isKeyPhysicallyDown(vkShift)
+	ch, ok := printableSearchRune(kb.vkCode, shiftDown)
 	if !ok {
 		return false
 	}
@@ -828,16 +864,7 @@ func (w *ShellWatcher) handleLowLevelKey(wParam, lParam uintptr) bool {
 		return false
 	}
 	if kind == fgKindExplorer {
-		// Never intercept while focus is in an Edit / rename box / address bar / search box / folder tree.
-		focusCls := windowClassName(gti.hwndFocus)
-		if focusCls != "DirectUIHWND" && focusCls != "SysListView32" {
-			return false
-		}
-		// Crucial on Win10/11 Explorer: the Search Box also hosts a DirectUIHWND
-		// inside SearchEditBoxWrapperClass. Only intercept the actual file list
-		// whose parent is SHELLDLL_DefView!
-		focusParent, _, _ := procGetParent.Call(gti.hwndFocus)
-		if windowClassName(focusParent) != "SHELLDLL_DefView" {
+		if !isExplorerFileListFocus(gti.hwndFocus) {
 			return false
 		}
 	} else {
@@ -851,16 +878,98 @@ func (w *ShellWatcher) handleLowLevelKey(wParam, lParam uintptr) bool {
 	return true
 }
 
-func printableSearchRune(vk uint32) (rune, bool) {
+func isExplorerFileListFocus(hwndFocus uintptr) bool {
+	if hwndFocus == 0 {
+		return false
+	}
+	focusCls := windowClassName(hwndFocus)
+	switch focusCls {
+	case "DirectUIHWND", "SysListView32":
+		// Crucial on Win10/11 Explorer: the Search Box also hosts a DirectUIHWND
+		// inside SearchEditBoxWrapperClass. Only accept file lists under SHELLDLL_DefView.
+		focusParent, _, _ := procGetParent.Call(hwndFocus)
+		return windowClassName(focusParent) == "SHELLDLL_DefView"
+	case "SHELLDLL_DefView", "DUIViewWndClassName", "ShellTabWindowClass", "CabinetWClass", "ExploreWClass":
+		// Right after opening a folder, switching Win11 tabs, or pressing Esc from
+		// the address bar, focus may rest on the shell view or tab container before
+		// an item is clicked. Never intercept editable/tree/XAML input controls.
+		return true
+	default:
+		return false
+	}
+}
+
+func printableSearchRune(vk uint32, shiftDown bool) (rune, bool) {
 	if vk >= 'A' && vk <= 'Z' {
+		if shiftDown {
+			return rune(vk), true
+		}
 		return rune(vk + ('a' - 'A')), true
 	}
 	if vk >= '0' && vk <= '9' {
-		// Ignore Shift+digit symbols like !@#$%
-		if isKeyPhysicallyDown(vkShift) {
+		if !shiftDown {
+			return rune(vk), true
+		}
+		switch vk {
+		case '2':
+			return '@', true
+		case '3':
+			return '#', true
+		case '4':
+			return '$', true
+		case '5':
+			return '%', true
+		case '8':
+			return '*', true
+		case '9':
+			return '(', true
+		case '0':
+			return ')', true
+		default:
 			return 0, false
 		}
-		return rune(vk), true
+	}
+	if vk >= vkNumpad0 && vk <= vkNumpad9 {
+		if shiftDown {
+			return 0, false
+		}
+		return rune('0' + (vk - vkNumpad0)), true
+	}
+	switch vk {
+	case vkDecimal:
+		return '.', true
+	case vkMultiply:
+		return '*', true
+	case vkAdd:
+		return '+', true
+	case vkSubtract:
+		return '-', true
+	case vkOemPeriod:
+		if !shiftDown {
+			return '.', true
+		}
+	case vkOemMinus:
+		if shiftDown {
+			return '_', true
+		}
+		return '-', true
+	case vkOemPlus:
+		if shiftDown {
+			return '+', true
+		}
+		return '=', true
+	case vkOem4:
+		if !shiftDown {
+			return '[', true
+		}
+	case vkOem6:
+		if !shiftDown {
+			return ']', true
+		}
+	case vkOem3:
+		if shiftDown {
+			return '~', true
+		}
 	}
 	return 0, false
 }

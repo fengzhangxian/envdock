@@ -479,4 +479,15 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	if stBoot, err := s.StartupSettings(context.Background()); err != nil || !stBoot.StartMinimized {
 		t.Fatalf("expected StartupSettings StartMinimized=true, got %+v err=%v", stBoot, err)
 	}
+
+	// Dialog-dock expand/collapse IPC endpoints and compact 46px resize acceptance.
+	must(t, s, false, "quick.resize", map[string]any{"width": 520, "height": 46, "seq": 1, "gen": 1})
+	expRes := must(t, s, false, "quick.expandDialogDock", map[string]any{"width": 620, "height": 360, "gen": 1}).(map[string]any)
+	if expRes["applied"] != true || expRes["maxHeight"] != 620 {
+		t.Fatalf("unexpected quick.expandDialogDock result: %+v", expRes)
+	}
+	colRes := must(t, s, false, "quick.collapseDialogDock", map[string]any{"gen": 1}).(map[string]any)
+	if colRes["collapsed"] != true {
+		t.Fatalf("unexpected quick.collapseDialogDock result: %+v", colRes)
+	}
 }

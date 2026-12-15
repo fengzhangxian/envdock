@@ -140,13 +140,18 @@ func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) er
 		if services.dialogDockedActive.Load() {
 			dlgHwnd := services.dialogDockedHWND.Load()
 			if dlgHwnd != 0 && winsys.ForegroundWindow() == dlgHwnd {
+				if !services.dialogExpanded.Load() {
+					return
+				}
 				if dlgInfo, ok := winsys.InspectFileDialog(dlgHwnd); ok {
 					services.showDialogDockOnMain(dlgInfo, "")
 					return
 				}
 			}
 			services.dialogDockedActive.Store(false)
+			services.dialogExpanded.Store(false)
 			services.dialogDockedHWND.Store(0)
+			services.quickAnchorActive = false
 		}
 		services.hideQuickSearchOnMain(win)
 	})
@@ -163,7 +168,9 @@ func (s *Services) hideQuickSearchOnMain(win *mygo.Window) {
 		return
 	}
 	s.dialogDockedActive.Store(false)
+	s.dialogExpanded.Store(false)
 	s.dialogDockedHWND.Store(0)
+	s.quickAnchorActive = false
 	s.explorerOpenMu.Lock()
 	s.explorerOpenHWND = 0
 	s.explorerOpenPending = false
@@ -205,7 +212,9 @@ func (s *Services) toggleQuickSearchOnMain() {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	if win.IsVisible() && !s.quickHiding.Load() {
+	// If only the passive bottom dialog-dock bar is showing (unexpanded), pressing
+	// the global Quick Search hotkey should open Quick Search rather than hiding the dock.
+	if win.IsVisible() && !s.quickHiding.Load() && !(s.dialogDockedActive.Load() && !s.dialogExpanded.Load()) {
 		s.hideQuickSearchOnMain(win)
 		return
 	}
@@ -250,7 +259,9 @@ func (s *Services) showQuickSearchOnMain() {
 		return
 	}
 	s.dialogDockedActive.Store(false)
+	s.dialogExpanded.Store(false)
 	s.dialogDockedHWND.Store(0)
+	s.quickAnchorActive = false
 	s.explorerOpenMu.Lock()
 	s.explorerOpenHWND = 0
 	s.explorerOpenPending = false
@@ -442,14 +453,20 @@ func (s *Services) showExplorerFilterOnMain(explorerHWND uintptr, dir string, rc
 	s.explorerPendingChars = ""
 	s.explorerOpenPending = false
 	s.dialogDockedActive.Store(false)
+	s.dialogExpanded.Store(false)
 	s.dialogDockedHWND.Store(0)
+	s.quickAnchorActive = false
 
 	sessionGen := s.quickSessionGen.Add(1)
 	s.quickHideGen.Add(1)
 	s.quickHiding.Store(false)
 	s.quickResizeSeq = 0
 
-	bounds := dockedPopupBounds(rc, hasRect, 520, quickDefaultHeight, true)
+	bounds, maxH := explorerFilterBounds(rc, hasRect, 540, quickDefaultHeight)
+	s.quickAnchorActive = true
+	s.quickAnchorX = bounds.X
+	s.quickAnchorY = bounds.Y
+	s.quickAnchorMaxH = maxH
 	win.SetBounds(bounds)
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
@@ -459,6 +476,7 @@ func (s *Services) showExplorerFilterOnMain(explorerHWND uintptr, dir string, rc
 		Gen          uint64 `json:"gen"`
 		CornerRadius int    `json:"cornerRadius"`
 		Mode         string `json:"mode"`
+		MaxHeight    int    `json:"maxHeight"`
 		ExplorerHWND uint64 `json:"explorerHwnd"`
 		Dir          string `json:"dir"`
 		InitialChar  string `json:"initialChar"`
@@ -466,6 +484,7 @@ func (s *Services) showExplorerFilterOnMain(explorerHWND uintptr, dir string, rc
 		Gen:          sessionGen,
 		CornerRadius: int(win.CornerRadius()),
 		Mode:         "explorer-filter",
+		MaxHeight:    maxH,
 		ExplorerHWND: uint64(explorerHWND),
 		Dir:          dir,
 		InitialChar:  initialChars,
@@ -481,6 +500,7 @@ func (s *Services) showQuickSwitchOnMain(dlg winsys.FileDialogInfo) {
 		return
 	}
 	s.dialogDockedActive.Store(true)
+	s.dialogExpanded.Store(true)
 	s.dialogDockedHWND.Store(dlg.HWND)
 	s.explorerOpenMu.Lock()
 	s.explorerOpenHWND = 0
@@ -493,7 +513,11 @@ func (s *Services) showQuickSwitchOnMain(dlg winsys.FileDialogInfo) {
 	s.quickResizeSeq = 0
 
 	rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
-	bounds := dockedPopupBounds(rc, true, 620, 360, false)
+	bounds, maxH := dialogExpandedBounds(rc, 620, 360)
+	s.quickAnchorActive = true
+	s.quickAnchorX = bounds.X
+	s.quickAnchorY = bounds.Y
+	s.quickAnchorMaxH = maxH
 	win.SetBounds(bounds)
 	win.SetOpacity(1)
 	s.quickShownAt.Store(time.Now().UnixMilli())
@@ -503,11 +527,13 @@ func (s *Services) showQuickSwitchOnMain(dlg winsys.FileDialogInfo) {
 		Gen          uint64                `json:"gen"`
 		CornerRadius int                   `json:"cornerRadius"`
 		Mode         string                `json:"mode"`
+		MaxHeight    int                   `json:"maxHeight"`
 		ActiveDialog winsys.FileDialogInfo `json:"activeDialog"`
 	}{
 		Gen:          sessionGen,
 		CornerRadius: int(win.CornerRadius()),
 		Mode:         "quick-switch",
+		MaxHeight:    maxH,
 		ActiveDialog: dlg,
 	})
 	script := fmt.Sprintf(`window.dispatchEvent(new CustomEvent('envdock:quick-open',{detail:%s}))`, string(detailBytes))
@@ -532,7 +558,9 @@ func (s *Services) showDialogDockOnMain(dlg winsys.FileDialogInfo, autoSyncedDir
 	s.explorerOpenMu.Unlock()
 
 	s.dialogDockedActive.Store(true)
+	s.dialogExpanded.Store(false)
 	s.dialogDockedHWND.Store(dlg.HWND)
+	s.quickAnchorActive = false
 	sessionGen := s.quickSessionGen.Add(1)
 	s.quickHideGen.Add(1)
 	s.quickHiding.Store(false)
@@ -549,12 +577,12 @@ func (s *Services) showDialogDockOnMain(dlg winsys.FileDialogInfo, autoSyncedDir
 	// Re-check dialog frame once after open animation/layout finishes so centering stays exact.
 	go func(target uintptr, expectedGen uint64) {
 		time.Sleep(140 * time.Millisecond)
-		if !s.dialogDockedActive.Load() || s.dialogDockedHWND.Load() != target || s.quickSessionGen.Load() != expectedGen {
+		if !s.dialogDockedActive.Load() || s.dialogExpanded.Load() || s.dialogDockedHWND.Load() != target || s.quickSessionGen.Load() != expectedGen {
 			return
 		}
 		if fresh, ok := winsys.InspectFileDialog(target); ok {
 			mygo.RunOnMain(func() {
-				if s.quickSessionGen.Load() == expectedGen {
+				if s.quickSessionGen.Load() == expectedGen && !s.dialogExpanded.Load() {
 					s.repositionDialogDockOnMain(fresh)
 				}
 			})
@@ -579,7 +607,7 @@ func (s *Services) showDialogDockOnMain(dlg winsys.FileDialogInfo, autoSyncedDir
 }
 
 func (s *Services) repositionDialogDockOnMain(dlg winsys.FileDialogInfo) {
-	if !s.dialogDockedActive.Load() || s.dialogDockedHWND.Load() != dlg.HWND {
+	if !s.dialogDockedActive.Load() || s.dialogExpanded.Load() || s.dialogDockedHWND.Load() != dlg.HWND {
 		return
 	}
 	win := s.quickWindow.Load()
@@ -588,15 +616,79 @@ func (s *Services) repositionDialogDockOnMain(dlg winsys.FileDialogInfo) {
 	}
 	cur := win.Bounds()
 	rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
-	h := cur.Height
-	if h < dialogDockHeight {
-		h = dialogDockHeight
-	}
-	bounds := dialogBottomDockBounds(rc, h)
+	bounds := dialogBottomDockBounds(rc, dialogDockHeight)
 	if bounds == cur {
 		return
 	}
 	win.SetBounds(bounds)
+}
+
+// dialogExpandedBounds computes a fixed, non-jumping anchor (X, Y) and maximum
+// vertical budget maxH for the expanded quick-switch panel attached to a file
+// dialog. When enough space exists below the dialog (>=340 logical px), the bar
+// stays at the exact same Y as dialog-dock (bottom+4) and grows strictly downward;
+// when the dialog sits near the bottom edge of the screen, the panel opens once
+// cleanly over the dialog with full room for maxH so typing never shifts X or Y.
+func dialogExpandedBounds(physRect winsys.WindowRect, desiredW, desiredH int) (mygo.Rectangle, int) {
+	wa := activeDisplayWorkArea()
+	var disp mygo.Display
+	var mon winsys.MonitorPhysInfo
+	hasMon := false
+	if m, ok := winsys.MonitorInfoForRect(physRect); ok {
+		mon = m
+		if d, matched := matchDisplayForMonitor(m); matched && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+			disp = d
+			wa = d.WorkArea
+			hasMon = true
+		}
+	}
+	w := min(desiredW, max(420, wa.Width-32))
+	maxAvailH := max(240, wa.Height-32)
+	maxH := min(620, maxAvailH)
+
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + max(24, min(wa.Height*15/100, wa.Height-16-maxH))
+	if hasMon {
+		scale := disp.ScaleFactor
+		if scale <= 0 {
+			scale = 1
+		}
+		left := disp.Bounds.X + int(math.Round(float64(physRect.Left-mon.MonitorRect.Left)/scale))
+		top := disp.Bounds.Y + int(math.Round(float64(physRect.Top-mon.MonitorRect.Top)/scale))
+		right := disp.Bounds.X + int(math.Round(float64(physRect.Right-mon.MonitorRect.Left)/scale))
+		bottom := disp.Bounds.Y + int(math.Round(float64(physRect.Bottom-mon.MonitorRect.Top)/scale))
+
+		x = (left+right)/2 - w/2
+		dockY := bottom + 4
+		spaceBelow := (wa.Y + wa.Height - 16) - dockY
+		if spaceBelow >= 340 {
+			y = dockY
+			maxH = min(620, spaceBelow)
+		} else {
+			maxH = min(540, maxAvailH)
+			y = top + 72
+			if y+maxH > wa.Y+wa.Height-16 {
+				y = wa.Y + wa.Height - 16 - maxH
+			}
+			if y < wa.Y+16 {
+				y = wa.Y + 16
+			}
+		}
+	}
+	if x < wa.X+16 {
+		x = wa.X + 16
+	}
+	if x+w > wa.X+wa.Width-16 {
+		x = wa.X + wa.Width - 16 - w
+	}
+	if y < wa.Y+16 {
+		y = wa.Y + 16
+	}
+	if y+maxH > wa.Y+wa.Height-16 {
+		maxH = max(200, (wa.Y+wa.Height-16)-y)
+	}
+	h := min(max(68, desiredH), maxH)
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, maxH
 }
 
 func dialogBottomDockBounds(physRect winsys.WindowRect, desiredH int) mygo.Rectangle {
@@ -699,6 +791,63 @@ func matchDisplayForMonitor(mon winsys.MonitorPhysInfo) (mygo.Display, bool) {
 	return mygo.Screen.PrimaryDisplay(), false
 }
 
+// explorerFilterBounds computes a fixed lower-right anchor inside the target
+// Explorer/file-manager window with guaranteed room for maxH so typing never
+// pushes the search bar upward or sideways.
+func explorerFilterBounds(physRect winsys.WindowRect, hasRect bool, desiredW, desiredH int) (mygo.Rectangle, int) {
+	wa := activeDisplayWorkArea()
+	var disp mygo.Display
+	var mon winsys.MonitorPhysInfo
+	hasMon := false
+	if hasRect {
+		if m, ok := winsys.MonitorInfoForRect(physRect); ok {
+			mon = m
+			if d, matched := matchDisplayForMonitor(m); matched && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+				disp = d
+				wa = d.WorkArea
+				hasMon = true
+			}
+		}
+	}
+	w := min(desiredW, max(420, wa.Width-32))
+	maxH := min(480, max(240, wa.Height-48))
+	x := wa.X + (wa.Width-w)/2
+	y := wa.Y + max(24, min(wa.Height*20/100, wa.Height-16-maxH))
+	if hasRect && hasMon {
+		scale := disp.ScaleFactor
+		if scale <= 0 {
+			scale = 1
+		}
+		top := disp.Bounds.Y + int(math.Round(float64(physRect.Top-mon.MonitorRect.Top)/scale))
+		right := disp.Bounds.X + int(math.Round(float64(physRect.Right-mon.MonitorRect.Left)/scale))
+		bottom := disp.Bounds.Y + int(math.Round(float64(physRect.Bottom-mon.MonitorRect.Top)/scale))
+
+		x = right - w - 20
+		winAvailH := bottom - top - 80
+		if winAvailH >= 260 {
+			maxH = min(maxH, winAvailH)
+		}
+		y = bottom - maxH - 20
+		if y+maxH > wa.Y+wa.Height-16 {
+			y = wa.Y + wa.Height - 16 - maxH
+		}
+		if y < wa.Y+16 {
+			y = wa.Y + 16
+		}
+	}
+	if x < wa.X+16 {
+		x = wa.X + 16
+	}
+	if x+w > wa.X+wa.Width-16 {
+		x = wa.X + wa.Width - 16 - w
+	}
+	if y+maxH > wa.Y+wa.Height-16 {
+		maxH = max(200, (wa.Y+wa.Height-16)-y)
+	}
+	h := min(max(68, desiredH), maxH)
+	return mygo.Rectangle{X: x, Y: y, Width: w, Height: h}, maxH
+}
+
 func dockedPopupBounds(physRect winsys.WindowRect, hasRect bool, desiredW, desiredH int, bottomRight bool) mygo.Rectangle {
 	wa := activeDisplayWorkArea()
 	var disp mygo.Display
@@ -782,6 +931,121 @@ func (s *Services) HideQuickSearch(gen uint64) {
 	})
 }
 
+func (s *Services) ExpandDialogDock(width, height int, gen uint64) (int, bool) {
+	maxH := 620
+	applied := false
+	mygo.RunOnMain(func() {
+		win := s.quickWindow.Load()
+		if win == nil || win.IsDestroyed() || !win.IsVisible() || s.quickHiding.Load() {
+			return
+		}
+		if gen != 0 && gen != s.quickSessionGen.Load() {
+			return
+		}
+		if width < 420 {
+			width = 620
+		}
+		if height < 210 {
+			height = 360
+		}
+		s.dialogExpanded.Store(true)
+		s.quickResizeSeq = 0
+		dlgHwnd := s.dialogDockedHWND.Load()
+		if dlgHwnd != 0 {
+			if dlg, ok := winsys.InspectFileDialog(dlgHwnd); ok {
+				rc := winsys.WindowRect{Left: dlg.RectLeft, Top: dlg.RectTop, Right: dlg.RectRight, Bottom: dlg.RectBottom}
+				bounds, budget := dialogExpandedBounds(rc, width, height)
+				s.quickAnchorActive = true
+				s.quickAnchorX = bounds.X
+				s.quickAnchorY = bounds.Y
+				s.quickAnchorMaxH = budget
+				maxH = budget
+				win.SetBounds(bounds)
+				s.quickShownAt.Store(time.Now().UnixMilli())
+				winsys.ForceForegroundWindow(win.NativeHandle())
+				win.Focus()
+				applied = true
+				return
+			}
+		}
+		cur := win.Bounds()
+		disp := mygo.Screen.DisplayMatching(cur)
+		wa := disp.WorkArea
+		if wa.Width <= 0 || wa.Height <= 0 {
+			wa = activeDisplayWorkArea()
+		}
+		w := min(width, max(420, wa.Width-32))
+		maxH = min(540, max(240, wa.Height-48))
+		x := cur.X + (cur.Width-w)/2
+		if x < wa.X+16 {
+			x = wa.X + 16
+		}
+		if x+w > wa.X+wa.Width-16 {
+			x = wa.X + wa.Width - 16 - w
+		}
+		y := cur.Y
+		if y+maxH > wa.Y+wa.Height-16 {
+			y = max(wa.Y+16, wa.Y+wa.Height-16-maxH)
+		}
+		s.quickAnchorActive = true
+		s.quickAnchorX = x
+		s.quickAnchorY = y
+		s.quickAnchorMaxH = maxH
+		win.SetBounds(mygo.Rectangle{X: x, Y: y, Width: w, Height: min(height, maxH)})
+		s.quickShownAt.Store(time.Now().UnixMilli())
+		winsys.ForceForegroundWindow(win.NativeHandle())
+		win.Focus()
+		applied = true
+	})
+	return maxH, applied
+}
+
+func (s *Services) CollapseDialogDock(gen uint64) bool {
+	collapsed := false
+	mygo.RunOnMain(func() {
+		if gen != 0 && gen != s.quickSessionGen.Load() {
+			return
+		}
+		win := s.quickWindow.Load()
+		if win == nil || win.IsDestroyed() {
+			return
+		}
+		dlgHwnd := s.dialogDockedHWND.Load()
+		if dlgHwnd != 0 {
+			if dlg, ok := winsys.InspectFileDialog(dlgHwnd); ok {
+				s.showDialogDockOnMain(dlg, "")
+				winsys.ForceForegroundWindow(dlgHwnd)
+				collapsed = true
+				return
+			}
+		}
+		if win.IsVisible() && !s.quickHiding.Load() {
+			s.hideQuickSearchOnMain(win)
+		}
+	})
+	return collapsed
+}
+
+func (s *Services) RestoreDialogDockAfterNavigate(dlgHwnd uintptr) {
+	if dlgHwnd == 0 {
+		return
+	}
+	dlg, ok := winsys.InspectFileDialog(dlgHwnd)
+	if !ok {
+		return
+	}
+	mygo.RunOnMain(func() {
+		if winsys.ForegroundWindow() != dlgHwnd {
+			return
+		}
+		if s.dialogDockedActive.Load() && !s.dialogExpanded.Load() && s.dialogDockedHWND.Load() == dlgHwnd {
+			s.repositionDialogDockOnMain(dlg)
+			return
+		}
+		s.showDialogDockOnMain(dlg, "")
+	})
+}
+
 func (s *Services) ResizeQuickSearch(width, height int, seq, gen uint64) bool {
 	applied := false
 	mygo.RunOnMain(func() {
@@ -790,6 +1054,10 @@ func (s *Services) ResizeQuickSearch(width, height int, seq, gen uint64) bool {
 			return
 		}
 		if gen != 0 && gen != s.quickSessionGen.Load() {
+			return
+		}
+		// Never let async compact-mode resizes inflate the passive bottom dialog-dock bar.
+		if s.dialogDockedActive.Load() && !s.dialogExpanded.Load() {
 			return
 		}
 		if seq != 0 && seq < s.quickResizeSeq {
@@ -807,7 +1075,37 @@ func (s *Services) ResizeQuickSearch(width, height int, seq, gen uint64) bool {
 		maxW := max(420, wa.Width-32)
 		maxH := max(68, wa.Height-48)
 		w := min(max(420, width), maxW)
-		h := min(max(60, height), maxH)
+		h := min(max(44, height), maxH)
+
+		if s.quickAnchorActive {
+			if s.quickAnchorMaxH > 0 {
+				h = min(h, s.quickAnchorMaxH)
+			}
+			x := s.quickAnchorX
+			if w != cur.Width {
+				centerX := cur.X + cur.Width/2
+				x = centerX - w/2
+			}
+			if x < wa.X+16 {
+				x = wa.X + 16
+			}
+			if x+w > wa.X+wa.Width-16 {
+				x = wa.X + wa.Width - 16 - w
+			}
+			y := s.quickAnchorY
+			if y < wa.Y+16 {
+				y = wa.Y + 16
+			}
+			if y+h > wa.Y+wa.Height-16 {
+				h = max(68, (wa.Y+wa.Height-16)-y)
+			}
+			next := mygo.Rectangle{X: x, Y: y, Width: w, Height: h}
+			if next != cur {
+				win.SetBounds(next)
+			}
+			applied = true
+			return
+		}
 
 		// 保持水平中轴对齐，向下展开并在接近屏幕底边时温和上移。
 		centerX := cur.X + cur.Width/2

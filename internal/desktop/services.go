@@ -36,9 +36,14 @@ type Services struct {
 	quickHiding          atomic.Bool
 	quickDragging        atomic.Bool
 	dialogDockedActive   atomic.Bool
+	dialogExpanded       atomic.Bool
 	dialogDockedHWND     atomic.Uintptr
 	quickHotkeyErr       atomic.Value // string
 	quickResizeSeq       uint64       // only accessed on MyGo's UI thread
+	quickAnchorActive    bool         // only accessed on MyGo's UI thread
+	quickAnchorX         int          // only accessed on MyGo's UI thread
+	quickAnchorY         int          // only accessed on MyGo's UI thread
+	quickAnchorMaxH      int          // only accessed on MyGo's UI thread
 	hotkey               string       // only accessed on MyGo's UI thread
 	quickHotkey          string       // only accessed on MyGo's UI thread
 	quickHotkey2         string       // only accessed on MyGo's UI thread

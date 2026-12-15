@@ -146,11 +146,35 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 		if err != nil {
 			return nil, err
 		}
-		if p.Width < 320 || p.Width > 1400 || p.Height < 48 || p.Height > 1000 {
+		if p.Width < 320 || p.Width > 1400 || p.Height < 44 || p.Height > 1000 {
 			return nil, errors.New("快速搜索窗口尺寸超出允许范围")
 		}
 		applied := s.platform.ResizeQuickSearch(p.Width, p.Height, p.Seq, p.Gen)
 		return map[string]any{"ok": true, "applied": applied}, nil
+	case "quick.expandDialogDock":
+		p, err := decode[struct {
+			Width  int    `json:"width"`
+			Height int    `json:"height"`
+			Gen    uint64 `json:"gen"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		maxH, applied := s.platform.ExpandDialogDock(p.Width, p.Height, p.Gen)
+		return map[string]any{"ok": true, "applied": applied, "maxHeight": maxH}, nil
+	case "quick.collapseDialogDock":
+		var p struct {
+			Gen uint64 `json:"gen"`
+		}
+		if len(raw) > 0 {
+			if decoded, err := decode[struct {
+				Gen uint64 `json:"gen"`
+			}](raw); err == nil {
+				p = decoded
+			}
+		}
+		collapsed := s.platform.CollapseDialogDock(p.Gen)
+		return map[string]any{"ok": true, "collapsed": collapsed}, nil
 	case "quick.openMain":
 		p, err := decode[struct {
 			Page  string `json:"page"`
