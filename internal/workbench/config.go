@@ -114,13 +114,11 @@ func configMatches(q string, v Config) bool {
 func (s *Service) config(ctx context.Context, action string, raw json.RawMessage, ai bool) (any, error) {
 	switch action {
 	case "config.list":
-		s.configMu.RLock()
-		defer s.configMu.RUnlock()
 		p, e := decode[selection](raw)
 		if e != nil {
 			return nil, e
 		}
-		all, e := list[Config](ctx, s.store, "config")
+		all, _, _, _, e := s.cachedStoreRecords(ctx)
 		if e != nil {
 			return nil, e
 		}

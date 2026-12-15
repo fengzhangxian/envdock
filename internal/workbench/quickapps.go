@@ -187,6 +187,9 @@ func (s *Service) quickAppIcons(raw json.RawMessage) (any, error) {
 			icons[id] = dataURL
 			continue
 		}
+		if s.isAppIconMiss(cacheKey) {
+			continue
+		}
 		target := app.Launch
 		if target == "" {
 			target = app.TargetPath
@@ -199,13 +202,15 @@ func (s *Service) quickAppIcons(raw json.RawMessage) (any, error) {
 
 	if len(missingTargets) > 0 {
 		extracted := winsys.ExtractShellIconsPNG(missingTargets, 48)
-		for id, pngBytes := range extracted {
+		for id, cacheKey := range missingKeys {
+			pngBytes := extracted[id]
 			if len(pngBytes) == 0 || len(pngBytes) > maxAppIconBytes {
+				s.markAppIconMiss(cacheKey)
 				continue
 			}
 			dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 			icons[id] = dataURL
-			s.writeAppIconCache(missingKeys[id], pngBytes, dataURL)
+			s.writeAppIconCache(cacheKey, pngBytes, dataURL)
 		}
 	}
 
@@ -246,17 +251,16 @@ func (s *Service) quickFileIcons(raw json.RawMessage) (any, error) {
 		if trimmed == "" || !supportsNativeFileIcon(trimmed) {
 			continue
 		}
-		clean, pathErr := validateExistingLocalPath(trimmed)
-		if pathErr != nil {
-			continue
-		}
-		info, statErr := os.Stat(clean)
-		if statErr != nil || (info.IsDir() && !strings.EqualFold(filepath.Ext(clean), ".app")) {
+		clean, info, pathErr := validateExistingLocalPathWithInfo(trimmed)
+		if pathErr != nil || (info.IsDir() && !strings.EqualFold(filepath.Ext(clean), ".app")) {
 			continue
 		}
 		cacheKey := fileIconCacheKey(clean, info.ModTime().Unix())
 		if dataURL := s.readAppIconCache(cacheKey); dataURL != "" {
 			icons[trimmed] = dataURL
+			continue
+		}
+		if s.isAppIconMiss(cacheKey) {
 			continue
 		}
 		missingTargets[trimmed] = clean
@@ -265,13 +269,15 @@ func (s *Service) quickFileIcons(raw json.RawMessage) (any, error) {
 
 	if len(missingTargets) > 0 {
 		extracted := winsys.ExtractShellIconsPNG(missingTargets, 48)
-		for rawPath, pngBytes := range extracted {
+		for rawPath, cacheKey := range missingKeys {
+			pngBytes := extracted[rawPath]
 			if len(pngBytes) == 0 || len(pngBytes) > maxAppIconBytes {
+				s.markAppIconMiss(cacheKey)
 				continue
 			}
 			dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 			icons[rawPath] = dataURL
-			s.writeAppIconCache(missingKeys[rawPath], pngBytes, dataURL)
+			s.writeAppIconCache(cacheKey, pngBytes, dataURL)
 		}
 	}
 
@@ -383,6 +389,12 @@ func extractMermaidBlocks(markdown string) []string {
 	return blocks
 }
 
+type cachedFilePreview struct {
+	modUnix int64
+	size    int64
+	value   map[string]any
+}
+
 func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 	p, err := decode[struct {
 		Path string `json:"path"`
@@ -390,40 +402,61 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	clean, err := validateExistingLocalPath(p.Path)
-	if err != nil {
-		return map[string]any{"kind": "none"}, nil
-	}
-	info, err := os.Stat(clean)
+	clean, info, err := validateExistingLocalPathWithInfo(p.Path)
 	if err != nil || info.IsDir() {
 		return map[string]any{"kind": "none"}, nil
 	}
+	cacheKey := strings.ToLower(clean)
+	modUnix := info.ModTime().Unix()
+	size := info.Size()
+	s.previewMu.Lock()
+	if ent, ok := s.previewCache[cacheKey]; ok && ent.modUnix == modUnix && ent.size == size {
+		val := ent.value
+		s.previewMu.Unlock()
+		return val, nil
+	}
+	s.previewMu.Unlock()
+
+	res := buildQuickFilePreview(clean, info)
+	s.previewMu.Lock()
+	if s.previewCache == nil {
+		s.previewCache = make(map[string]cachedFilePreview, 32)
+	}
+	if len(s.previewCache) >= 32 {
+		clear(s.previewCache)
+	}
+	s.previewCache[cacheKey] = cachedFilePreview{modUnix: modUnix, size: size, value: res}
+	s.previewMu.Unlock()
+	return res, nil
+}
+
+func buildQuickFilePreview(clean string, info os.FileInfo) map[string]any {
 	ext := strings.ToLower(filepath.Ext(clean))
 	if mime, ok := previewImageMIME[ext]; ok {
 		if info.Size() == 0 {
-			return map[string]any{"kind": "none"}, nil
+			return map[string]any{"kind": "none"}
 		}
 		if info.Size() > maxPreviewImageBytes {
 			return map[string]any{
 				"kind":    "tooLarge",
 				"size":    info.Size(),
 				"message": "图片超过 3 MB，请直接打开查看",
-			}, nil
+			}
 		}
 		data, readErr := os.ReadFile(clean)
 		if readErr != nil || len(data) == 0 {
-			return map[string]any{"kind": "none"}, nil
+			return map[string]any{"kind": "none"}
 		}
 		return map[string]any{
 			"kind":    "image",
 			"mime":    mime,
 			"size":    info.Size(),
 			"dataURL": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
-		}, nil
+		}
 	}
 
 	if !isPreviewableTextFile(clean) {
-		return map[string]any{"kind": "none"}, nil
+		return map[string]any{"kind": "none"}
 	}
 	isStandaloneMermaid := ext == ".mmd" || ext == ".mermaid"
 	isMarkdown := ext == ".md" || ext == ".mdx" || ext == ".markdown"
@@ -433,13 +466,13 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 	}
 	f, err := os.Open(clean)
 	if err != nil {
-		return map[string]any{"kind": "none"}, nil
+		return map[string]any{"kind": "none"}
 	}
 	defer f.Close()
 	buf := make([]byte, readLimit+1)
 	n, readErr := io.ReadFull(f, buf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return map[string]any{"kind": "none"}, nil
+		return map[string]any{"kind": "none"}
 	}
 	if n == 0 {
 		return map[string]any{
@@ -448,13 +481,13 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 			"truncated": false,
 			"lines":     0,
 			"size":      info.Size(),
-		}, nil
+		}
 	}
 	truncatedByBytes := n > readLimit
 	sample := buf[:min(n, readLimit)]
 	for _, b := range sample {
 		if b == 0 {
-			return map[string]any{"kind": "none"}, nil
+			return map[string]any{"kind": "none"}
 		}
 	}
 	if len(sample) >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF {
@@ -466,7 +499,7 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 		}
 	}
 	if !utf8.Valid(sample) {
-		return map[string]any{"kind": "none"}, nil
+		return map[string]any{"kind": "none"}
 	}
 	fullText := strings.ReplaceAll(string(sample), "\r\n", "\n")
 	fullText = strings.ReplaceAll(fullText, "\r", "\n")
@@ -500,7 +533,7 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 		if len(mermaidBlocks) > 0 {
 			out["mermaidBlocks"] = mermaidBlocks
 		}
-		return out, nil
+		return out
 	}
 
 	if isStandaloneMermaid && len(mermaidBlocks) > 0 {
@@ -511,7 +544,7 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 			"lines":         strings.Count(mermaidBlocks[0], "\n") + 1,
 			"size":          info.Size(),
 			"mermaidBlocks": mermaidBlocks,
-		}, nil
+		}
 	}
 
 	truncated := truncatedByBytes
@@ -526,14 +559,13 @@ func (s *Service) quickFilePreview(raw json.RawMessage) (any, error) {
 		joined = string(runes[:maxPreviewTextRunes])
 		truncated = true
 	}
-	out := map[string]any{
+	return map[string]any{
 		"kind":      "text",
 		"text":      joined,
 		"truncated": truncated,
 		"lines":     len(lines),
 		"size":      info.Size(),
 	}
-	return out, nil
 }
 
 func (s *Service) quickExcludeDir(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -742,19 +774,56 @@ func (s *Service) quickLaunchApp(raw json.RawMessage) (any, error) {
 	return done, winsys.LaunchDesktopTarget(target, "", "", p.AsAdmin)
 }
 
-func validateExistingLocalPath(rawPath string) (string, error) {
+const appIconMissTTL = 5 * time.Minute
+
+func (s *Service) isAppIconMiss(key string) bool {
+	s.appIconMu.Lock()
+	defer s.appIconMu.Unlock()
+	if s.appIconMiss == nil {
+		return false
+	}
+	ts, ok := s.appIconMiss[key]
+	if !ok {
+		return false
+	}
+	if time.Since(ts) >= appIconMissTTL {
+		delete(s.appIconMiss, key)
+		return false
+	}
+	return true
+}
+
+func (s *Service) markAppIconMiss(key string) {
+	s.appIconMu.Lock()
+	defer s.appIconMu.Unlock()
+	if s.appIconMiss == nil {
+		s.appIconMiss = make(map[string]time.Time, 64)
+	}
+	if len(s.appIconMiss) >= 256 {
+		clear(s.appIconMiss)
+	}
+	s.appIconMiss[key] = time.Now()
+}
+
+func validateExistingLocalPathWithInfo(rawPath string) (string, os.FileInfo, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || len(trimmed) > 4096 || strings.ContainsAny(trimmed, "\x00\r\n\"") {
-		return "", errors.New("文件路径无效")
+		return "", nil, errors.New("文件路径无效")
 	}
 	clean := filepath.Clean(trimmed)
 	if !filepath.IsAbs(clean) {
-		return "", errors.New("仅支持打开本机绝对路径")
+		return "", nil, errors.New("仅支持打开本机绝对路径")
 	}
-	if _, err := os.Stat(clean); err != nil {
-		return "", errors.New("文件或目录不存在，可能已被移动或删除")
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", nil, errors.New("文件或目录不存在，可能已被移动或删除")
 	}
-	return clean, nil
+	return clean, info, nil
+}
+
+func validateExistingLocalPath(rawPath string) (string, error) {
+	clean, _, err := validateExistingLocalPathWithInfo(rawPath)
+	return clean, err
 }
 
 func (s *Service) quickOpenPath(raw json.RawMessage) (any, error) {
@@ -1121,7 +1190,7 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 		}
 	}
 
-	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	qctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	if offset == 0 {
 		s.fileSearchMu.Lock()
 		prevCancel := s.fileSearchCancel
@@ -1151,6 +1220,7 @@ func (s *Service) quickSearchFiles(ctx context.Context, raw json.RawMessage) (an
 	return map[string]any{
 		"enabled":   true,
 		"available": res.Available,
+		"indexing":  res.Indexing,
 		"instance":  res.Instance,
 		"offset":    offset,
 		"hasMore":   hasMore,

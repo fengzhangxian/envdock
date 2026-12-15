@@ -22,6 +22,7 @@ import (
 type EverythingStatus struct {
 	Available       bool     `json:"available"`
 	Installed       bool     `json:"installed"`
+	Indexing        bool     `json:"indexing,omitempty"`
 	ExecutablePath  string   `json:"executablePath,omitempty"`
 	Instance        string   `json:"instance,omitempty"`
 	Label           string   `json:"label"`
@@ -41,6 +42,7 @@ type FileSearchItem struct {
 // FileSearchResult holds the paginated results of a file search query.
 type FileSearchResult struct {
 	Available bool             `json:"available"`
+	Indexing  bool             `json:"indexing,omitempty"`
 	Instance  string           `json:"instance,omitempty"`
 	Total     int              `json:"total"`
 	Items     []FileSearchItem `json:"items"`

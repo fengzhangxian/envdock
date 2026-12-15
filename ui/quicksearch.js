@@ -124,7 +124,12 @@ const state = {
   faviconPending: new Set(),
   faviconEpoch: -1,
   faviconReqSeq: 0,
+  faviconMissing: new Set(),
   snapshotEpoch: 0,
+  detailRenderTimer: null,
+  nonFileMatchCacheKey: '',
+  nonFileMatchCacheVal: null,
+  usageVersion: 0,
   lastAppearanceKey: '',
   lastMwProbeAt: 0,
   rowNodeMap: new Map(), // itemKey -> rowEl for O(1) icon hydration
@@ -157,6 +162,7 @@ const state = {
   fileLoading: false,
   fileLoadingMore: false,
   fileError: '',
+  fileIndexing: false,
   fileSearchSeq: 0,
   fileSearchTimer: null,
   draggingFile: false,
@@ -254,6 +260,7 @@ function resetQuickUI() {
   state.fileLoading = false;
   state.fileLoadingMore = false;
   state.fileError = '';
+  state.fileIndexing = false;
   state.mode = 'launcher';
   state.activeDialog = null;
   state.explorerHwnd = 0;
@@ -624,7 +631,7 @@ function requestQuickFavicons(items) {
   const missingByKey = new Map();
   for (const item of items) {
     const cKey = faviconCacheKey(item);
-    if (!state.faviconCache.has(cKey) && !state.faviconPending.has(cKey) && !missingByKey.has(item.key)) {
+    if (!state.faviconCache.has(cKey) && !state.faviconPending.has(cKey) && !state.faviconMissing.has(cKey) && !missingByKey.has(item.key)) {
       missingByKey.set(item.key, cKey);
       state.faviconPending.add(cKey);
     }
@@ -639,6 +646,7 @@ function requestQuickFavicons(items) {
       const cKey = missingByKey.get(key);
       if (!safe || !cKey) continue;
       setBoundedMap(state.faviconCache, cKey, safe, 300);
+      state.faviconMissing.delete(cKey);
       const row = state.rowNodeMap.get(key);
       if (row && row.isConnected) {
         const iconBox = row.querySelector('.item-icon');
@@ -668,6 +676,13 @@ function requestQuickFavicons(items) {
         return call('quick.favicons', { keys: stillMissing, fetchRemote: true }).then((remoteRes) => {
           if (reqEpoch !== state.faviconReqSeq) return;
           applyIcons(remoteRes?.icons);
+          for (const k of stillMissing) {
+            const cKey = missingByKey.get(k);
+            if (cKey && !state.faviconCache.has(cKey)) {
+              if (state.faviconMissing.size >= 512) state.faviconMissing.clear();
+              state.faviconMissing.add(cKey);
+            }
+          }
         });
       })
       .catch(() => {})
@@ -819,11 +834,10 @@ function buildItems(snapshot) {
   };
   pushEnv('user', snapshot.envUser);
   pushEnv('system', snapshot.envSystem);
+  // Only precompute lightweight title forms eagerly; subtitle and extraFields
+  // forms are lazily initialized on demand in computeMatches() to keep popup open instant.
   for (let i = 0; i < list.length; i++) {
-    const it = list[i];
-    it._titleForms = prepareTextForms(it.title);
-    it._subForms = (it.category === 'env' && it.data.protected) ? null : prepareTextForms(it.subtitle);
-    it._extraForms = (it.extraFields && it.extraFields.length) ? it.extraFields.map(prepareTextForms) : null;
+    list[i]._titleForms = prepareTextForms(list[i].title);
   }
   return list;
 }
@@ -960,7 +974,7 @@ function scheduleFileSearch() {
 
   const cacheKey = `${scopeDir}|${text}`;
   if (!wantFiles) {
-    if (state.fileResults.length || state.fileLoading || state.fileQuery || state.fileError) {
+    if (state.fileResults.length || state.fileLoading || state.fileQuery || state.fileError || state.fileIndexing) {
       state.fileSearchSeq++;
       state.fileResults = [];
       state.fileTotal = 0;
@@ -970,10 +984,11 @@ function scheduleFileSearch() {
       state.fileLoading = false;
       state.fileLoadingMore = false;
       state.fileError = '';
+      state.fileIndexing = false;
     }
     return;
   }
-  if (cacheKey === state.fileQuery && limit <= state.fileLimit && !state.fileError && !state.fileLoading) {
+  if (cacheKey === state.fileQuery && limit <= state.fileLimit && !state.fileError && !state.fileIndexing && !state.fileLoading) {
     return;
   }
   const seq = ++state.fileSearchSeq;
@@ -985,6 +1000,7 @@ function scheduleFileSearch() {
   state.fileLoading = true;
   state.fileLoadingMore = false;
   state.fileError = '';
+  state.fileIndexing = false;
   state.fileSearchTimer = setTimeout(() => {
     state.fileSearchTimer = null;
     void call('quick.searchFiles', { query: text, offset: 0, limit, scopeDir })
@@ -999,7 +1015,14 @@ function scheduleFileSearch() {
           state.fileResults = [];
           state.fileTotal = 0;
           state.fileHasMore = false;
+          state.fileIndexing = false;
+        } else if (res && res.indexing) {
+          state.fileIndexing = true;
+          state.fileResults = [];
+          state.fileTotal = 0;
+          state.fileHasMore = false;
         } else {
+          state.fileIndexing = false;
           state.fileResults = Array.isArray(res?.items) ? res.items : [];
           state.fileTotal = typeof res?.total === 'number' ? res.total : state.fileResults.length;
           state.fileHasMore = Boolean(res?.hasMore) && state.fileResults.length < 300;
@@ -1009,6 +1032,7 @@ function scheduleFileSearch() {
       .catch((err) => {
         if (seq !== state.fileSearchSeq) return;
         state.fileLoading = false;
+        state.fileIndexing = false;
         state.fileError = err?.message || (state.platform === 'darwin' ? 'Spotlight 查询失败' : 'Everything 查询失败');
         state.fileResults = [];
         state.fileTotal = 0;
@@ -1545,6 +1569,7 @@ function computeExplorerFilterMatches() {
   const seenPaths = new Set();
 
   // 1. Always match immediate children of the current folder first (0ms latency).
+  const compiledExplorerQuery = text ? compileQuery(text) : null;
   for (let i = 0; i < state.explorerItems.length; i++) {
     const f = state.explorerItems[i];
     if (!text) {
@@ -1554,9 +1579,9 @@ function computeExplorerFilterMatches() {
       entries.push({ ...entry, score: (f.isDir ? 40 : 20) + usageBoost(entry.item.key, '') - i * 0.01 });
       continue;
     }
-    // Match filename ONCE before constructing row item objects so large
-    // folders (2,000+ entries) stay single-pass and allocation-light.
-    const hit = matchWithHighlights(f.name, text);
+    // Match filename ONCE using cached prepared forms before constructing row item objects.
+    const forms = f._nameForms || (f._nameForms = prepareTextForms(f.name));
+    const hit = matchPrepared(forms, compiledExplorerQuery);
     if (!hit.matched) continue;
     const entry = buildFileEntry(f, i, '');
     entry.item.subtitle = f.isDir ? '当前目录 · 文件夹' : [formatFileSize(f.size), '当前目录'].filter(Boolean).join(' · ');
@@ -1591,7 +1616,7 @@ function computeExplorerFilterMatches() {
   }
 
   if (text) {
-    entries.sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, 'zh-CN'));
+    entries.sort((a, b) => b.score - a.score || zhCollator.compare(a.item.title, b.item.title));
   }
   return entries;
 }
@@ -1726,60 +1751,94 @@ function computeMatches() {
     return { prefix: null, text, activeCat: 'file', counts, entries: fileEntries };
   }
 
-  const allMatched = [];
-  const compiledText = text ? compileQuery(text) : null;
-  const hasSpaceInText = Boolean(text && text.includes(' '));
-  for (let i = 0; i < state.items.length; i++) {
-    const item = state.items[i];
-    if (!text) {
-      const entry = { item, score: 10 + usageBoost(item.key, ''), titleRanges: [], subRanges: [] };
-      counts.all++;
-      if (item.category in counts) counts[item.category]++;
-      if (activeCat === 'all' || item.category === activeCat) allMatched.push(entry);
-      continue;
-    }
-    const titleForms = item._titleForms || (item._titleForms = prepareTextForms(item.title));
-    const titleHit = matchPrepared(titleForms, compiledText);
-    let subHit = null;
-    let bestScore = 0;
-    if (titleHit.matched) {
-      bestScore = titleHit.score + (item.category === 'app' ? 45 : 40);
-    } else {
-      const subForms = (item.category === 'env' && item.data.protected)
-        ? null
-        : (item._subForms || (item._subForms = prepareTextForms(item.subtitle)));
-      if (subForms) {
-        subHit = matchPrepared(subForms, compiledText);
+  // Reuse cached non-file match scoring when async quick.searchFiles returns for the same query.
+  const nonFileKey = `${state.snapshotEpoch}|${state.usageVersion}|${activeCat}|${text}`;
+  let allMatched;
+  if (state.nonFileMatchCacheKey === nonFileKey && state.nonFileMatchCacheVal) {
+    const cached = state.nonFileMatchCacheVal;
+    Object.assign(counts, cached.counts);
+    allMatched = cached.entries.slice();
+  } else {
+    allMatched = [];
+    const compiledText = text ? compileQuery(text) : null;
+    const spaceTokens = text && text.includes(' ')
+      ? text.split(/\s+/).filter(Boolean).map((tok) => compileQuery(tok))
+      : null;
+    for (let i = 0; i < state.items.length; i++) {
+      const item = state.items[i];
+      if (!text) {
+        counts.all++;
+        if (item.category in counts) counts[item.category]++;
+        if (activeCat === 'all' || item.category === activeCat) {
+          allMatched.push({ item, score: 10 + usageBoost(item.key, ''), titleRanges: [], subRanges: [] });
+        }
+        continue;
       }
-      if (subHit && subHit.matched) {
-        bestScore = subHit.score + 10;
+      const titleForms = item._titleForms || (item._titleForms = prepareTextForms(item.title));
+      const titleHit = matchPrepared(titleForms, compiledText);
+      let subHit = null;
+      let bestScore = 0;
+      if (titleHit.matched) {
+        bestScore = titleHit.score + (item.category === 'app' ? 45 : 40);
       } else {
-        const extraForms = item._extraForms || (item.extraFields?.length ? (item._extraForms = item.extraFields.map(prepareTextForms)) : null);
-        if (extraForms) {
-          for (let j = 0; j < extraForms.length; j++) {
-            const res = matchPrepared(extraForms[j], compiledText);
-            if (res.matched && res.score > bestScore) bestScore = res.score;
+        const subForms = (item.category === 'env' && item.data.protected)
+          ? null
+          : (item._subForms || (item._subForms = prepareTextForms(item.subtitle)));
+        if (subForms) {
+          subHit = matchPrepared(subForms, compiledText);
+        }
+        if (subHit && subHit.matched) {
+          bestScore = subHit.score + 10;
+        } else {
+          const extraForms = item._extraForms || (item.extraFields?.length ? (item._extraForms = item.extraFields.map(prepareTextForms)) : null);
+          if (extraForms) {
+            for (let j = 0; j < extraForms.length; j++) {
+              const res = matchPrepared(extraForms[j], compiledText);
+              if (res.matched && res.score > bestScore) bestScore = res.score;
+            }
+          }
+          // Multi-word cross-field match without allocating/re-tokenizing a huge combined string.
+          if (bestScore === 0 && spaceTokens && spaceTokens.length > 1 && extraForms) {
+            let allTokMatched = true;
+            let tokScoreSum = 0;
+            for (let t = 0; t < spaceTokens.length; t++) {
+              const ct = spaceTokens[t];
+              let hitScore = 0;
+              const th = matchPrepared(titleForms, ct);
+              if (th.matched) hitScore = th.score;
+              else {
+                for (let j = 0; j < extraForms.length; j++) {
+                  const eh = matchPrepared(extraForms[j], ct);
+                  if (eh.matched && eh.score > hitScore) hitScore = eh.score;
+                }
+              }
+              if (hitScore === 0) {
+                allTokMatched = false;
+                break;
+              }
+              tokScoreSum += hitScore;
+            }
+            if (allTokMatched) {
+              bestScore = Math.max(25, Math.round(tokScoreSum / spaceTokens.length) - 5);
+            }
           }
         }
-        if (bestScore === 0 && hasSpaceInText && item.extraFields?.length) {
-          const combined = [item.title, ...item.extraFields].join(' ');
-          const cross = matchPrepared(prepareTextForms(combined), compiledText);
-          if (cross.matched) bestScore = Math.max(25, cross.score - 5);
+      }
+      if (bestScore > 0) {
+        counts.all++;
+        if (item.category in counts) counts[item.category]++;
+        if (activeCat === 'all' || item.category === activeCat) {
+          allMatched.push({
+            item,
+            score: bestScore + usageBoost(item.key, text),
+            titleRanges: titleHit.matched ? titleHit.ranges : [],
+            subRanges: subHit && subHit.matched ? subHit.ranges : [],
+          });
         }
       }
     }
-    if (bestScore > 0) {
-      counts.all++;
-      if (item.category in counts) counts[item.category]++;
-      if (activeCat === 'all' || item.category === activeCat) {
-        allMatched.push({
-          item,
-          score: bestScore + usageBoost(item.key, text),
-          titleRanges: titleHit.matched ? titleHit.ranges : [],
-          subRanges: subHit && subHit.matched ? subHit.ranges : [],
-        });
-      }
-    }
+    state.nonFileMatchCacheKey = nonFileKey;
+    state.nonFileMatchCacheVal = { counts: { ...counts }, entries: allMatched.slice() };
   }
 
   if (text && state.fileQuery === scopeKey && state.fileResults.length) {
@@ -2093,6 +2152,8 @@ function recordUse(key, explicitQuery) {
     lastUsed: Math.floor(Date.now() / 1000),
     queries: nextQueries,
   };
+  state.usageVersion++;
+  state.nonFileMatchCacheKey = '';
   void call('quick.recordUse', { key, query: q }).catch(() => {});
 }
 
@@ -3150,14 +3211,30 @@ function renderDetailOnly() {
 function updateSelectedRowInPlace() {
   const curItem = state.visibleEntries[state.selectedIndex]?.item;
   if (state.detailKey) {
+    clearTimeout(state.detailRenderTimer);
+    state.detailRenderTimer = null;
     if (curItem && curItem.category !== 'direct') {
       state.detailKey = curItem.key;
-      renderDetail(curItem);
+      const isUncachedFile = curItem.category === 'file' && !curItem.data?.isDir && !state.filePreviewCache.has(curItem.data?.path);
+      if (isUncachedFile) {
+        // Debounce heavy uncached file-preview IPC & Markdown rendering while holding Arrow keys.
+        const targetKey = curItem.key;
+        state.detailRenderTimer = setTimeout(() => {
+          state.detailRenderTimer = null;
+          if (state.detailKey === targetKey) {
+            renderDetail(curItem);
+            scheduleWindowResize();
+          }
+        }, 65);
+      } else {
+        renderDetail(curItem);
+        scheduleWindowResize();
+      }
     } else {
       state.detailKey = null;
       renderDetail(null);
+      scheduleWindowResize();
     }
-    scheduleWindowResize();
   }
   const prevRow = state.selectedRowEl;
   const nextRow = resultListInner.children[state.selectedIndex] || null;
@@ -3547,17 +3624,23 @@ function syncListScrollFade() {
   resultList.classList.toggle('has-more-below', hasMore);
 }
 
+let listScrollFadeRAF = 0;
 resultList.addEventListener('scroll', () => {
-  syncListScrollFade();
-  if (state.ctxMenuOpen) closeContextMenu(false);
-  if (resultList.scrollTop + resultList.clientHeight >= resultList.scrollHeight - 180) {
-    if (state.renderedRows < state.visibleEntries.length) {
-      ensureRenderedUpTo(state.renderedRows + RENDER_CHUNK_ROWS);
-    } else {
-      loadMoreFiles();
-    }
+  if (!listScrollFadeRAF) {
+    listScrollFadeRAF = requestAnimationFrame(() => {
+      listScrollFadeRAF = 0;
+      syncListScrollFade();
+      if (resultList.scrollTop + resultList.clientHeight >= resultList.scrollHeight - 180) {
+        if (state.renderedRows < state.visibleEntries.length) {
+          ensureRenderedUpTo(state.renderedRows + RENDER_CHUNK_ROWS);
+        } else {
+          loadMoreFiles();
+        }
+      }
+    });
   }
-});
+  if (state.ctxMenuOpen) closeContextMenu(false);
+}, { passive: true });
 
 function switchCategory(targetCatId) {
   const { prefix, text } = parseQueryInput(state.query);
@@ -3750,9 +3833,45 @@ function buildEmptyStateNode(activeCat, text, counts = null) {
     if (state.fileLoading) {
       return h('div', { className: 'empty-state' }, h('strong', {}, `正在通过 ${engineName} 搜索…`));
     }
+    if (state.fileIndexing) {
+      return h('div', { className: 'empty-state' },
+        h('strong', {}, 'Everything 正在扫描磁盘构建索引…'),
+        '首次加入网络盘或大容量磁盘通常需要 1–3 分钟，完成后即可快速搜索。',
+        h('div', { className: 'empty-actions' },
+          h('button', {
+            type: 'button',
+            className: 'btn-action primary',
+            onClick: () => {
+              state.fileQuery = '';
+              state.fileIndexing = false;
+              scheduleFileSearch();
+              render({ resetScroll: false, skipFileSchedule: true });
+            },
+          }, '立即重试'),
+        ),
+      );
+    }
     if (state.fileError) {
       return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
     }
+  }
+  if (activeCat === 'all' && state.fileIndexing) {
+    return h('div', { className: 'empty-state' },
+      h('strong', {}, 'Everything 正在扫描磁盘构建索引…'),
+      '首次加入网络盘或大容量磁盘通常需要 1–3 分钟，完成后即可快速搜索。',
+      h('div', { className: 'empty-actions' },
+        h('button', {
+          type: 'button',
+          className: 'btn-action primary',
+          onClick: () => {
+            state.fileQuery = '';
+            state.fileIndexing = false;
+            scheduleFileSearch();
+            render({ resetScroll: false, skipFileSchedule: true });
+          },
+        }, '立即重试'),
+      ),
+    );
   }
   if (activeCat === 'all' && state.fileError) {
     return h('div', { className: 'empty-state' }, h('strong', {}, '文件搜索出错'), state.fileError);
@@ -4165,6 +4284,8 @@ function render({ resetScroll = true, skipFileSchedule = false } = {}) {
   } else {
     if (state.fileLoading && (activeCat === 'all' || activeCat === 'file')) {
       resultSummary.textContent = `找到 ${entries.length} 条（文件检索中…）`;
+    } else if (state.fileIndexing && (activeCat === 'all' || activeCat === 'file')) {
+      resultSummary.textContent = `找到 ${entries.length} 条（Everything 正在构建索引…）`;
     } else if (state.fileError && activeCat === 'all') {
       resultSummary.textContent = `找到 ${entries.length} 条（文件搜索失败：${state.fileError}）`;
     } else {
@@ -4255,10 +4376,15 @@ async function refreshMiddlewareStatus(expectedSeq) {
           item.data = fresh;
           item.subtitle = nextSub;
           item.extraFields = [fresh.kind, fresh.version, fresh.service, fresh.executable, ...(fresh.ports || []).map(String)].filter(Boolean);
+          item._subForms = null;
+          item._extraForms = null;
         }
       }
     }
-    if (changed && state.mode === 'launcher' && !state.actionTarget && state.query.trim()) render({ resetScroll: false });
+    if (changed) {
+      state.nonFileMatchCacheKey = '';
+      if (state.mode === 'launcher' && !state.actionTarget && state.query.trim()) render({ resetScroll: false });
+    }
   } catch { /* 状态探测失败不打扰搜索使用 */ }
 }
 
@@ -4272,6 +4398,7 @@ async function refreshSnapshot({ skipMiddlewareProbe = false, force = false } = 
     if (seq !== state.snapshotSeq) return;
     if (snap && snap.unchanged === true) {
       if (typeof snap.snapshotEpoch === 'number') state.snapshotEpoch = snap.snapshotEpoch;
+      if (!state.activeDialog && snap.activeDialog) state.activeDialog = snap.activeDialog;
       if (!skipMiddlewareProbe && state.mode === 'launcher' && Date.now() - state.lastMwProbeAt > 15000) {
         state.lastMwProbeAt = Date.now();
         void refreshMiddlewareStatus(seq);
@@ -4286,7 +4413,9 @@ async function refreshSnapshot({ skipMiddlewareProbe = false, force = false } = 
       state.faviconReqSeq++;
       state.faviconCache.clear();
       state.faviconPending.clear();
+      state.faviconMissing.clear();
     }
+    state.nonFileMatchCacheKey = '';
     state.items = buildItems(snap);
     // Prune stale icon cache entries so long-lived tray sessions never accumulate orphans.
     const activeAppIds = new Set(state.items.filter(isAppItem).map((it) => it.id));

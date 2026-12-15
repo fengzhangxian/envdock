@@ -537,10 +537,7 @@ func probeStatus(ctx context.Context, s Status) (Status, error) {
 }
 
 func probeTCP(ctx context.Context, listeners []Listener) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	dialer := net.Dialer{Timeout: 350 * time.Millisecond}
-	health := "unavailable"
+	addrs := make([]string, 0, len(listeners))
 	for _, l := range listeners {
 		if l.Protocol != "tcp" {
 			continue
@@ -552,7 +549,21 @@ func probeTCP(ctx context.Context, listeners []Listener) (string, error) {
 		case "::":
 			host = "::1"
 		}
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(l.Port)))
+		addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(l.Port)))
+	}
+	if len(addrs) == 0 {
+		if err := ctx.Err(); err != nil {
+			return "unknown", err
+		}
+		return "unavailable", nil
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	dialer := net.Dialer{Timeout: 350 * time.Millisecond}
+
+	if len(addrs) == 1 {
+		conn, err := dialer.DialContext(probeCtx, "tcp", addrs[0])
 		if err == nil {
 			_ = conn.Close()
 			return "reachable", nil
@@ -560,12 +571,40 @@ func probeTCP(ctx context.Context, listeners []Listener) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "unknown", err
 		}
-		health = "unreachable"
+		return "unreachable", nil
+	}
+
+	// Race multiple TCP listeners concurrently so an unreachable first listener
+	// never delays a reachable second listener by 350ms+.
+	resCh := make(chan bool, len(addrs))
+	var wg sync.WaitGroup
+	for _, addr := range addrs {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			conn, err := dialer.DialContext(probeCtx, "tcp", target)
+			if err == nil {
+				_ = conn.Close()
+				resCh <- true
+				cancel()
+				return
+			}
+			resCh <- false
+		}(addr)
+	}
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+	for ok := range resCh {
+		if ok {
+			return "reachable", nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "unknown", err
 	}
-	return health, nil
+	return "unreachable", nil
 }
 
 // RunControlBatch runs different IDs concurrently and returns results in input

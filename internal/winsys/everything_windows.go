@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,6 +23,7 @@ import (
 type EverythingStatus struct {
 	Available       bool     `json:"available"`
 	Installed       bool     `json:"installed"`
+	Indexing        bool     `json:"indexing,omitempty"`
 	ExecutablePath  string   `json:"executablePath,omitempty"`
 	Instance        string   `json:"instance,omitempty"`
 	Label           string   `json:"label"`
@@ -41,6 +43,7 @@ type FileSearchItem struct {
 // FileSearchResult holds the paginated results of an Everything IPC query.
 type FileSearchResult struct {
 	Available bool             `json:"available"`
+	Indexing  bool             `json:"indexing,omitempty"`
 	Instance  string           `json:"instance,omitempty"`
 	Total     int              `json:"total"`
 	Items     []FileSearchItem `json:"items"`
@@ -71,6 +74,7 @@ const (
 	pmRemove                       = 0x0001
 	qsAllInput                     = 0x04FF
 	everythingIPCIsDBLoaded        = 401
+	everythingIPCIsDBBusy          = 402
 	everythingIPCCopyDataQuery2W   = 18
 	everythingIPCRequestName       = 0x00000001
 	everythingIPCRequestPath       = 0x00000002
@@ -151,18 +155,72 @@ func DetectEverything(customInstance string) EverythingStatus {
 	if inst != "" {
 		label = fmt.Sprintf("已连接 Everything (%s)", inst)
 	}
-	var dbLoaded uintptr
-	ok, _, _ := procSendMessageTimeoutW.Call(hwnd, wmUser, everythingIPCIsDBLoaded, 0, smtoAbortIfHung, 250, uintptr(unsafe.Pointer(&dbLoaded)))
-	if ok != 0 && dbLoaded == 0 {
+	dbLoaded, dbBusy := queryEverythingDBState(hwnd)
+	indexing := !dbLoaded || dbBusy
+	if indexing {
 		label += "（正在建索引）"
 	}
 	return EverythingStatus{
 		Available:       true,
 		Installed:       true,
+		Indexing:        indexing,
 		Instance:        inst,
 		Label:           label,
 		UnindexedDrives: ListUnindexedDriveLabels(inst),
 	}
+}
+
+type evDBStateCacheEntry struct {
+	hwnd   uintptr
+	loaded bool
+	busy   bool
+	at     time.Time
+}
+
+var (
+	evDBStateMu    sync.Mutex
+	evDBStateCache evDBStateCacheEntry
+)
+
+const evDBStateCacheTTL = 450 * time.Millisecond
+
+// queryEverythingDBState probes Everything's IPC flags (IS_DB_LOADED=401 and
+// IS_DB_BUSY=402) with a short TTL cache to avoid redundant cross-process
+// SendMessageTimeoutW round-trips on every keystroke.
+func queryEverythingDBState(hwnd uintptr) (loaded bool, busy bool) {
+	if hwnd == 0 {
+		return false, false
+	}
+	now := time.Now()
+	evDBStateMu.Lock()
+	if evDBStateCache.hwnd == hwnd && now.Sub(evDBStateCache.at) < evDBStateCacheTTL {
+		l, b := evDBStateCache.loaded, evDBStateCache.busy
+		evDBStateMu.Unlock()
+		return l, b
+	}
+	evDBStateMu.Unlock()
+	return queryEverythingDBStateFresh(hwnd)
+}
+
+func queryEverythingDBStateFresh(hwnd uintptr) (loaded bool, busy bool) {
+	if hwnd == 0 {
+		return false, false
+	}
+	loaded = true
+	var dbLoaded uintptr
+	ok1, _, _ := procSendMessageTimeoutW.Call(hwnd, wmUser, everythingIPCIsDBLoaded, 0, smtoAbortIfHung, 150, uintptr(unsafe.Pointer(&dbLoaded)))
+	if ok1 != 0 && dbLoaded == 0 {
+		loaded = false
+	}
+	var dbBusy uintptr
+	ok2, _, _ := procSendMessageTimeoutW.Call(hwnd, wmUser, everythingIPCIsDBBusy, 0, smtoAbortIfHung, 150, uintptr(unsafe.Pointer(&dbBusy)))
+	if ok2 != 0 && dbBusy != 0 {
+		busy = true
+	}
+	evDBStateMu.Lock()
+	evDBStateCache = evDBStateCacheEntry{hwnd: hwnd, loaded: loaded, busy: busy, at: time.Now()}
+	evDBStateMu.Unlock()
+	return loaded, busy
 }
 
 func everythingWindowClassName(instance string) string {
@@ -235,6 +293,18 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		return FileSearchResult{Available: false, Instance: strings.TrimSpace(customInstance), Items: []FileSearchItem{}}, nil
 	}
 
+	// If Everything is currently rebuilding or merging its index (e.g. first scan
+	// of a newly added network/FUSE drive), avoid queueing a doomed IPC request
+	// that would stall the worker and surface a scary timeout error.
+	if dbLoaded, dbBusy := queryEverythingDBState(targetHwnd); !dbLoaded || dbBusy {
+		if scope != "" && offset == 0 && ctx.Err() == nil {
+			fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+			fb.Instance = inst
+			return fb, nil
+		}
+		return FileSearchResult{Available: true, Indexing: true, Instance: inst, Items: []FileSearchItem{}}, nil
+	}
+
 	// Keep the background in-memory Hanzi Pinyin index warm after serving this
 	// interactive query so cold-start warmup never contends with an active keystroke.
 	defer triggerHanziIndexWarmup(targetHwnd, inst)
@@ -259,19 +329,24 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		res, ipcDur, err := queryEverythingWindow(ctx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, sortType)
 		isRegexQuery := strings.Contains(searchQuery, "regex:")
 		canceled := errors.Is(err, context.Canceled)
-		if sortType == everythingIPCSortDateModDesc && !isRegexQuery && !canceled && (err != nil || ipcDur > 300*time.Millisecond) {
+		if sortType == everythingIPCSortDateModDesc && !isRegexQuery && !canceled && err == nil && ipcDur > 300*time.Millisecond {
 			everythingSlowDateSort.Store(true)
-			if err != nil && ctx.Err() == nil {
-				retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-				res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, searchQuery, uint32(offset), fetchMax, everythingIPCSortNameAsc)
-				cancel()
-			}
 		} else if sortType == everythingIPCSortDateModDesc && isRegexQuery && err != nil && !canceled && ctx.Err() == nil {
 			// Fall back to fast literal query if an advanced/paginated regex timed out.
 			litQ := BuildEverythingLiteralQuery(query, rules)
 			retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 			res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, litQ, uint32(offset), fetchMax, everythingIPCSortNameAsc)
 			cancel()
+		}
+		if err != nil && !canceled {
+			if dbLoaded, dbBusy := queryEverythingDBStateFresh(targetHwnd); !dbLoaded || dbBusy || isRecentlyReloadedEverything() {
+				if scope != "" && offset == 0 && ctx.Err() == nil {
+					fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+					fb.Instance = inst
+					return fb, nil
+				}
+				return FileSearchResult{Available: true, Indexing: true, Instance: inst, Items: []FileSearchItem{}}, nil
+			}
 		}
 		if err == nil && shouldRank && len(res.Items) > 0 {
 			res.Items = RankFileSearchItems(res.Items, query, rules)
@@ -305,11 +380,23 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		var ipcDur time.Duration
 		res, ipcDur, err = queryEverythingWindow(ctx, targetHwnd, inst, litQuery, 0, fetchMax, sortType)
 		canceled := errors.Is(err, context.Canceled)
-		if sortType == everythingIPCSortDateModDesc && !canceled && (err != nil || ipcDur > 300*time.Millisecond) {
+		// Only demote DateModDesc when a completed query was actually slow, never
+		// because Everything was temporarily busy indexing a newly added folder.
+		if sortType == everythingIPCSortDateModDesc && !canceled && err == nil && ipcDur > 300*time.Millisecond {
 			everythingSlowDateSort.Store(true)
 			sortType = everythingIPCSortNameAsc
-			if err != nil && ctx.Err() == nil {
-				retryCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		}
+		if err != nil && !canceled {
+			if dbLoaded, dbBusy := queryEverythingDBStateFresh(targetHwnd); !dbLoaded || dbBusy || isRecentlyReloadedEverything() {
+				if scope != "" && ctx.Err() == nil {
+					fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+					fb.Instance = inst
+					return fb, nil
+				}
+				return FileSearchResult{Available: true, Indexing: true, Instance: inst, Items: []FileSearchItem{}}, nil
+			}
+			if sortType == everythingIPCSortDateModDesc && ctx.Err() == nil {
+				retryCtx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
 				res, _, err = queryEverythingWindow(retryCtx, targetHwnd, inst, litQuery, 0, fetchMax, everythingIPCSortNameAsc)
 				cancel()
 			}
@@ -702,6 +789,10 @@ func InvalidateEverythingCache() {
 	clear(everythingScopeProbeCache)
 	everythingScopeProbeMu.Unlock()
 
+	evDBStateMu.Lock()
+	evDBStateCache = evDBStateCacheEntry{}
+	evDBStateMu.Unlock()
+
 	InvalidateEverythingVolumeCache()
 
 	everythingHanziIdx.mu.Lock()
@@ -781,6 +872,14 @@ func triggerHanziIndexWarmup(targetHwnd uintptr, instance string) {
 	everythingHanziIdx.refreshing = true
 	everythingHanziIdx.mu.Unlock()
 
+	// Never compete with an active Everything initial/folder index build.
+	if dbLoaded, dbBusy := queryEverythingDBState(targetHwnd); !dbLoaded || dbBusy || isRecentlyReloadedEverything() {
+		everythingHanziIdx.mu.Lock()
+		everythingHanziIdx.refreshing = false
+		everythingHanziIdx.mu.Unlock()
+		return
+	}
+
 	if needFull {
 		go runHanziIndexFullRefresh(targetHwnd, instance)
 	} else {
@@ -795,20 +894,33 @@ func runHanziIndexFullRefresh(targetHwnd uintptr, instance string) {
 		everythingHanziIdx.mu.Unlock()
 	}()
 
-	const hanziRegex = `regex:[\x{4e00}-\x{9fff}]`
+	// Exclude noisy OS/cache directories during warmup so high-volume system
+	// trees never exhaust the 50k cap and force a fallback to slow PCRE regexes.
+	const hanziRegex = `regex:[\x{4e00}-\x{9fff}] !"\$Recycle.Bin\" !"\Windows\WinSxS\" !"\Windows\Prefetch\" !"\Windows\Temp\" !"\AppData\Local\Temp\" !"\node_modules\" !"\.git\objects\" !"\__pycache__\"`
 	var collected []IndexedHanziFile
 	byPath := make(map[string]int, 4096)
 	truncated := false
 	totalExpected := 0
 
 	for offset := 0; offset < hanziIndexMaxItems; offset += hanziIndexBatchSize {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		// Abort background warmup promptly if Everything starts indexing or a user
+		// interactive query is waiting on the high-priority channel.
+		if dbLoaded, dbBusy := queryEverythingDBState(targetHwnd); !dbLoaded || dbBusy {
+			return
+		}
+		if len(everythingHiCh) > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
 		res, _, err := queryEverythingWindowPriority(ctx, targetHwnd, instance, hanziRegex, uint32(offset), hanziIndexBatchSize, everythingIPCSortDateModDesc, false)
 		cancel()
 		if err != nil {
 			// If DateModDesc is slow/disabled, retry once with NameAsc on first page.
 			if offset == 0 {
-				ctx2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
+				if dbLoaded, dbBusy := queryEverythingDBState(targetHwnd); !dbLoaded || dbBusy {
+					return
+				}
+				ctx2, cancel2 := context.WithTimeout(context.Background(), 1800*time.Millisecond)
 				res, _, err = queryEverythingWindowPriority(ctx2, targetHwnd, instance, hanziRegex, 0, hanziIndexBatchSize, everythingIPCSortNameAsc, false)
 				cancel2()
 			}
@@ -866,17 +978,21 @@ func runHanziIndexDeltaRefresh(targetHwnd uintptr, instance string) {
 		return
 	}
 
+	// Prepare Hanzi items outside the write lock so readers never stall.
+	prepared := make([]IndexedHanziFile, 0, len(res.Items))
+	for _, it := range res.Items {
+		if idxItem, ok := PrepareIndexedHanziFile(it); ok {
+			prepared = append(prepared, idxItem)
+		}
+	}
+
 	now := time.Now()
 	everythingHanziIdx.mu.Lock()
 	defer everythingHanziIdx.mu.Unlock()
 	if !everythingHanziIdx.ready || everythingHanziIdx.targetHwnd != targetHwnd {
 		return
 	}
-	for _, it := range res.Items {
-		idxItem, ok := PrepareIndexedHanziFile(it)
-		if !ok {
-			continue
-		}
+	for _, idxItem := range prepared {
 		if pos, exists := everythingHanziIdx.byPath[idxItem.PathLower]; exists {
 			everythingHanziIdx.files[pos] = idxItem
 		} else if len(everythingHanziIdx.files) < hanziIndexMaxItems {
@@ -901,6 +1017,7 @@ func searchHanziIndex(targetHwnd uintptr, compiled *CompiledHanziQuery, rawQuery
 	if maxCollect < 60 {
 		maxCollect = 60
 	}
+	compiledRules := compileFileSearchRules(rawQuery, rules)
 	out := make([]FileSearchItem, 0, min(maxCollect, 64))
 	total := 0
 	for i := range files {
@@ -908,7 +1025,7 @@ func searchHanziIndex(targetHwnd uintptr, compiled *CompiledHanziQuery, rawQuery
 		if !compiled.Match(f) {
 			continue
 		}
-		if !MatchesFileSearchRules(f.PathLower, rawQuery, rules) {
+		if !compiledRules.match(f.PathLower) {
 			continue
 		}
 		total++
@@ -1229,9 +1346,9 @@ func queryEverythingWindowPriority(ctx context.Context, targetHwnd uintptr, inst
 		return FileSearchResult{Available: true, Instance: instance, Items: []FileSearchItem{}}, 0, err
 	}
 
-	timeout := 900 * time.Millisecond
+	timeout := 1800 * time.Millisecond
 	if !highPriority {
-		timeout = 4 * time.Second
+		timeout = 1800 * time.Millisecond
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline)
@@ -1315,7 +1432,7 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 	}
 
 	items := make([]FileSearchItem, 0, numItems)
-	utf16Scratch := make([]uint16, 0, 256)
+	utf8Scratch := make([]byte, 0, 512)
 	for i := 0; i < numItems; i++ {
 		itemOff := 20 + i*8
 		flags := binary.LittleEndian.Uint32(data[itemOff : itemOff+4])
@@ -1338,15 +1455,28 @@ func decodeEverythingList2(data []byte) ([]FileSearchItem, int, error) {
 			if charLen < 0 || byteLen < 2 || cursor+byteLen > len(data) {
 				return "", false
 			}
-			if cap(utf16Scratch) < charLen {
-				utf16Scratch = make([]uint16, charLen)
-			}
-			units := utf16Scratch[:charLen]
+			// Decode UTF-16LE directly to UTF-8 without intermediate []rune allocation.
+			utf8Scratch = utf8Scratch[:0]
+			base := cursor
 			for j := 0; j < charLen; j++ {
-				units[j] = binary.LittleEndian.Uint16(data[cursor+j*2 : cursor+j*2+2])
+				u := binary.LittleEndian.Uint16(data[base+j*2 : base+j*2+2])
+				if u < 0x80 {
+					utf8Scratch = append(utf8Scratch, byte(u))
+					continue
+				}
+				if u >= 0xD800 && u <= 0xDBFF && j+1 < charLen {
+					u2 := binary.LittleEndian.Uint16(data[base+(j+1)*2 : base+(j+1)*2+2])
+					if u2 >= 0xDC00 && u2 <= 0xDFFF {
+						r := utf16.DecodeRune(rune(u), rune(u2))
+						utf8Scratch = utf8.AppendRune(utf8Scratch, r)
+						j++
+						continue
+					}
+				}
+				utf8Scratch = utf8.AppendRune(utf8Scratch, rune(u))
 			}
 			cursor += byteLen
-			return string(utf16.Decode(units)), true
+			return string(utf8Scratch), true
 		}
 
 		if requestFlags&everythingIPCRequestName != 0 {

@@ -107,6 +107,14 @@ func (s *Service) favoriteFavicons(ctx context.Context, raw json.RawMessage) (an
 		p.IDs = p.IDs[:maxFaviconBatchIDs]
 	}
 
+	_, favs, _, _, err := s.cachedStoreRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	favByID := make(map[string]Favorite, len(favs))
+	for _, f := range favs {
+		favByID[f.ID] = f
+	}
 	targets := make([]faviconTarget, 0, len(p.IDs))
 	seenID := make(map[string]bool, len(p.IDs))
 	for _, id := range p.IDs {
@@ -115,8 +123,8 @@ func (s *Service) favoriteFavicons(ctx context.Context, raw json.RawMessage) (an
 			continue
 		}
 		seenID[id] = true
-		fav, err := get[Favorite](ctx, s.store, "favorite", id)
-		if err != nil || validURL(fav.URL) != nil {
+		fav, ok := favByID[id]
+		if !ok || validURL(fav.URL) != nil {
 			continue
 		}
 		if t, ok := buildFaviconTarget(id, fav.URL); ok {
@@ -141,6 +149,14 @@ func (s *Service) configFavicons(ctx context.Context, raw json.RawMessage) (any,
 		p.IDs = p.IDs[:maxFaviconBatchIDs]
 	}
 
+	cfgs, _, _, _, err := s.cachedStoreRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfgByID := make(map[string]Config, len(cfgs))
+	for _, c := range cfgs {
+		cfgByID[c.ID] = c
+	}
 	targets := make([]faviconTarget, 0, len(p.IDs))
 	seenID := make(map[string]bool, len(p.IDs))
 	for _, id := range p.IDs {
@@ -149,8 +165,8 @@ func (s *Service) configFavicons(ctx context.Context, raw json.RawMessage) (any,
 			continue
 		}
 		seenID[id] = true
-		cfg, err := get[Config](ctx, s.store, "config", id)
-		if err != nil || validURL(cfg.Address) != nil {
+		cfg, ok := cfgByID[id]
+		if !ok || validURL(cfg.Address) != nil {
 			continue
 		}
 		if t, ok := buildFaviconTarget(id, cfg.Address); ok {
@@ -175,6 +191,18 @@ func (s *Service) quickFavicons(ctx context.Context, raw json.RawMessage) (any, 
 		p.Keys = p.Keys[:maxFaviconBatchIDs]
 	}
 
+	cfgs, favs, _, _, err := s.cachedStoreRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfgByID := make(map[string]Config, len(cfgs))
+	for _, c := range cfgs {
+		cfgByID[c.ID] = c
+	}
+	favByID := make(map[string]Favorite, len(favs))
+	for _, f := range favs {
+		favByID[f.ID] = f
+	}
 	targets := make([]faviconTarget, 0, len(p.Keys))
 	seen := make(map[string]bool, len(p.Keys))
 	for _, key := range p.Keys {
@@ -186,14 +214,14 @@ func (s *Service) quickFavicons(ctx context.Context, raw json.RawMessage) (any, 
 		switch {
 		case strings.HasPrefix(key, "favorite:"):
 			id := strings.TrimPrefix(key, "favorite:")
-			if fav, err := get[Favorite](ctx, s.store, "favorite", id); err == nil {
+			if fav, ok := favByID[id]; ok {
 				if t, ok := buildFaviconTarget(key, fav.URL); ok {
 					targets = append(targets, t)
 				}
 			}
 		case strings.HasPrefix(key, "config:"):
 			id := strings.TrimPrefix(key, "config:")
-			if cfg, err := get[Config](ctx, s.store, "config", id); err == nil {
+			if cfg, ok := cfgByID[id]; ok {
 				if t, ok := buildFaviconTarget(key, cfg.Address); ok {
 					targets = append(targets, t)
 				}
@@ -221,6 +249,34 @@ func buildFaviconTarget(key, rawURL string) (faviconTarget, bool) {
 	}, true
 }
 
+func (s *Service) readFaviconMem(epoch uint64, urlKey, originKey string) string {
+	s.faviconMu.Lock()
+	defer s.faviconMu.Unlock()
+	if s.faviconMemEpoch != epoch || len(s.faviconMem) == 0 {
+		return ""
+	}
+	if v := s.faviconMem[urlKey]; v != "" {
+		return v
+	}
+	return s.faviconMem[originKey]
+}
+
+func (s *Service) writeFaviconMem(epoch uint64, cacheKey, dataURL string) {
+	if cacheKey == "" || dataURL == "" {
+		return
+	}
+	s.faviconMu.Lock()
+	defer s.faviconMu.Unlock()
+	if s.faviconMemEpoch != epoch || s.faviconMem == nil {
+		s.faviconMem = make(map[string]string, 128)
+		s.faviconMemEpoch = epoch
+	}
+	if len(s.faviconMem) >= 512 {
+		clear(s.faviconMem)
+	}
+	s.faviconMem[cacheKey] = dataURL
+}
+
 func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTarget, fetchRemote bool) map[string]string {
 	icons := make(map[string]string, len(targets))
 	if len(targets) == 0 {
@@ -228,11 +284,17 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	}
 	epoch := s.faviconEpoch.Load()
 
+	// Tier 0: in-memory DataURL cache (0 disk reads, 0 Base64 encodes).
 	cacheDir := s.faviconCacheDir()
 	var afterDisk []faviconTarget
 	for _, t := range targets {
+		if dataURL := s.readFaviconMem(epoch, t.urlKey, t.originKey); dataURL != "" {
+			icons[t.key] = dataURL
+			continue
+		}
 		if dataURL := readFaviconDiskCache(cacheDir, t.urlKey, t.originKey); dataURL != "" {
 			icons[t.key] = dataURL
+			s.writeFaviconMem(epoch, t.originKey, dataURL)
 			continue
 		}
 		afterDisk = append(afterDisk, t)
@@ -244,7 +306,11 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	// Tier 2: 本地 Chrome / Edge / Brave 的 Favicons SQLite 缓存（含 WAL，毫秒级且支持内网/VPN 站点）
 	byURL, byOrigin := s.loadBrowserFaviconIndex(browserDataBaseDir())
 	var afterBrowser []faviconTarget
-	wroteDisk := false
+	type diskWriteItem struct {
+		cacheKey string
+		blob     []byte
+	}
+	var diskWrites []diskWriteItem
 	for _, t := range afterDisk {
 		var blob []byte
 		cacheKey := t.originKey
@@ -257,8 +323,11 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 		if len(blob) > 0 {
 			if dataURL := encodeSafeFaviconDataURL(blob); dataURL != "" {
 				icons[t.key] = dataURL
-				if s.faviconEpoch.Load() == epoch && writeFaviconDiskCache(cacheDir, cacheKey, blob) {
-					wroteDisk = true
+				s.writeFaviconMem(epoch, cacheKey, dataURL)
+				if s.faviconEpoch.Load() == epoch {
+					cp := make([]byte, len(blob))
+					copy(cp, blob)
+					diskWrites = append(diskWrites, diskWriteItem{cacheKey: cacheKey, blob: cp})
 				}
 				continue
 			}
@@ -266,10 +335,24 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 		afterBrowser = append(afterBrowser, t)
 	}
 
+	if len(diskWrites) > 0 {
+		go func() {
+			wrote := false
+			for _, w := range diskWrites {
+				if s.faviconEpoch.Load() != epoch {
+					return
+				}
+				if writeFaviconDiskCache(cacheDir, w.cacheKey, w.blob) {
+					wrote = true
+				}
+			}
+			if wrote && s.faviconEpoch.Load() == epoch {
+				pruneFaviconDiskCache(cacheDir)
+			}
+		}()
+	}
+
 	if !fetchRemote || len(afterBrowser) == 0 {
-		if wroteDisk && s.faviconEpoch.Load() == epoch {
-			pruneFaviconDiskCache(cacheDir)
-		}
 		return icons
 	}
 
@@ -301,9 +384,6 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	s.faviconMu.Unlock()
 
 	if len(order) == 0 {
-		if wroteDisk && s.faviconEpoch.Load() == epoch {
-			pruneFaviconDiskCache(cacheDir)
-		}
 		return icons
 	}
 
@@ -365,6 +445,14 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 		if res.dataURL != "" {
 			if epochValid {
 				delete(s.faviconMiss, res.originKey)
+				if s.faviconMemEpoch != epoch || s.faviconMem == nil {
+					s.faviconMem = make(map[string]string, 128)
+					s.faviconMemEpoch = epoch
+				}
+				if len(s.faviconMem) >= 512 {
+					clear(s.faviconMem)
+				}
+				s.faviconMem[res.originKey] = res.dataURL
 				pendingWrites = append(pendingWrites, diskWrite{originKey: res.originKey, blob: res.blob})
 			}
 			for _, key := range groups[res.originKey].keys {
@@ -387,17 +475,21 @@ func (s *Service) resolveStoredFavicons(ctx context.Context, targets []faviconTa
 	}
 	s.faviconMu.Unlock()
 
-	for _, w := range pendingWrites {
-		if s.faviconEpoch.Load() != epoch {
-			break
-		}
-		if writeFaviconDiskCache(cacheDir, w.originKey, w.blob) {
-			wroteDisk = true
-		}
-	}
-
-	if wroteDisk && s.faviconEpoch.Load() == epoch {
-		pruneFaviconDiskCache(cacheDir)
+	if len(pendingWrites) > 0 {
+		go func() {
+			wrote := false
+			for _, w := range pendingWrites {
+				if s.faviconEpoch.Load() != epoch {
+					return
+				}
+				if writeFaviconDiskCache(cacheDir, w.originKey, w.blob) {
+					wrote = true
+				}
+			}
+			if wrote && s.faviconEpoch.Load() == epoch {
+				pruneFaviconDiskCache(cacheDir)
+			}
+		}()
 	}
 	return icons
 }
@@ -406,6 +498,7 @@ func (s *Service) clearFaviconCache() {
 	s.faviconEpoch.Add(1)
 	s.faviconMu.Lock()
 	clear(s.faviconMiss)
+	clear(s.faviconMem)
 	s.browserFaviconAt = time.Time{}
 	s.browserFaviconByURL = nil
 	s.browserFaviconByOrigin = nil

@@ -139,6 +139,20 @@ func TestNormalizeEverythingFolderInput(t *testing.T) {
 	}
 }
 
+func TestIsLocalPhysicalFileSystemAndDefaultMonitor(t *testing.T) {
+	if !isLocalPhysicalFileSystem("exFAT") || !isLocalPhysicalFileSystem("FAT32") || !isLocalPhysicalFileSystem("NTFS") {
+		t.Fatalf("expected local physical filesystems to return true")
+	}
+	for _, remoteFS := range []string{"FUSE-rclone", "WebDAV", "Dokan", "WinFsp", ""} {
+		if isLocalPhysicalFileSystem(remoteFS) {
+			t.Fatalf("expected virtual/remote fs %q to default monitor_changes=0", remoteFS)
+		}
+	}
+	if defaultMonitorChangesForPath(`\\192.168.1.10\share`) {
+		t.Fatalf("expected UNC share to default monitor_changes=0")
+	}
+}
+
 func TestInspectEverythingIndexOverviewLive(t *testing.T) {
 	ov := InspectEverythingIndexOverview("")
 	if !ov.Supported {

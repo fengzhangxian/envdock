@@ -175,45 +175,74 @@ func hasLikelyFileExtension(tok string) bool {
 	return true
 }
 
-// MatchesFileSearchRules checks whether a path passes ScopeDir, default noise
-// exclusions, and custom ExcludeDirs in memory (mirroring Everything clauses).
-func MatchesFileSearchRules(pathLower, rawQuery string, rules FileSearchRules) bool {
+type compiledFileSearchRules struct {
+	scopePrefix     string
+	noiseSubstrs    []string
+	excludePrefixes []string
+}
+
+func compileFileSearchRules(rawQuery string, rules FileSearchRules) compiledFileSearchRules {
 	lowRaw := strings.ToLower(strings.TrimSpace(rawQuery))
 	if scope := normalizeRuleDir(rules.ScopeDir); scope != "" {
 		sp := strings.ToLower(scope)
 		if !strings.HasSuffix(sp, `\`) {
 			sp += `\`
 		}
-		return strings.HasPrefix(pathLower, sp)
+		return compiledFileSearchRules{scopePrefix: sp}
 	}
+	var c compiledFileSearchRules
 	if rules.ExcludeNoise {
+		c.noiseSubstrs = make([]string, 0, len(defaultNoisePathParts))
 		for _, nr := range defaultNoisePathParts {
 			if nr.keyword != "" && strings.Contains(lowRaw, nr.keyword) {
 				continue
 			}
-			if strings.Contains(pathLower, nr.substr) {
-				return false
-			}
+			c.noiseSubstrs = append(c.noiseSubstrs, nr.substr)
 		}
 	}
-	for _, dir := range rules.ExcludeDirs {
-		clean := normalizeRuleDir(dir)
-		if clean == "" {
-			continue
+	if len(rules.ExcludeDirs) > 0 {
+		c.excludePrefixes = make([]string, 0, len(rules.ExcludeDirs))
+		for _, dir := range rules.ExcludeDirs {
+			clean := normalizeRuleDir(dir)
+			if clean == "" {
+				continue
+			}
+			base := strings.ToLower(filepath.Base(clean))
+			if base != "" && len(base) >= 2 && strings.Contains(lowRaw, base) {
+				continue
+			}
+			pref := strings.ToLower(clean)
+			if !strings.HasSuffix(pref, `\`) {
+				pref += `\`
+			}
+			c.excludePrefixes = append(c.excludePrefixes, pref)
 		}
-		base := strings.ToLower(filepath.Base(clean))
-		if base != "" && len(base) >= 2 && strings.Contains(lowRaw, base) {
-			continue
+	}
+	return c
+}
+
+func (c *compiledFileSearchRules) match(pathLower string) bool {
+	if c.scopePrefix != "" {
+		return strings.HasPrefix(pathLower, c.scopePrefix)
+	}
+	for _, sub := range c.noiseSubstrs {
+		if strings.Contains(pathLower, sub) {
+			return false
 		}
-		pref := strings.ToLower(clean)
-		if !strings.HasSuffix(pref, `\`) {
-			pref += `\`
-		}
+	}
+	for _, pref := range c.excludePrefixes {
 		if strings.HasPrefix(pathLower, pref) {
 			return false
 		}
 	}
 	return true
+}
+
+// MatchesFileSearchRules checks whether a path passes ScopeDir, default noise
+// exclusions, and custom ExcludeDirs in memory (mirroring Everything clauses).
+func MatchesFileSearchRules(pathLower, rawQuery string, rules FileSearchRules) bool {
+	c := compileFileSearchRules(rawQuery, rules)
+	return c.match(pathLower)
 }
 
 func canNarrowFromParent(parentLow, childLow string, rules FileSearchRules) bool {
@@ -473,11 +502,15 @@ func RankFileSearchItems(items []FileSearchItem, rawQuery string, rules FileSear
 
 func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery bool, priorityPrefixes []string, usage map[string]FileUsageStat, nowUnix int64) int {
 	score := 0
-	nameLow := strings.ToLower(it.Name)
-	extLow := strings.ToLower(filepath.Ext(nameLow))
-	stemLow := strings.TrimSuffix(nameLow, extLow)
-	pathLow := strings.ToLower(it.Path)
-	dirLow := strings.ToLower(it.Dir)
+	nameLow := fastToLowerASCII(it.Name)
+	extLow := ""
+	stemLow := nameLow
+	if dot := strings.LastIndexByte(nameLow, '.'); dot >= 0 {
+		extLow = nameLow[dot:]
+		stemLow = nameLow[:dot]
+	}
+	pathLow := fastToLowerASCII(it.Path)
+	dirLow := fastToLowerASCII(it.Dir)
 
 	// 1. Filename match quality (exact > prefix > substring > English fuzzy > Pinyin).
 	if qLow != "" {
@@ -518,20 +551,18 @@ func scoreFileItem(it FileSearchItem, qLow string, qTokens []string, asciiQuery 
 	}
 
 	// 2. Priority directory boost (strongest for the priority folder itself and shallow files).
+	// Both pathLow/dirLow and pref are already lowercase (pref ends with '\').
 	for _, pref := range priorityPrefixes {
-		if strings.EqualFold(pathLow+`\`, pref) {
+		prefNoSlash := pref[:len(pref)-1]
+		if pathLow == prefNoSlash {
 			score += 40
 			break
 		}
 		if strings.HasPrefix(pathLow, pref) {
-			dirWithSlash := dirLow
-			if !strings.HasSuffix(dirWithSlash, `\`) {
-				dirWithSlash += `\`
-			}
-			if strings.EqualFold(dirWithSlash, pref) {
+			if dirLow == prefNoSlash || dirLow == pref {
 				score += 38
 			} else {
-				rel := strings.Trim(strings.TrimPrefix(dirWithSlash, pref), `\`)
+				rel := strings.Trim(strings.TrimPrefix(dirLow, pref), `\`)
 				depth := strings.Count(rel, `\`) + 1
 				if depth <= 2 {
 					score += 28
@@ -589,15 +620,44 @@ func fileUsageBoost(rawPath, qLow string, usage map[string]FileUsageStat, nowUni
 	return fileUsageBoostLower(strings.ToLower(filepath.Clean(rawPath)), qLow, usage, nowUnix)
 }
 
+// fastToLowerASCII avoids allocating when s is already lowercase ASCII (the
+// common case for most filenames and paths).
+func fastToLowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			b := make([]byte, len(s))
+			copy(b, s[:i])
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= 0x80 {
+					return strings.ToLower(s)
+				}
+				if ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				b[j] = ch
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 func fileUsageBoostLower(pathLow, qLow string, usage map[string]FileUsageStat, nowUnix int64) int {
 	if pathLow == "" || len(usage) == 0 {
 		return 0
 	}
 	stat, ok := usage[pathLow]
 	if !ok {
-		clean := filepath.Clean(pathLow)
-		if clean != pathLow {
-			stat, ok = usage[clean]
+		if strings.Contains(pathLow, `\\`) || strings.Contains(pathLow, "/.") || strings.HasSuffix(pathLow, `\`) {
+			clean := filepath.Clean(pathLow)
+			if clean != pathLow {
+				stat, ok = usage[clean]
+			}
 		}
 	}
 	if !ok || stat.Count <= 0 {
@@ -714,24 +774,67 @@ func CollectMatchingFrequentFiles(rawQuery string, rules FileSearchRules, existi
 		if len(out) >= maxInject {
 			break
 		}
-		info, err := os.Stat(c.path)
-		if err != nil {
+		meta, ok := statFrequentPathCached(c.path)
+		if !ok {
 			continue
-		}
-		size := info.Size()
-		if info.IsDir() {
-			size = -1
 		}
 		out = append(out, FileSearchItem{
 			Name:       filepath.Base(c.path),
 			Dir:        filepath.Dir(c.path),
 			Path:       c.path,
-			IsDir:      info.IsDir(),
-			Size:       size,
-			ModifiedAt: info.ModTime().Unix(),
+			IsDir:      meta.isDir,
+			Size:       meta.size,
+			ModifiedAt: meta.modAt,
 		})
 	}
 	return out
+}
+
+type cachedFrequentStat struct {
+	exists bool
+	isDir  bool
+	size   int64
+	modAt  int64
+	at     time.Time
+}
+
+var (
+	frequentStatMu    sync.RWMutex
+	frequentStatCache = make(map[string]cachedFrequentStat, 256)
+)
+
+const frequentStatCacheTTL = 20 * time.Second
+
+func statFrequentPathCached(path string) (cachedFrequentStat, bool) {
+	key := fastToLowerASCII(path)
+	now := time.Now()
+	frequentStatMu.RLock()
+	ent, ok := frequentStatCache[key]
+	frequentStatMu.RUnlock()
+	if ok && now.Sub(ent.at) < frequentStatCacheTTL {
+		return ent, ent.exists
+	}
+
+	info, err := os.Stat(path)
+	var next cachedFrequentStat
+	next.at = now
+	if err == nil {
+		next.exists = true
+		next.isDir = info.IsDir()
+		if next.isDir {
+			next.size = -1
+		} else {
+			next.size = info.Size()
+		}
+		next.modAt = info.ModTime().Unix()
+	}
+	frequentStatMu.Lock()
+	if len(frequentStatCache) >= 512 {
+		clear(frequentStatCache)
+	}
+	frequentStatCache[key] = next
+	frequentStatMu.Unlock()
+	return next, next.exists
 }
 
 func isPureASCIIQuery(s string) bool {

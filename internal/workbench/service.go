@@ -96,6 +96,10 @@ type Service struct {
 	mwListCacheAt          time.Time
 	mwListCacheSeq         uint64
 	mwListCacheVal         any
+	mwListFlight           *mwListInflight
+	autostartMu            sync.Mutex
+	autostartAt            time.Time
+	autostartVal           bool
 	syncMu                 sync.Mutex
 	syncStateMu            sync.Mutex
 	syncStateLoaded        bool
@@ -107,6 +111,8 @@ type Service struct {
 	browserFaviconBuildMu  sync.Mutex
 	faviconEpoch           atomic.Uint64
 	faviconMiss            map[string]time.Time
+	faviconMem             map[string]string
+	faviconMemEpoch        uint64
 	browserFaviconAt       time.Time
 	browserFaviconByURL    map[string][]byte
 	browserFaviconByOrigin map[string][]byte
@@ -118,6 +124,9 @@ type Service struct {
 	apps                   []winsys.InstalledApp
 	appsByID               map[string]winsys.InstalledApp
 	appIconMu              sync.Mutex
+	appIconMiss            map[string]time.Time
+	previewMu              sync.Mutex
+	previewCache           map[string]cachedFilePreview
 	appIconMem             map[string]string
 	updateMu               sync.Mutex
 	updateState            UpdateState
@@ -226,11 +235,26 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return map[string]any{"dirs": dirs}, nil
 	case "settings.runtime":
 		cfg := s.storedSettingsFallback(ctx)
+		var (
+			evStatus winsys.EverythingStatus
+			evOv     winsys.EverythingIndexOverview
+			wg       sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			evStatus = s.cachedEverythingStatus(cfg.EverythingInstance, false)
+		}()
+		go func() {
+			defer wg.Done()
+			evOv = winsys.InspectEverythingIndexOverview(cfg.EverythingInstance)
+		}()
+		wg.Wait()
 		return map[string]any{
 			"platform":                runtime.GOOS,
 			"quickSearchHotkeyError":  s.platform.QuickSearchHotkeyError(),
-			"everythingStatus":        winsys.DetectEverything(cfg.EverythingInstance),
-			"everythingIndexOverview": winsys.InspectEverythingIndexOverview(cfg.EverythingInstance),
+			"everythingStatus":        evStatus,
+			"everythingIndexOverview": evOv,
 			"appCount":                s.cachedAppCount(),
 		}, nil
 	case "settings.hotkeyRecording":

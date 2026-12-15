@@ -50,7 +50,6 @@ function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChang
   const { host, display } = siteHostInfo(item.url);
   const { glyph, tone } = siteAvatarSpec(item.name, host);
 
-  const glowEl = h('div', { className: 'favorite-card-glow', 'aria-hidden': 'true' });
   const avatarEl = h('div', { className: `favorite-card-avatar tone-${tone}`, 'aria-hidden': 'true' }, glyph);
   const applyFavicon = (raw) => {
     const src = safeFavicon(raw);
@@ -63,12 +62,10 @@ function favoriteCard(ctx, item, faviconCache, edit, selection, onSelectionChang
       onError: () => {
         avatarEl.classList.remove('has-icon');
         avatarEl.replaceChildren(glyph);
-        glowEl.replaceChildren();
       },
     });
     avatarEl.classList.add('has-icon');
     avatarEl.replaceChildren(iconImg);
-    glowEl.replaceChildren(h('img', { className: 'favorite-card-glow-img', src, alt: '', decoding: 'async' }));
   };
   if (faviconCache.has(cacheKey)) {
     applyFavicon(faviconCache.get(cacheKey));
@@ -228,38 +225,52 @@ function importFavoritesDialog(ctx) {
       });
       groupCheck.indeterminate = checkedCount > 0 && checkedCount < entries.length;
 
-      const rows = entries.map(({ item, idx }) => {
-        const box = h('input', {
-          type: 'checkbox',
-          checked: selected.has(idx),
-          onChange: (e) => {
-            if (e.target.checked) selected.add(idx);
-            else selected.delete(idx);
-            syncGroupHeader();
-          },
+      const itemsContainer = h('div', { className: 'import-group-items' });
+      let rowsMounted = false;
+      const mountRows = () => {
+        if (rowsMounted) return;
+        rowsMounted = true;
+        const rows = entries.map(({ item, idx }) => {
+          const box = h('input', {
+            type: 'checkbox',
+            checked: selected.has(idx),
+            onChange: (e) => {
+              if (e.target.checked) selected.add(idx);
+              else selected.delete(idx);
+              syncGroupHeader();
+            },
+          });
+          rowBoxes.push(box);
+          return h('label', { className: 'import-item-row' },
+            box,
+            h('span', { className: 'import-item-main' },
+              h('span', { className: 'import-item-name' }, item.name,
+                item.duplicate && h('small', { className: 'tag' }, '已存在')),
+              h('small', { className: 'muted mono import-item-url' }, item.url),
+            ),
+          );
         });
-        rowBoxes.push(box);
-        return h('label', { className: 'import-item-row' },
-          box,
-          h('span', { className: 'import-item-main' },
-            h('span', { className: 'import-item-name' }, item.name,
-              item.duplicate && h('small', { className: 'tag' }, '已存在')),
-            h('small', { className: 'muted mono import-item-url' }, item.url),
-          ),
-        );
-      });
+        itemsContainer.replaceChildren(...rows);
+      };
 
-      const details = h('details', { className: 'import-group', open: expandedGroups.has(groupName) },
+      const isOpen = expandedGroups.has(groupName);
+      if (isOpen) mountRows();
+
+      const details = h('details', { className: 'import-group', open: isOpen },
         h('summary', { className: 'import-group-head' },
           h('span', { className: 'import-group-check', onClick: (e) => e.stopPropagation() }, groupCheck),
           h('strong', {}, groupName),
           groupCountEl,
         ),
-        h('div', { className: 'import-group-items' }, rows),
+        itemsContainer,
       );
       details.addEventListener('toggle', () => {
-        if (details.open) expandedGroups.add(groupName);
-        else expandedGroups.delete(groupName);
+        if (details.open) {
+          expandedGroups.add(groupName);
+          mountRows();
+        } else {
+          expandedGroups.delete(groupName);
+        }
       });
       return details;
     });
@@ -925,10 +936,12 @@ function buildMcpTopologyCard(items, ctx) {
     }
   };
   requestAnimationFrame(() => requestAnimationFrame(drawEdges));
+  let ro = null;
   if (typeof ResizeObserver === 'function') {
-    const ro = new ResizeObserver(drawEdges);
+    ro = new ResizeObserver(drawEdges);
     ro.observe(wrap);
   }
+  wrap._cleanup = () => ro?.disconnect();
   return wrap;
 }
 
@@ -950,13 +963,15 @@ async function mcpView(ctx) {
     item.snippet && h('pre', { className: 'mcp-snippet' }, renderJSONHighlighted(item.snippet)),
     h('small', { className: 'muted' }, '粘贴到 Claude Code、Codex、Antigravity、Cursor 等受信任的本机 AI 客户端配置文件中即可使用。'),
   ));
+  const topoCard = buildMcpTopologyCard(items, ctx);
   return {
     sections: [
-      buildMcpTopologyCard(items, ctx),
+      topoCard,
       cards.length
         ? h('div', { className: 'mcp-card-grid is-standalone' }, cards)
         : panel('', empty('没有可用的 MCP 配置', '本地应用提供配置后，可复制到受信任的本机客户端。'), null, { ariaLabel: '客户端接入' }),
     ],
+    restoreAppearance: () => topoCard._cleanup?.(),
   };
 }
 
@@ -2205,17 +2220,31 @@ async function settingsView(ctx) {
     submitBtn.disabled = !dirty;
     statusText.textContent = dirty ? '有未保存的设置修改，切离本页前请记得保存' : '所有设置均已保存';
   };
+  let previewRAF = 0;
+  let dirtyTimer = null;
   const preview = () => {
     const inputs = form.elements;
     applyPalette({ theme: inputs.namedItem('theme').value, glass: inputs.namedItem('glass').valueAsNumber,
       glassTransparency: inputs.namedItem('glassTransparency').valueAsNumber });
   };
+  const schedulePreview = () => {
+    if (previewRAF) return;
+    previewRAF = requestAnimationFrame(() => {
+      previewRAF = 0;
+      preview();
+    });
+  };
+  const scheduleSyncDirty = () => {
+    clearTimeout(dirtyTimer);
+    dirtyTimer = setTimeout(syncDirty, 70);
+  };
   form.addEventListener('input', ({ target }) => {
-    if (paletteInputs.includes(target.name)) preview();
-    syncDirty();
+    if (paletteInputs.includes(target.name)) schedulePreview();
+    scheduleSyncDirty();
   });
   form.addEventListener('change', ({ target }) => {
     if (paletteInputs.includes(target.name)) preview();
+    clearTimeout(dirtyTimer);
     syncDirty();
   });
   form.addEventListener('submit', (event) => {
@@ -2480,22 +2509,27 @@ async function aboutView(ctx) {
     actionRow.replaceChildren(...btns);
 
     if (state.releaseNotes) {
-      const pubText = state.publishedAt ? `发布于 ${formatSyncTime(state.publishedAt)}` : '';
-      const heading = state.latestVersion ? `最新发行说明 · v${state.latestVersion}` : '版本说明';
-      const cleanedNotes = String(state.releaseNotes || '')
-        .replace(/^\uFEFF?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+/i, '');
-      const mdBody = renderMarkdownDOM(cleanedNotes, {
-        onOpenURL: (url) => { void ctx.call('quick.openURL', { url }).catch(() => {}); },
-      });
-      notesPanel.replaceChildren(
-        h('div', { className: 'update-notes-head' },
-          h('strong', {}, heading),
-          pubText ? h('span', { className: 'muted' }, pubText) : null,
-        ),
-        h('div', { className: 'update-notes-body' }, mdBody),
-      );
+      const notesKey = `${state.latestVersion || ''}|${state.publishedAt || ''}|${state.releaseNotes}`;
+      if (notesPanel.dataset.renderedKey !== notesKey) {
+        notesPanel.dataset.renderedKey = notesKey;
+        const pubText = state.publishedAt ? `发布于 ${formatSyncTime(state.publishedAt)}` : '';
+        const heading = state.latestVersion ? `最新发行说明 · v${state.latestVersion}` : '版本说明';
+        const cleanedNotes = String(state.releaseNotes || '')
+          .replace(/^\uFEFF?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+/i, '');
+        const mdBody = renderMarkdownDOM(cleanedNotes, {
+          onOpenURL: (url) => { void ctx.call('quick.openURL', { url }).catch(() => {}); },
+        });
+        notesPanel.replaceChildren(
+          h('div', { className: 'update-notes-head' },
+            h('strong', {}, heading),
+            pubText ? h('span', { className: 'muted' }, pubText) : null,
+          ),
+          h('div', { className: 'update-notes-body' }, mdBody),
+        );
+      }
       notesPanel.hidden = false;
     } else {
+      notesPanel.dataset.renderedKey = '';
       notesPanel.hidden = true;
       notesPanel.replaceChildren();
     }

@@ -105,6 +105,36 @@ func BenchmarkQuickSnapshotAndSearchHotPaths(b *testing.B) {
 			_ = winsys.RankFileSearchItems(items, "clouddoc", rules)
 		}
 	})
+	b.Run("configList60", func(b *testing.B) {
+		raw := json.RawMessage(`{"query":""}`)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := s.Call(ctx, "config.list", raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("favoriteList40", func(b *testing.B) {
+		raw := json.RawMessage(`{"query":""}`)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := s.Call(ctx, "favorite.list", raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("recordQuickUseAsync", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = s.recordQuickUse("config:bench-1", "mysql")
+		}
+	})
+	b.Run("compileHanziPinyinCached", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = winsys.CompileHanziPinyinQuery("zhoubao docx")
+		}
+	})
 }
 
 func mustBench(b *testing.B, s *Service, action string, payload any) {

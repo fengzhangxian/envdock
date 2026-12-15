@@ -582,9 +582,13 @@ func ListDirectoryItems(dir string, limit int) ([]DirectoryItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	items := make([]DirectoryItem, 0, min(len(entries), limit))
+	type sortRow struct {
+		item    DirectoryItem
+		nameLow string
+	}
+	rows := make([]sortRow, 0, min(len(entries), limit))
 	for _, entry := range entries {
-		if len(items) >= limit {
+		if len(rows) >= limit {
 			break
 		}
 		name := entry.Name()
@@ -598,21 +602,28 @@ func ListDirectoryItems(dir string, limit int) ([]DirectoryItem, error) {
 				size = info.Size()
 			}
 		}
-		items = append(items, DirectoryItem{
-			Name:       name,
-			Dir:        clean,
-			Path:       full,
-			IsDir:      isDir,
-			Size:       size,
-			ModifiedAt: modAt,
+		rows = append(rows, sortRow{
+			item: DirectoryItem{
+				Name:       name,
+				Dir:        clean,
+				Path:       full,
+				IsDir:      isDir,
+				Size:       size,
+				ModifiedAt: modAt,
+			},
+			nameLow: fastToLowerASCII(name),
 		})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].IsDir != items[j].IsDir {
-			return items[i].IsDir
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].item.IsDir != rows[j].item.IsDir {
+			return rows[i].item.IsDir
 		}
-		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+		return rows[i].nameLow < rows[j].nameLow
 	})
+	items := make([]DirectoryItem, len(rows))
+	for i := range rows {
+		items[i] = rows[i].item
+	}
 	return items, nil
 }
 
@@ -630,11 +641,8 @@ func InspectFileDialog(hwnd uintptr) (FileDialogInfo, bool) {
 	if windowClassName(hwnd) != "#32770" {
 		return FileDialogInfo{}, false
 	}
-	editHwnd := findFileDialogEdit(hwnd)
-	if editHwnd == 0 {
-		return FileDialogInfo{}, false
-	}
-	if !hasFileDialogShellView(hwnd) {
+	editHwnd, hasShell := inspectFileDialogChildren(hwnd)
+	if editHwnd == 0 || !hasShell {
 		return FileDialogInfo{}, false
 	}
 	rc, ok := getWindowRectWin(hwnd)
@@ -652,12 +660,24 @@ func InspectFileDialog(hwnd uintptr) (FileDialogInfo, bool) {
 }
 
 var (
-	enumDialogEditMu     sync.Mutex
-	enumDialogEditResult uintptr
-	enumDialogComboRes   uintptr
-	enumDialogEditScore  int
-	enumDialogEditCB     = syscall.NewCallback(func(child uintptr, _ uintptr) uintptr {
-		if windowClassName(child) != "Edit" {
+	enumDialogEditMu        sync.Mutex
+	enumDialogEditResult    uintptr
+	enumDialogComboRes      uintptr
+	enumDialogEditScore     int
+	enumDialogShellFound    bool
+	enumDialogCheckShell    bool
+	enumDialogEditCB        = syscall.NewCallback(func(child uintptr, _ uintptr) uintptr {
+		cls := windowClassName(child)
+		if enumDialogCheckShell && !enumDialogShellFound {
+			if cls == "SHELLDLL_DefView" || cls == "DUIViewWndClassName" || cls == "DirectUIHWND" {
+				enumDialogShellFound = true
+				if enumDialogEditScore == 13 {
+					return 0
+				}
+				return 1
+			}
+		}
+		if cls != "Edit" {
 			return 1
 		}
 		id, _, _ := procGetDlgCtrlID.Call(child)
@@ -685,9 +705,6 @@ var (
 		parCls := windowClassName(par)
 		gp, _, _ := procGetParent.Call(par)
 		gpCls := windowClassName(gp)
-		// Match modern Win10/11 Common Item Dialogs (FloatNotifySink -> ComboBox -> Edit[1001]),
-		// standard ComboBoxEx32 -> ComboBox -> Edit, and legacy GetOpenFileName Edit (1148/1152).
-		// Prefer visible edits without rejecting a newly mounting FloatNotifySink edit.
 		score := 0
 		switch {
 		case parCls == "ComboBox" && gpCls == "FloatNotifySink":
@@ -711,7 +728,7 @@ var (
 			} else {
 				enumDialogComboRes = 0
 			}
-			if score == 13 {
+			if score == 13 && (!enumDialogCheckShell || enumDialogShellFound) {
 				return 0
 			}
 		}
@@ -719,13 +736,24 @@ var (
 	})
 )
 
-func findFileDialogEdit(dlgHwnd uintptr) uintptr {
-	ed, _ := findFileDialogEditAndCombo(dlgHwnd)
-	return ed
+// inspectFileDialogChildren finds both the filename Edit control and the shell
+// list view in a single EnumChildWindows walk, halving Win32 enumeration cost.
+func inspectFileDialogChildren(dlgHwnd uintptr) (uintptr, bool) {
+	if ed, _ := findLegacyFileDialogEdit(dlgHwnd); ed != 0 {
+		return ed, hasFileDialogShellView(dlgHwnd)
+	}
+	enumDialogEditMu.Lock()
+	defer enumDialogEditMu.Unlock()
+	enumDialogEditResult = 0
+	enumDialogComboRes = 0
+	enumDialogEditScore = 0
+	enumDialogShellFound = false
+	enumDialogCheckShell = true
+	_, _, _ = procEnumChildWindows.Call(dlgHwnd, enumDialogEditCB, 0)
+	return enumDialogEditResult, enumDialogShellFound
 }
 
-func findFileDialogEditAndCombo(dlgHwnd uintptr) (uintptr, uintptr) {
-	// Fast path for direct legacy control IDs 1148 (cmb13) and 1152 (edt1).
+func findLegacyFileDialogEdit(dlgHwnd uintptr) (uintptr, uintptr) {
 	for _, ctrlID := range []uintptr{1148, 1152} {
 		ctrl, _, _ := procGetDlgItem.Call(dlgHwnd, ctrlID)
 		if ctrl == 0 {
@@ -752,13 +780,25 @@ func findFileDialogEditAndCombo(dlgHwnd uintptr) (uintptr, uintptr) {
 			}
 		}
 	}
-	// Recursive search for Windows 10/11 Common Item Dialogs where the filename
-	// ComboBox -> Edit(1001) lives inside DUIViewWndClassName -> DirectUIHWND -> FloatNotifySink.
+	return 0, 0
+}
+
+func findFileDialogEdit(dlgHwnd uintptr) uintptr {
+	ed, _ := findFileDialogEditAndCombo(dlgHwnd)
+	return ed
+}
+
+func findFileDialogEditAndCombo(dlgHwnd uintptr) (uintptr, uintptr) {
+	if ed, cb := findLegacyFileDialogEdit(dlgHwnd); ed != 0 {
+		return ed, cb
+	}
 	enumDialogEditMu.Lock()
 	defer enumDialogEditMu.Unlock()
 	enumDialogEditResult = 0
 	enumDialogComboRes = 0
 	enumDialogEditScore = 0
+	enumDialogShellFound = false
+	enumDialogCheckShell = false
 	_, _, _ = procEnumChildWindows.Call(dlgHwnd, enumDialogEditCB, 0)
 	return enumDialogEditResult, enumDialogComboRes
 }

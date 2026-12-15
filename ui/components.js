@@ -82,25 +82,32 @@ const iconPaths = {
   x: ['M18 6L6 18', 'M6 6l12 12'],
 };
 
+const iconSvgTemplateCache = new Map();
+
 export function iconGlyph(icon, size = 15) {
   const wrap = h('span', { className: 'glyph', 'aria-hidden': 'true' });
   const paths = iconPaths[icon];
   if (!paths) return wrap;
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', String(size));
-  svg.setAttribute('height', String(size));
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  for (const d of paths) {
-    const path = document.createElementNS(SVG_NS, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
+  const cacheKey = `${icon}:${size}`;
+  let tpl = iconSvgTemplateCache.get(cacheKey);
+  if (!tpl) {
+    tpl = document.createElementNS(SVG_NS, 'svg');
+    tpl.setAttribute('viewBox', '0 0 24 24');
+    tpl.setAttribute('width', String(size));
+    tpl.setAttribute('height', String(size));
+    tpl.setAttribute('fill', 'none');
+    tpl.setAttribute('stroke', 'currentColor');
+    tpl.setAttribute('stroke-width', '1.8');
+    tpl.setAttribute('stroke-linecap', 'round');
+    tpl.setAttribute('stroke-linejoin', 'round');
+    for (const d of paths) {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', d);
+      tpl.appendChild(path);
+    }
+    iconSvgTemplateCache.set(cacheKey, tpl);
   }
-  wrap.appendChild(svg);
+  wrap.appendChild(tpl.cloneNode(true));
   return wrap;
 }
 
@@ -364,16 +371,24 @@ export function filterStatus(onReset) {
 }
 
 // sortBy returns a sorted copy; accessors map a column key to its value.
+// Uses Schwartzian transform so accessor evaluation is strictly O(N) instead of O(N log N).
 export function sortBy(items, key, direction, accessors) {
   const read = accessors?.[key];
-  if (!read) return items;
+  if (!read || items.length <= 1) return items;
   const factor = direction === 'desc' ? -1 : 1;
-  return [...items].sort((left, right) => {
-    const a = read(left);
-    const b = read(right);
-    if (typeof a === 'number' && typeof b === 'number') return (a - b) * factor;
-    return zhCollator.compare(String(a ?? ''), String(b ?? '')) * factor;
+  const decorated = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const raw = read(items[i]);
+    const isNum = typeof raw === 'number';
+    decorated[i] = { item: items[i], isNum, val: isNum ? raw : String(raw ?? '') };
+  }
+  decorated.sort((left, right) => {
+    if (left.isNum && right.isNum) return (left.val - right.val) * factor;
+    return zhCollator.compare(String(left.val), String(right.val)) * factor;
   });
+  const out = new Array(decorated.length);
+  for (let i = 0; i < decorated.length; i++) out[i] = decorated[i].item;
+  return out;
 }
 
 function columnCell(column, sort) {
@@ -610,22 +625,33 @@ export const safeFavicon = (value) => typeof value === 'string' && /^data:image\
 export const isWebAddress = (value) => /^https?:\/\//i.test(String(value || '').trim());
 
 const TRACKING_QUERY_PARAM_RE = /^(?:utm_.*|vfm|fv|r_area|r_source|bkt|vfrm|spm|spm_id_from|vd_source|fbclid|gclid|igshid|mc_cid|mc_eid|from|ref)$/i;
+const siteHostInfoCache = new Map();
 
 export function siteHostInfo(rawURL) {
+  const key = String(rawURL || '');
+  const cached = siteHostInfoCache.get(key);
+  if (cached) return cached;
+  let info;
   try {
-    const u = new URL(rawURL);
+    const u = new URL(key);
     const host = u.hostname.replace(/^www\./i, '');
-    const cleanParams = new URLSearchParams();
-    for (const [k, v] of u.searchParams.entries()) {
-      if (!TRACKING_QUERY_PARAM_RE.test(k)) cleanParams.append(k, v);
+    let qs = '';
+    if (u.search) {
+      const cleanParams = new URLSearchParams();
+      for (const [k, v] of u.searchParams.entries()) {
+        if (!TRACKING_QUERY_PARAM_RE.test(k)) cleanParams.append(k, v);
+      }
+      qs = cleanParams.toString();
     }
-    const qs = cleanParams.toString();
     const pathPart = u.pathname === '/' ? '' : u.pathname;
     const rest = pathPart + (qs ? `?${qs}` : '') + u.hash;
-    return { host, display: host + rest };
+    info = { host, display: host + rest };
   } catch {
-    return { host: '', display: String(rawURL || '') };
+    info = { host: '', display: key };
   }
+  if (siteHostInfoCache.size >= 512) siteHostInfoCache.clear();
+  siteHostInfoCache.set(key, info);
+  return info;
 }
 
 export function siteAvatarSpec(name, seed, twoChar = false) {
@@ -672,9 +698,23 @@ export function cardBatchBar({ selection, visibleIds, commands, selectAllLabel =
   return { node, update };
 }
 
+const faviconMissingKeys = new Set();
+const faviconPendingKeys = new Set();
+
+export function clearFaviconNegativeCache() {
+  faviconMissingKeys.clear();
+  faviconPendingKeys.clear();
+}
+
 export function loadTwoPhaseFavicons({ ctx, action, cache, entries, isStale }) {
-  const missing = entries.filter((entry) => entry.cacheKey && !cache.has(entry.cacheKey));
+  const missing = entries.filter((entry) => (
+    entry.cacheKey
+    && !cache.has(entry.cacheKey)
+    && !faviconMissingKeys.has(entry.cacheKey)
+    && !faviconPendingKeys.has(entry.cacheKey)
+  ));
   if (!missing.length) return;
+  for (const entry of missing) faviconPendingKeys.add(entry.cacheKey);
   const byId = new Map(missing.map((entry) => [entry.id, entry]));
   const ids = missing.map((entry) => entry.id);
   const applyMap = (iconsObj) => {
@@ -688,21 +728,41 @@ export function loadTwoPhaseFavicons({ ctx, action, cache, entries, isStale }) {
         if (oldest !== undefined) cache.delete(oldest);
       }
       cache.set(entry.cacheKey, safe);
+      faviconMissingKeys.delete(entry.cacheKey);
       entry.applyFavicon(safe);
     }
   };
+  const releasePending = () => {
+    for (const entry of missing) faviconPendingKeys.delete(entry.cacheKey);
+  };
   void ctx.call(action, { ids, fetchRemote: false })
     .then((res) => {
-      if (isStale() || !ctx.active()) return;
+      if (isStale() || !ctx.active()) {
+        releasePending();
+        return;
+      }
       applyMap(res?.icons);
-      const stillMissing = missing.filter((entry) => !cache.has(entry.cacheKey)).map((entry) => entry.id);
-      if (!stillMissing.length) return;
-      return ctx.call(action, { ids: stillMissing, fetchRemote: true }).then((remoteRes) => {
-        if (isStale() || !ctx.active()) return;
-        applyMap(remoteRes?.icons);
+      const stillMissingEntries = missing.filter((entry) => !cache.has(entry.cacheKey));
+      if (!stillMissingEntries.length) {
+        releasePending();
+        return;
+      }
+      return ctx.call(action, { ids: stillMissingEntries.map((entry) => entry.id), fetchRemote: true }).then((remoteRes) => {
+        if (!isStale() && ctx.active()) {
+          applyMap(remoteRes?.icons);
+          for (const entry of stillMissingEntries) {
+            if (!cache.has(entry.cacheKey)) {
+              if (faviconMissingKeys.size >= 512) faviconMissingKeys.clear();
+              faviconMissingKeys.add(entry.cacheKey);
+            }
+          }
+        }
+        releasePending();
       });
     })
-    .catch(() => {});
+    .catch(() => {
+      releasePending();
+    });
 }
 
 export function pageSlice(items, index, size = 50) {

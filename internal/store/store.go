@@ -200,6 +200,17 @@ func (s *Store) readerDB() *sql.DB {
 }
 
 func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
+	if err := s.transactNoSeq(ctx, run); err != nil {
+		return err
+	}
+	s.writeSeq.Add(1)
+	return nil
+}
+
+// transactNoSeq commits a transaction without bumping writeSeq. Used for audit
+// log inserts and retention prunes so read-only MCP/audit operations never
+// invalidate in-memory record caches (configs, favorites, settings, snapshots).
+func (s *Store) transactNoSeq(ctx context.Context, run func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -208,11 +219,7 @@ func (s *Store) transact(ctx context.Context, run func(*sql.Tx) error) error {
 	if err := run(tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.writeSeq.Add(1)
-	return nil
+	return tx.Commit()
 }
 
 func validKey(value string) bool {
@@ -319,8 +326,22 @@ func (s *Store) Delete(ctx context.Context, kind string, ids []string) error {
 		return nil
 	}
 	return s.transact(ctx, func(tx *sql.Tx) error {
-		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE kind = ? AND id = ?`, kind, id); err != nil {
+		const chunkSize = 200
+		for start := 0; start < len(ids); start += chunkSize {
+			end := min(start+chunkSize, len(ids))
+			chunk := ids[start:end]
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, kind)
+			var ph strings.Builder
+			ph.Grow(len(chunk) * 2)
+			for i, id := range chunk {
+				if i > 0 {
+					ph.WriteByte(',')
+				}
+				ph.WriteByte('?')
+				args = append(args, id)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE kind = ? AND id IN (`+ph.String()+`)`, args...); err != nil {
 				return err
 			}
 		}

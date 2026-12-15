@@ -36,32 +36,40 @@ func (s *Service) environment(action string, raw json.RawMessage, ai bool) (any,
 		return nil, errors.New("请选择有效的环境变量作用域")
 	}
 	if action == "env.list" {
-		v, e := winsys.ListEnv(p.Scope, p.Query)
-		if v == nil {
-			v = []winsys.Variable{}
+		userVars, sysVars := s.cachedEnvLists()
+		src := userVars
+		if p.Scope == "system" {
+			src = sysVars
 		}
+		q := strings.ToLower(strings.TrimSpace(p.Query))
+		v := make([]winsys.Variable, 0, len(src))
 		if ai && p.Scope == "system" {
-			if p.IncludeValues && strings.TrimSpace(p.Query) == "" {
+			if p.IncludeValues && q == "" {
 				return nil, errors.New("读取系统变量原值需要指定变量名称")
 			}
-			// 脱敏时只允许按名称匹配，避免用原值匹配结果反推受保护的值。
-			if !p.IncludeValues && strings.TrimSpace(p.Query) != "" {
-				query := strings.ToLower(strings.TrimSpace(p.Query))
-				matched := v[:0]
-				for _, item := range v {
-					if strings.Contains(strings.ToLower(item.Name), query) {
-						matched = append(matched, item)
+			for _, item := range src {
+				if q != "" {
+					if !p.IncludeValues {
+						if !strings.Contains(strings.ToLower(item.Name), q) {
+							continue
+						}
+					} else if !strings.Contains(strings.ToLower(item.Name), q) && !strings.Contains(strings.ToLower(item.Value), q) {
+						continue
 					}
 				}
-				v = matched
+				if !p.IncludeValues || !strings.EqualFold(strings.TrimSpace(p.Query), item.Name) {
+					item.Value = "[已脱敏]"
+				}
+				v = append(v, item)
 			}
-			for i := range v {
-				if !p.IncludeValues || !strings.EqualFold(strings.TrimSpace(p.Query), v[i].Name) {
-					v[i].Value = "[已脱敏]"
+		} else {
+			for _, item := range src {
+				if q == "" || strings.Contains(strings.ToLower(item.Name), q) || strings.Contains(strings.ToLower(item.Value), q) {
+					v = append(v, item)
 				}
 			}
 		}
-		return wrapItems(v), e
+		return wrapItems(v), nil
 	}
 	if ai && p.Scope == "system" {
 		return nil, errors.New("系统级环境变量只能在桌面界面修改")
@@ -111,7 +119,7 @@ func (s *Service) favorite(ctx context.Context, action string, raw json.RawMessa
 	}
 	switch action {
 	case "favorite.list":
-		items, e := list[Favorite](ctx, s.store, "favorite")
+		_, items, _, _, e := s.cachedStoreRecords(ctx)
 		if e != nil {
 			return nil, e
 		}

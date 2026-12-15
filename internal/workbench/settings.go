@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
-	"envdock/internal/middleware"
 	"envdock/internal/store"
 	"envdock/internal/winsys"
 )
@@ -48,19 +48,16 @@ func (s *Service) readStoredSettings(ctx context.Context) (Settings, error) {
 		return cloneSettings(cached.cfg), nil
 	}
 	cfg := Defaults()
-	rs, e := s.store.List(ctx, "settings")
-	if e != nil {
+	rec, e := s.store.Get(ctx, "settings", "desktop")
+	if e != nil && !errors.Is(e, store.ErrNotFound) {
 		return cfg, e
 	}
-	for _, r := range rs {
-		if r.ID == "desktop" {
-			decoded, decodeErr := decodeSettings(r.Data)
-			if decodeErr != nil {
-				return Defaults(), fmt.Errorf("%w：%v", errCorruptSettings, decodeErr)
-			}
-			cfg = decoded
-			break
+	if e == nil {
+		decoded, decodeErr := decodeSettings(rec.Data)
+		if decodeErr != nil {
+			return Defaults(), fmt.Errorf("%w：%v", errCorruptSettings, decodeErr)
 		}
+		cfg = decoded
 	}
 	s.settingsCache.Store(&cachedSettingsEntry{seq: curSeq, cfg: cloneSettings(cfg)})
 	return cfg, nil
@@ -76,6 +73,34 @@ func (s *Service) StartupSettings(ctx context.Context) (Settings, error) {
 	return cfg, e
 }
 
+const autostartCacheTTL = 15 * time.Second
+
+func (s *Service) cachedAutostart() (bool, error) {
+	s.autostartMu.Lock()
+	if !s.autostartAt.IsZero() && time.Since(s.autostartAt) < autostartCacheTTL {
+		v := s.autostartVal
+		s.autostartMu.Unlock()
+		return v, nil
+	}
+	s.autostartMu.Unlock()
+
+	v, err := winsys.Autostart()
+	if err == nil {
+		s.autostartMu.Lock()
+		s.autostartVal = v
+		s.autostartAt = time.Now()
+		s.autostartMu.Unlock()
+	}
+	return v, err
+}
+
+func (s *Service) setCachedAutostart(v bool) {
+	s.autostartMu.Lock()
+	s.autostartVal = v
+	s.autostartAt = time.Now()
+	s.autostartMu.Unlock()
+}
+
 // readSettings reports a corrupt settings record instead of silently using
 // defaults, so background pruning is never run with a policy the user did not
 // choose.
@@ -85,7 +110,7 @@ func (s *Service) readSettings(ctx context.Context) (Settings, error) {
 		return cfg, e
 	}
 	// 自动启动状态只是展示信息；查询失败不应阻止应用启动。
-	if autostart, autostartErr := winsys.Autostart(); autostartErr == nil {
+	if autostart, autostartErr := s.cachedAutostart(); autostartErr == nil {
 		cfg.Autostart = autostart
 	}
 	return cfg, nil
@@ -242,6 +267,7 @@ func (s *Service) saveSettingsLocked(ctx context.Context, raw json.RawMessage) (
 			}
 			return Settings{}, e
 		}
+		s.setCachedAutostart(cfg.Autostart)
 	}
 	if e = put(ctx, s.store, "settings", "desktop", cfg); e != nil {
 		if cfg.Autostart != old.Autostart {
@@ -419,30 +445,46 @@ func (s *Service) localData(ctx context.Context, action string, raw json.RawMess
 		if more {
 			rs = rs[:p.Limit]
 		}
-		// 按每条日志的 action 前缀精准按主键查询对象名称，避免全表反序列化。
-		targetNames := make(map[string]string)
-		seenTarget := make(map[string]bool)
-		for _, r := range rs {
-			if r.TargetID == "" || seenTarget[r.TargetID] {
-				continue
+		// 优先复用 cachedStoreRecords 批量解析对象名称，避免 N+1 SQLite 查询。
+		targetNames := make(map[string]string, len(rs))
+		cfgs, _, mws, scs, cacheErr := s.cachedStoreRecords(ctx)
+		if cacheErr == nil {
+			cfgMap := make(map[string]Config, len(cfgs))
+			for _, c := range cfgs {
+				cfgMap[c.ID] = c
 			}
-			seenTarget[r.TargetID] = true
-			switch {
-			case strings.HasPrefix(r.Action, "config_"):
-				if c, err := get[Config](ctx, s.store, "config", r.TargetID); err == nil {
-					if c.Environment != "" {
-						targetNames[r.TargetID] = fmt.Sprintf("%s（%s）", c.Name, c.Environment)
-					} else {
-						targetNames[r.TargetID] = c.Name
+			mwMap := make(map[string]string, len(mws))
+			for _, m := range mws {
+				mwMap[m.ID] = m.Name
+			}
+			scMap := make(map[string]string, len(scs))
+			for _, sc := range scs {
+				scMap[sc.ID] = sc.Name
+			}
+			for _, r := range rs {
+				if r.TargetID == "" {
+					continue
+				}
+				if _, ok := targetNames[r.TargetID]; ok {
+					continue
+				}
+				switch {
+				case strings.HasPrefix(r.Action, "config_"):
+					if c, ok := cfgMap[r.TargetID]; ok {
+						if c.Environment != "" {
+							targetNames[r.TargetID] = fmt.Sprintf("%s（%s）", c.Name, c.Environment)
+						} else {
+							targetNames[r.TargetID] = c.Name
+						}
 					}
-				}
-			case strings.HasPrefix(r.Action, "middleware_"):
-				if m, err := get[middleware.Instance](ctx, s.store, "middleware", r.TargetID); err == nil {
-					targetNames[r.TargetID] = m.Name
-				}
-			case strings.HasPrefix(r.Action, "scene_"):
-				if sc, err := get[Scene](ctx, s.store, "scene", r.TargetID); err == nil {
-					targetNames[r.TargetID] = sc.Name
+				case strings.HasPrefix(r.Action, "middleware_"):
+					if name, ok := mwMap[r.TargetID]; ok {
+						targetNames[r.TargetID] = name
+					}
+				case strings.HasPrefix(r.Action, "scene_"):
+					if name, ok := scMap[r.TargetID]; ok {
+						targetNames[r.TargetID] = name
+					}
 				}
 			}
 		}

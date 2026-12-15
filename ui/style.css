@@ -2471,10 +2471,9 @@ select {
   .stage-control-ribbon { flex-wrap: wrap; }
 }
 
-/* Translucent Frosted Table Header + Subtle Row Dividers (Env & Audit) */
+/* Translucent Table Header + Subtle Row Dividers (Env & Audit) */
 thead {
-  background: color-mix(in srgb, var(--canvas) 74%, var(--surface) 26%);
-  backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--canvas) 92%, var(--surface) 8%);
 }
 tbody tr + tr { border-top: 1px solid color-mix(in srgb, var(--line) 54%, transparent); }
 .env-masked-wrap { display: inline-flex; align-items: center; gap: 10px; }

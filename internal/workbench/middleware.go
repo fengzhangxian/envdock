@@ -257,8 +257,17 @@ func (s *Service) invalidateMiddlewareListCache() {
 	s.mwListCacheMu.Unlock()
 }
 
+type mwListInflight struct {
+	done chan struct{}
+	seq  uint64
+	val  any
+	err  error
+}
+
 // listMiddleware probes outside the global lock so a control waiting on one
 // entry cannot stall controls or edits of other entries behind a status read.
+// Concurrent callers at the same store WriteSeq share a single in-flight probe
+// to prevent UI / QuickSearch / MCP stampedes.
 func (s *Service) listMiddleware(ctx context.Context) (any, error) {
 	curSeq := s.store.WriteSeq()
 	s.mwListCacheMu.Lock()
@@ -267,8 +276,36 @@ func (s *Service) listMiddleware(ctx context.Context) (any, error) {
 		s.mwListCacheMu.Unlock()
 		return val, nil
 	}
+	if fl := s.mwListFlight; fl != nil && fl.seq == curSeq {
+		s.mwListCacheMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.val, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &mwListInflight{done: make(chan struct{}), seq: curSeq}
+	s.mwListFlight = fl
 	s.mwListCacheMu.Unlock()
 
+	val, err := s.probeMiddlewareList(ctx, curSeq)
+	fl.val, fl.err = val, err
+	s.mwListCacheMu.Lock()
+	if s.mwListFlight == fl {
+		s.mwListFlight = nil
+	}
+	if err == nil && s.store.WriteSeq() == curSeq {
+		s.mwListCacheSeq = curSeq
+		s.mwListCacheAt = time.Now()
+		s.mwListCacheVal = val
+	}
+	s.mwListCacheMu.Unlock()
+	close(fl.done)
+	return val, err
+}
+
+func (s *Service) probeMiddlewareList(ctx context.Context, _ uint64) (any, error) {
 	if err := s.lockMiddleware(ctx); err != nil {
 		return nil, err
 	}
@@ -319,15 +356,7 @@ func (s *Service) listMiddleware(ctx context.Context) (any, error) {
 		}
 		rows[i].Detail = strings.Join(detail, "；")
 	}
-	wrapped := wrapItems(rows)
-	s.mwListCacheMu.Lock()
-	if s.store.WriteSeq() == curSeq {
-		s.mwListCacheSeq = curSeq
-		s.mwListCacheAt = time.Now()
-		s.mwListCacheVal = wrapped
-	}
-	s.mwListCacheMu.Unlock()
-	return wrapped, nil
+	return wrapItems(rows), nil
 }
 
 // resolveMiddlewareTargets re-reads saved targets under the global lock and

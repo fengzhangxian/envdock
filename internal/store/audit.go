@@ -46,7 +46,7 @@ func (s *Store) Audit(ctx context.Context, entry Entry) error {
 	if err != nil {
 		return err
 	}
-	return s.transact(ctx, func(tx *sql.Tx) error {
+	return s.transactNoSeq(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, action, kind, target_id, result, details)
 			VALUES (?, ?, ?, ?, ?, ?)`, entry.Time.UnixMilli(), entry.Action, entry.Kind, entry.TargetID, entry.Result, details); err != nil {
 			return err
@@ -185,7 +185,7 @@ func (s *Store) Prune(ctx context.Context, days, max int) error {
 	if max == 0 {
 		max = DefaultAuditMax
 	}
-	return s.transact(ctx, func(tx *sql.Tx) error {
+	return s.transactNoSeq(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE audit_policy SET days = ?, max_entries = ? WHERE id = 1`, days, max); err != nil {
 			return err
 		}

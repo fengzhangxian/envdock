@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,10 +49,16 @@ type processSnapshot struct {
 	children map[uint32][]uint32
 }
 
+var lastProcessSnapshotSize atomic.Uint32
+
 // Read PPID and creation time together from the same system snapshot, rather
 // than trying to match a Toolhelp PID to a process opened later by timestamp order alone.
 func snapshotProcesses(ctx context.Context) (processSnapshot, error) {
-	for size := uint32(256 << 10); size <= 32<<20; {
+	initSize := lastProcessSnapshotSize.Load()
+	if initSize < 256<<10 || initSize > 32<<20 {
+		initSize = 512 << 10
+	}
+	for size := initSize; size <= 32<<20; {
 		if err := ctx.Err(); err != nil {
 			return processSnapshot{}, err
 		}
@@ -59,7 +66,7 @@ func snapshotProcesses(ctx context.Context) (processSnapshot, error) {
 		var used uint32
 		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&data[0]), size, &used)
 		if err == windows.STATUS_INFO_LENGTH_MISMATCH {
-			size = max(used, size*2)
+			size = max(used+64<<10, size*2)
 			continue
 		}
 		if err != nil {
@@ -67,6 +74,9 @@ func snapshotProcesses(ctx context.Context) (processSnapshot, error) {
 		}
 		if used > size {
 			return processSnapshot{}, fmt.Errorf("进程快照大小无效：%d", used)
+		}
+		if next := used + 128<<10; next <= 32<<20 {
+			lastProcessSnapshotSize.Store(next)
 		}
 		return parseProcessSnapshot(ctx, data[:used])
 	}

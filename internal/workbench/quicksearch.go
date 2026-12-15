@@ -299,6 +299,11 @@ func (s *Service) currentQuickSnapshotEpoch() uint64 {
 }
 
 func (s *Service) cachedStoreRecords(ctx context.Context) ([]Config, []Favorite, []middlewareRow, []Scene, error) {
+	if s.store == nil {
+		// Panic on the caller goroutine (not inside child goroutines) so Service.call's
+		// top-level recover() cleanly converts a nil store into an error instead of crashing.
+		panic("workbench: store is nil")
+	}
 	seq := s.store.WriteSeq()
 	s.snapshotCacheMu.Lock()
 	if s.snapshotStoreSeq == seq && s.snapshotConfigs != nil {
@@ -412,11 +417,12 @@ func (s *Service) quickSnapshotRequest(ctx context.Context, raw json.RawMessage)
 			activeDialog = &info
 		}
 		curEpoch := s.currentQuickSnapshotEpoch()
-		if sinceEpoch == curEpoch && activeDialog == nil {
+		if sinceEpoch == curEpoch {
 			return map[string]any{
 				"unchanged":              true,
 				"snapshotEpoch":          curEpoch,
 				"faviconEpoch":           s.faviconEpoch.Load(),
+				"activeDialog":           activeDialog,
 				"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError(),
 			}, nil
 		}
@@ -846,19 +852,32 @@ func (s *Service) recordQuickUse(rawKey, rawQuery string) UsageStat {
 	snap := buildQuickUsageSnapshotLocked(s.usage, prevRecent, prevAt, false)
 	s.usageSnap.Store(snap)
 	s.snapshotEpoch.Add(1)
-
-	path := s.quickUsagePath()
-	var data []byte
-	if path != "" {
-		data, _ = json.Marshal(s.usage)
-	}
+	s.scheduleUsageFlushLocked()
 	result := cloneUsageStat(stat)
 	s.usageMu.Unlock()
-
-	if len(data) > 0 {
-		s.persistQuickUsageBytes(path, data)
-	}
 	return result
+}
+
+func (s *Service) scheduleUsageFlushLocked() {
+	if s.quickUsagePath() == "" {
+		return
+	}
+	if s.usageFlushTimer != nil {
+		s.usageFlushTimer.Reset(500 * time.Millisecond)
+		return
+	}
+	s.usageFlushTimer = time.AfterFunc(500*time.Millisecond, func() {
+		s.usageMu.Lock()
+		path := s.quickUsagePath()
+		var data []byte
+		if path != "" && s.usageLoaded {
+			data, _ = json.Marshal(s.usage)
+		}
+		s.usageMu.Unlock()
+		if len(data) > 0 {
+			s.persistQuickUsageBytes(path, data)
+		}
+	})
 }
 
 func (s *Service) resetQuickUse(rawKey string) {

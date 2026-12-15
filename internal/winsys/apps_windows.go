@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -481,60 +482,74 @@ func enumerateAppsFolder() []InstalledApp {
 	enum := (*iEnumShellItems)(enumPtr)
 
 	var out []InstalledApp
+	const batchSize = 64
+	var batch [batchSize]*iShellItem
 	for len(out) < 2000 {
-		var item *iShellItem
 		var fetched uint32
 		r1, _, _ := syscall.SyscallN(
 			enum.vtbl.next,
 			uintptr(enumPtr),
-			1,
-			uintptr(unsafe.Pointer(&item)),
+			batchSize,
+			uintptr(unsafe.Pointer(&batch[0])),
 			uintptr(unsafe.Pointer(&fetched)),
 		)
-		if int32(r1) != 0 || fetched == 0 || item == nil {
+		if int32(r1) < 0 || fetched == 0 {
 			break
 		}
-		name := shellItemDisplayName(item, sigdnNormalDisplay)
-		parsing := shellItemDisplayName(item, sigdnParentRelativeParsing)
-		comRelease(unsafe.Pointer(item))
+		for i := uint32(0); i < fetched; i++ {
+			item := batch[i]
+			batch[i] = nil
+			if item == nil {
+				continue
+			}
+			name := shellItemDisplayName(item, sigdnNormalDisplay)
+			parsing := shellItemDisplayName(item, sigdnParentRelativeParsing)
+			comRelease(unsafe.Pointer(item))
 
-		name = strings.TrimSpace(name)
-		parsing = strings.TrimSpace(parsing)
-		if name == "" || parsing == "" || isNoiseAppName(name) || isNoiseTargetPath(parsing, "") {
-			continue
-		}
+			if len(out) >= 2000 {
+				continue
+			}
+			name = strings.TrimSpace(name)
+			parsing = strings.TrimSpace(parsing)
+			if name == "" || parsing == "" || isNoiseAppName(name) || isNoiseTargetPath(parsing, "") {
+				continue
+			}
 
-		kind := "desktop"
-		var targetPath string
-		var kwParts []string
-		if strings.Contains(parsing, "!") {
-			kind = "store"
-			if prefix, _, ok := strings.Cut(parsing, "_"); ok {
-				prefix = strings.TrimPrefix(prefix, "Microsoft.")
-				if prefix != "" && !strings.EqualFold(prefix, name) {
-					kwParts = append(kwParts, prefix)
+			kind := "desktop"
+			var targetPath string
+			var kwParts []string
+			if strings.Contains(parsing, "!") {
+				kind = "store"
+				if prefix, _, ok := strings.Cut(parsing, "_"); ok {
+					prefix = strings.TrimPrefix(prefix, "Microsoft.")
+					if prefix != "" && !strings.EqualFold(prefix, name) {
+						kwParts = append(kwParts, prefix)
+					}
+				}
+			} else if filepath.IsAbs(parsing) {
+				targetPath = filepath.Clean(parsing)
+				base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
+				if base != "" && !strings.EqualFold(base, name) {
+					kwParts = append(kwParts, base)
+				}
+			} else if idx := strings.LastIndexAny(parsing, `\/`); idx >= 0 {
+				base := strings.TrimSuffix(parsing[idx+1:], filepath.Ext(parsing[idx+1:]))
+				if base != "" && !strings.EqualFold(base, name) {
+					kwParts = append(kwParts, base)
 				}
 			}
-		} else if filepath.IsAbs(parsing) {
-			targetPath = filepath.Clean(parsing)
-			base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
-			if base != "" && !strings.EqualFold(base, name) {
-				kwParts = append(kwParts, base)
-			}
-		} else if idx := strings.LastIndexAny(parsing, `\/`); idx >= 0 {
-			base := strings.TrimSuffix(parsing[idx+1:], filepath.Ext(parsing[idx+1:]))
-			if base != "" && !strings.EqualFold(base, name) {
-				kwParts = append(kwParts, base)
-			}
-		}
 
-		out = append(out, InstalledApp{
-			Name:       name,
-			Kind:       kind,
-			Launch:     `shell:AppsFolder\` + parsing,
-			TargetPath: targetPath,
-			Keywords:   strings.Join(kwParts, " "),
-		})
+			out = append(out, InstalledApp{
+				Name:       name,
+				Kind:       kind,
+				Launch:     `shell:AppsFolder\` + parsing,
+				TargetPath: targetPath,
+				Keywords:   strings.Join(kwParts, " "),
+			})
+		}
+		if fetched < batchSize {
+			break
+		}
 	}
 	return out
 }
@@ -608,8 +623,29 @@ func scanRegistryAppPaths() []InstalledApp {
 	return out
 }
 
+type pngEncoderPool struct {
+	pool sync.Pool
+}
+
+func (p *pngEncoderPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (p *pngEncoderPool) Put(b *png.EncoderBuffer) {
+	if b != nil {
+		p.pool.Put(b)
+	}
+}
+
+var iconPNGBufPool = &pngEncoderPool{}
+
 // ExtractShellIconsPNG extracts square RGBA PNG icons (e.g. 48x48) for a batch
 // of Windows shell parsing paths (.lnk, .exe, or shell:AppsFolder\<AUMID>).
+// Deduplicates identical parsing paths and fans out across up to 4 concurrent
+// COM STA workers, reusing each worker's screen DC and PNG encoder buffer pool.
 func ExtractShellIconsPNG(targets map[string]string, size int) map[string][]byte {
 	if len(targets) == 0 {
 		return nil
@@ -617,39 +653,89 @@ func ExtractShellIconsPNG(targets map[string]string, size int) map[string][]byte
 	if size < 16 || size > 128 {
 		size = 48
 	}
-	ch := make(chan map[string][]byte, 1)
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		ch <- extractShellIconsPNGSTA(targets, size)
-	}()
-	return <-ch
-}
 
-func extractShellIconsPNGSTA(targets map[string]string, size int) map[string][]byte {
-	r1, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
-	hrInit := int32(r1)
-	if hrInit < 0 && hrInit != rpcEChangedMode {
-		return nil
+	type uniqueJob struct {
+		target string
+		keys   []string
 	}
-	if hrInit >= 0 {
-		defer procCoUninitialize.Call()
-	}
-
-	out := make(map[string][]byte, len(targets))
-	for key, target := range targets {
-		target = strings.TrimSpace(target)
-		if target == "" {
+	byTarget := make(map[string]int, len(targets))
+	jobs := make([]uniqueJob, 0, len(targets))
+	for key, rawTarget := range targets {
+		t := strings.TrimSpace(rawTarget)
+		if t == "" {
 			continue
 		}
-		if data, err := extractSingleShellIconPNG(target, size); err == nil && len(data) > 0 {
-			out[key] = data
+		tLow := strings.ToLower(t)
+		if idx, exists := byTarget[tLow]; exists {
+			jobs[idx].keys = append(jobs[idx].keys, key)
+		} else {
+			byTarget[tLow] = len(jobs)
+			jobs = append(jobs, uniqueJob{target: t, keys: []string{key}})
+		}
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	workerCount := 1
+	if len(jobs) >= 4 {
+		workerCount = min(4, len(jobs))
+	}
+	jobIdxCh := make(chan int, len(jobs))
+	for i := range jobs {
+		jobIdxCh <- i
+	}
+	close(jobIdxCh)
+
+	extracted := make([][]byte, len(jobs))
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for w := 0; w < workerCount; w++ {
+		go func() {
+			defer wg.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			r1, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
+			hrInit := int32(r1)
+			if hrInit < 0 && hrInit != rpcEChangedMode {
+				return
+			}
+			if hrInit >= 0 {
+				defer procCoUninitialize.Call()
+			}
+			hdc, _, _ := procGetDC.Call(0)
+			if hdc == 0 {
+				return
+			}
+			defer procReleaseDC.Call(0, hdc)
+
+			enc := png.Encoder{CompressionLevel: png.BestSpeed, BufferPool: iconPNGBufPool}
+			var buf bytes.Buffer
+			buf.Grow(4096)
+
+			for idx := range jobIdxCh {
+				if data, err := extractSingleShellIconPNGWithDC(jobs[idx].target, size, hdc, &enc, &buf); err == nil && len(data) > 0 {
+					extracted[idx] = data
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	out := make(map[string][]byte, len(targets))
+	for i, data := range extracted {
+		if len(data) == 0 {
+			continue
+		}
+		for _, k := range jobs[i].keys {
+			out[k] = data
 		}
 	}
 	return out
 }
 
-func extractSingleShellIconPNG(parsingPath string, size int) ([]byte, error) {
+func extractSingleShellIconPNGWithDC(parsingPath string, size int, hdc uintptr, enc *png.Encoder, buf *bytes.Buffer) ([]byte, error) {
 	wpath, err := windows.UTF16PtrFromString(parsingPath)
 	if err != nil {
 		return nil, err
@@ -696,10 +782,10 @@ func extractSingleShellIconPNG(parsingPath string, size int) ([]byte, error) {
 		}
 	}
 	defer procDeleteObject.Call(hbm)
-	return hbitmapToPNG(hbm)
+	return hbitmapToPNGWithDC(hbm, hdc, enc, buf)
 }
 
-func hbitmapToPNG(hbm uintptr) ([]byte, error) {
+func hbitmapToPNGWithDC(hbm, hdc uintptr, enc *png.Encoder, buf *bytes.Buffer) ([]byte, error) {
 	var bm gdiBitmap
 	n, _, _ := procGetObjectW.Call(hbm, unsafe.Sizeof(bm), uintptr(unsafe.Pointer(&bm)))
 	if n == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 512 || bm.bmHeight > 512 {
@@ -715,12 +801,6 @@ func hbitmapToPNG(hbm uintptr) ([]byte, error) {
 		biCompression: biRGB,
 	}
 	pixels := make([]byte, w*h*4)
-	hdc, _, _ := procGetDC.Call(0)
-	if hdc == 0 {
-		return nil, errors.New("GetDC failed")
-	}
-	defer procReleaseDC.Call(0, hdc)
-
 	rows, _, _ := procGetDIBits.Call(
 		hdc,
 		hbm,
@@ -734,7 +814,6 @@ func hbitmapToPNG(hbm uintptr) ([]byte, error) {
 		return nil, errors.New("GetDIBits failed")
 	}
 
-	// Check whether the bitmap carries an alpha channel. Legacy 24-bit icons leave alpha = 0.
 	hasAlpha := false
 	for i := 3; i < len(pixels); i += 4 {
 		if pixels[i] != 0 {
@@ -743,7 +822,7 @@ func hbitmapToPNG(hbm uintptr) ([]byte, error) {
 		}
 	}
 
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// Swizzle BGRA -> RGBA in place to avoid allocating a second full pixel buffer.
 	for i := 0; i < len(pixels); i += 4 {
 		b, g, r, a := pixels[i], pixels[i+1], pixels[i+2], pixels[i+3]
 		if !hasAlpha {
@@ -751,25 +830,26 @@ func hbitmapToPNG(hbm uintptr) ([]byte, error) {
 				a = 255
 			}
 		} else if a > 0 && a < 255 {
-			// Un-premultiply if premultiplied by Shell image factory.
 			if r <= a && g <= a && b <= a {
 				r = uint8(min(255, int(r)*255/int(a)))
 				g = uint8(min(255, int(g)*255/int(a)))
 				b = uint8(min(255, int(b)*255/int(a)))
 			}
 		}
-		img.Pix[i] = r
-		img.Pix[i+1] = g
-		img.Pix[i+2] = b
-		img.Pix[i+3] = a
+		pixels[i] = r
+		pixels[i+1] = g
+		pixels[i+2] = b
+		pixels[i+3] = a
 	}
 
-	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := enc.Encode(&buf, img); err != nil {
+	img := &image.NRGBA{Pix: pixels, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+	buf.Reset()
+	if err := enc.Encode(buf, img); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return out, nil
 }
 
 func expandEnvVars(s string) string {

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -26,9 +27,24 @@ func (m *Manager) Detect(ctx context.Context) ([]Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	services, serviceErr := detectWindowsServices(ctx)
 	programFiles := []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("ProgramW6432")}
-	executables, exeErr := detectWindowsExecutables(ctx, programFiles, filepath.SplitList(os.Getenv("PATH")), windowsFixedDriveRoots())
+	var (
+		services    []windowsDetection
+		serviceErr  error
+		executables []windowsDetection
+		exeErr      error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		services, serviceErr = detectWindowsServices(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		executables, exeErr = detectWindowsExecutables(ctx, programFiles, filepath.SplitList(os.Getenv("PATH")), windowsFixedDriveRoots())
+	}()
+	wg.Wait()
 	candidates := mergeWindowsDetections(services, executables)
 	for i := range candidates {
 		if ctx.Err() != nil {
@@ -496,6 +512,14 @@ func scanWindowsInstallTrees(ctx context.Context, roots []string, probe func(str
 	}
 }
 
+var windowsScanSignatureSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(windowsScanSignatures))
+	for _, s := range windowsScanSignatures {
+		m[strings.ToLower(s)] = struct{}{}
+	}
+	return m
+}()
+
 // scanWindowsInstallTree finds portable middleware layouts outside the standard
 // install locations. It reads at most four levels, probes only relevant
 // directories, and stops at the caller's deadline, so a full drive does not
@@ -504,26 +528,27 @@ func scanWindowsInstallTree(ctx context.Context, dir string, depth int, relevant
 	if ctx.Err() != nil {
 		return
 	}
-	if relevant || depth <= 1 {
-		for _, name := range windowsScanSignatures {
-			probe(filepath.Join(dir, name))
-		}
-	}
-	if depth == 4 {
-		return
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	checkSignatures := relevant || depth <= 1
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return
 		}
-		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+		name := entry.Name()
+		if !entry.IsDir() {
+			if checkSignatures {
+				if _, ok := windowsScanSignatureSet[strings.ToLower(name)]; ok {
+					probe(filepath.Join(dir, name))
+				}
+			}
 			continue
 		}
-		name := entry.Name()
+		if depth >= 4 || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
 		if windowsSkipScanDirectory(name, depth) {
 			continue
 		}

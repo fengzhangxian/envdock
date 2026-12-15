@@ -827,6 +827,16 @@ type CompiledHanziQuery struct {
 	hasPinyin  bool
 }
 
+type compiledHanziCacheEntry struct {
+	q  CompiledHanziQuery
+	ok bool
+}
+
+var (
+	compiledHanziCacheMu sync.RWMutex
+	compiledHanziCache   = make(map[string]compiledHanziCacheEntry, 256)
+)
+
 // CompileHanziPinyinQuery compiles a raw user query into an in-memory matcher
 // whose semantics mirror ExpandEverythingPinyinQuery. Returns (q, true) only
 // when at least one token expands to Pinyin branches.
@@ -835,6 +845,27 @@ func CompileHanziPinyinQuery(rawQuery string) (CompiledHanziQuery, bool) {
 	if trimmed == "" {
 		return CompiledHanziQuery{}, false
 	}
+	if len(trimmed) <= 128 {
+		compiledHanziCacheMu.RLock()
+		if ent, hit := compiledHanziCache[trimmed]; hit {
+			compiledHanziCacheMu.RUnlock()
+			return ent.q, ent.ok
+		}
+		compiledHanziCacheMu.RUnlock()
+	}
+	q, ok := compileHanziPinyinQueryUncached(trimmed)
+	if len(trimmed) <= 128 {
+		compiledHanziCacheMu.Lock()
+		if len(compiledHanziCache) >= 256 {
+			clear(compiledHanziCache)
+		}
+		compiledHanziCache[trimmed] = compiledHanziCacheEntry{q: q, ok: ok}
+		compiledHanziCacheMu.Unlock()
+	}
+	return q, ok
+}
+
+func compileHanziPinyinQueryUncached(trimmed string) (CompiledHanziQuery, bool) {
 	if strings.ContainsAny(trimmed, `|<>"*?\/`) || strings.Contains(strings.ToLower(trimmed), "regex:") {
 		return CompiledHanziQuery{}, false
 	}
@@ -1080,37 +1111,36 @@ func matchPinyinBranch(f *IndexedHanziFile, br *pinyinBranchSpec) bool {
 		return false
 	}
 	chars := f.HanziChars
-	nChars := len(chars)
-	nUnits := len(br.units)
-	if nChars < nUnits {
+	if len(chars) < len(br.units) {
 		return false
 	}
-	var dfs func(ui, startIdx int, prevPos int16) bool
-	dfs = func(ui, startIdx int, prevPos int16) bool {
-		if ui == nUnits {
+	return matchPinyinBranchDFS(chars, br.units, br.maxGap, 0, 0, -1)
+}
+
+func matchPinyinBranchDFS(chars []hanziCharInfo, units []pinyinUnit, maxGap int16, ui, startIdx int, prevPos int16) bool {
+	nUnits := len(units)
+	if ui == nUnits {
+		return true
+	}
+	u := units[ui]
+	limit := len(chars) - (nUnits - ui)
+	for ci := startIdx; ci <= limit; ci++ {
+		hc := &chars[ci]
+		if ui > 0 {
+			gap := hc.pos - prevPos - 1
+			if gap < 0 {
+				continue
+			}
+			if gap > maxGap {
+				// Positions are strictly increasing, so no later Hanzi can fit.
+				return false
+			}
+		}
+		if hanziMatchesUnit(hc, u) && matchPinyinBranchDFS(chars, units, maxGap, ui+1, ci+1, hc.pos) {
 			return true
 		}
-		u := br.units[ui]
-		limit := nChars - (nUnits - ui)
-		for ci := startIdx; ci <= limit; ci++ {
-			hc := &chars[ci]
-			if ui > 0 {
-				gap := hc.pos - prevPos - 1
-				if gap < 0 {
-					continue
-				}
-				if gap > br.maxGap {
-					// Positions are strictly increasing, so no later Hanzi can fit.
-					return false
-				}
-			}
-			if hanziMatchesUnit(hc, u) && dfs(ui+1, ci+1, hc.pos) {
-				return true
-			}
-		}
-		return false
 	}
-	return dfs(0, 0, -1)
+	return false
 }
 
 func hanziMatchesUnit(hc *hanziCharInfo, u pinyinUnit) bool {

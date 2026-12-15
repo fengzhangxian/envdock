@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -76,7 +77,25 @@ var (
 	unindexedDriveCacheAt time.Time
 	unindexedDriveCacheIn string
 	unindexedDriveCache   []string
+
+	everythingReloadedUnix atomic.Int64
 )
+
+const (
+	everythingReloadGraceWindow = 3 * time.Minute
+)
+
+func markEverythingReloaded() {
+	everythingReloadedUnix.Store(time.Now().Unix())
+}
+
+func isRecentlyReloadedEverything() bool {
+	ts := everythingReloadedUnix.Load()
+	if ts <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(ts, 0)) < everythingReloadGraceWindow
+}
 
 const (
 	driveRemovable = 2
@@ -128,9 +147,23 @@ func ListUnindexedDriveLabels(customInstance string) []string {
 	}
 	unindexedDriveCacheMu.Unlock()
 
-	ov := InspectEverythingIndexOverview(inst)
-	labels := make([]string, 0, len(ov.Volumes))
-	for _, v := range ov.Volumes {
+	// Skip probing individual folder os.Stat availability for passive hints so
+	// offline network shares never stall DetectEverything or quick.snapshot.
+	ov := inspectEverythingIndexOverview(inst, false)
+	labels := unindexedDriveLabelsFromVolumes(ov.Volumes)
+
+	unindexedDriveCacheMu.Lock()
+	unindexedDriveCacheIn = inst
+	unindexedDriveCacheAt = time.Now()
+	unindexedDriveCache = make([]string, len(labels))
+	copy(unindexedDriveCache, labels)
+	unindexedDriveCacheMu.Unlock()
+	return labels
+}
+
+func unindexedDriveLabelsFromVolumes(volumes []IndexedVolume) []string {
+	labels := make([]string, 0, len(volumes))
+	for _, v := range volumes {
 		if v.AutoIndexed || v.FolderIndexed || len(v.IndexedSubfolders) > 0 || !v.Accessible {
 			continue
 		}
@@ -150,13 +183,6 @@ func ListUnindexedDriveLabels(customInstance string) []string {
 		}
 		labels = append(labels, desc)
 	}
-
-	unindexedDriveCacheMu.Lock()
-	unindexedDriveCacheIn = inst
-	unindexedDriveCacheAt = time.Now()
-	unindexedDriveCache = make([]string, len(labels))
-	copy(unindexedDriveCache, labels)
-	unindexedDriveCacheMu.Unlock()
 	return labels
 }
 
@@ -164,6 +190,10 @@ func ListUnindexedDriveLabels(customInstance string) []string {
 // Everything.ini to report which non-NTFS/network drives are unindexed and what
 // folder indexes Everything currently holds.
 func InspectEverythingIndexOverview(customInstance string) EverythingIndexOverview {
+	return inspectEverythingIndexOverview(customInstance, true)
+}
+
+func inspectEverythingIndexOverview(customInstance string, probeFolderAvailability bool) EverythingIndexOverview {
 	hwnd, inst := findEverythingWindow(customInstance)
 	effectiveInst := inst
 	if hwnd == 0 {
@@ -192,11 +222,30 @@ func InspectEverythingIndexOverview(customInstance string) EverythingIndexOvervi
 			Path:                normPath,
 			MonitorChanges:      row.MonitorChanges != 0,
 			UpdateIntervalHours: hours,
-			Available:           probePathAccessible(normPath, 450*time.Millisecond),
+			Available:           true,
 		})
 	}
 
-	volumes := enumerateWindowsVolumes(iniCfg, folders)
+	// Probe volumes and (optionally) configured folder paths concurrently so
+	// offline NAS/network folders never compound serially.
+	var volumes []IndexedVolume
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		volumes = enumerateWindowsVolumes(iniCfg, folders)
+	}()
+	if probeFolderAvailability && len(folders) > 0 {
+		for i := range folders {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				folders[idx].Available = probePathAccessible(folders[idx].Path, 450*time.Millisecond)
+			}(i)
+		}
+	}
+	wg.Wait()
+
 	return EverythingIndexOverview{
 		Supported:         true,
 		EverythingRunning: hwnd != 0,
@@ -281,12 +330,14 @@ func SyncEverythingFolders(ctx context.Context, req EverythingFolderSyncRequest)
 		// Default to 6-hour interval when caller omitted explicit schedule.
 		intervalHours = everythingFolderDefaultUpdateHours
 	}
-	monitorChanges := true
-	if req.MonitorChanges != nil {
-		monitorChanges = *req.MonitorChanges
+	monitorFn := func(p string) bool {
+		if req.MonitorChanges != nil {
+			return *req.MonitorChanges
+		}
+		return defaultMonitorChangesForPath(p)
 	}
 
-	updatedContent := applyEverythingFolderChanges(string(rawBytes), addClean, removeSet, monitorChanges, intervalHours)
+	updatedContent := applyEverythingFolderChangesWithMonitor(string(rawBytes), addClean, removeSet, monitorFn, intervalHours)
 	if err := writeFileAtomic(iniPath, []byte(updatedContent)); err != nil {
 		if wasRunning && exePath != "" {
 			_ = launchEverythingSilent(exePath, effectiveInst)
@@ -306,11 +357,23 @@ func SyncEverythingFolders(ctx context.Context, req EverythingFolderSyncRequest)
 		}
 	}
 
+	if len(addClean) > 0 {
+		markEverythingReloaded()
+	}
 	InvalidateEverythingCache()
 	InvalidateEverythingVolumeCache()
-	WarmEverythingIndex(req.Instance)
 
-	return InspectEverythingIndexOverview(req.Instance), DetectEverything(req.Instance), nil
+	ov := InspectEverythingIndexOverview(req.Instance)
+	// Populate volume cache from the overview we just collected so DetectEverything
+	// below does not trigger a second full drive enumeration.
+	labels := unindexedDriveLabelsFromVolumes(ov.Volumes)
+	unindexedDriveCacheMu.Lock()
+	unindexedDriveCacheIn = strings.TrimSpace(req.Instance)
+	unindexedDriveCacheAt = time.Now()
+	unindexedDriveCache = labels
+	unindexedDriveCacheMu.Unlock()
+
+	return ov, DetectEverything(req.Instance), nil
 }
 
 func stopEverythingClientGracefully(ctx context.Context, exePath, instance string, hwnd uintptr) error {
@@ -935,6 +998,54 @@ func formatEverythingINIIntList(vals []int) string {
 }
 
 func applyEverythingFolderChanges(content string, addPaths []string, removeKeys map[string]bool, monitorChanges bool, intervalHours int) string {
+	return applyEverythingFolderChangesWithMonitor(content, addPaths, removeKeys, func(string) bool { return monitorChanges }, intervalHours)
+}
+
+// defaultMonitorChangesForPath disables ReadDirectoryChangesW monitoring by
+// default on UNC shares, mapped network drives, and virtual/FUSE/WebDAV mounts
+// so Everything relies on scheduled rescans instead of spinning CPU or holding
+// database write locks on remote filesystems.
+func defaultMonitorChangesForPath(normPath string) bool {
+	if strings.HasPrefix(normPath, `\\`) {
+		return false
+	}
+	vol := filepath.VolumeName(normPath)
+	if len(vol) != 2 || vol[1] != ':' {
+		return false
+	}
+	root := strings.ToUpper(vol) + `\`
+	rootPtr, err := windows.UTF16PtrFromString(root)
+	if err != nil {
+		return false
+	}
+	dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(rootPtr)))
+	if dt == driveRemote {
+		return false
+	}
+	var fsName [261]uint16
+	ok, _, _ := procGetVolumeInformationW.Call(
+		uintptr(unsafe.Pointer(rootPtr)),
+		0, 0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&fsName[0])),
+		uintptr(len(fsName)),
+	)
+	if ok == 0 {
+		return false
+	}
+	return isLocalPhysicalFileSystem(windows.UTF16ToString(fsName[:]))
+}
+
+func isLocalPhysicalFileSystem(fs string) bool {
+	u := strings.ToUpper(strings.TrimSpace(fs))
+	switch u {
+	case "NTFS", "REFS", "EXFAT", "FAT32", "FAT", "UDF":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyEverythingFolderChangesWithMonitor(content string, addPaths []string, removeKeys map[string]bool, monitorFn func(string) bool, intervalHours int) string {
 	parsed := parseEverythingINIConfig(content)
 	rows := make([]everythingINIFolderRow, 0, len(parsed.Folders)+len(addPaths))
 	existingIdx := make(map[string]int, len(parsed.Folders))
@@ -951,10 +1062,6 @@ func applyEverythingFolderChanges(content string, addPaths []string, removeKeys 
 		rows = append(rows, r)
 	}
 
-	monVal := 0
-	if monitorChanges {
-		monVal = 1
-	}
 	uType := 1
 	uInterval := intervalHours
 	if intervalHours <= 0 {
@@ -966,6 +1073,10 @@ func applyEverythingFolderChanges(content string, addPaths []string, removeKeys 
 		k := canonicalFolderKey(p)
 		if k == "" {
 			continue
+		}
+		monVal := 0
+		if monitorFn != nil && monitorFn(p) {
+			monVal = 1
 		}
 		iniPathVal := formatPathForEverythingINI(p)
 		newRow := everythingINIFolderRow{
