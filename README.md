@@ -79,6 +79,17 @@ go vet ./...
 .\integration\accept-windows-service.ps1 -Run
 ```
 
+## 自动发布流水线
+
+仓库通过两条完全独立的 GitHub Actions 流水线实现 **Windows / macOS 异步并行发布**：
+
+- **Windows 发布**（`.github/workflows/release-windows.yml`）：在 `windows-latest` 构建 `amd64` / `arm64` 的 `.zip` 与 `-setup.exe` 安装包，独立上传至对应 Release 并写入 Windows 区块的 SHA-256 校验值。
+- **macOS 发布**（`.github/workflows/release-macos.yml`）：在 `macos-latest` 原生构建 `arm64` / `amd64` 的 `.zip` 与 `.dmg`，独立上传至同一 Release 并安全合并 macOS 区块的 SHA-256 校验值。
+
+触发方式：
+1. **双平台同时异步发布**：推送 `v*` 版本标签（如 `git tag -a v0.5.6 -m "EnvDock v0.5.6" && git push origin v0.5.6`），两条流水线各自独立运行、互不阻塞；如需自定义中文发行说明，可在推标签前后先创建同名 Release，流水线会自动保留原说明并合并各平台资产与 SHA-256。
+2. **单平台独立补发/重跑**：在 GitHub Actions 中手动触发 `Release Windows` 或 `Release macOS`（`workflow_dispatch`），传入目标 `tag` 即可单独构建并更新该平台产物。
+
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源。欢迎提交 Issue 与 Pull Request。

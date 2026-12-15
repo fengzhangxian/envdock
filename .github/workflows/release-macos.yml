@@ -1,0 +1,77 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (e.g. v0.5.6)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS (arm64 / amd64)
+    runs-on: macos-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [[ -z "$TAG" ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ "$TAG" != v* ]]; then
+            TAG="v${TAG}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout source at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Go vet
+        run: go vet ./...
+
+      - name: Build macOS arm64 & amd64 bundles (.zip + .dmg)
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          OUT_DIR="${RUNNER_TEMP}/envdock-macos-${VER}"
+          mkdir -p "$OUT_DIR"
+          chmod +x ./scripts/build-macos.sh
+          ./scripts/build-macos.sh --arch arm64 --version "$VER" --output "$OUT_DIR" --dmg
+          ./scripts/build-macos.sh --arch amd64 --version "$VER" --output "$OUT_DIR" --dmg
+          ls -lh "$OUT_DIR"
+
+      - name: Publish macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          OUT_DIR="${RUNNER_TEMP}/envdock-macos-${VER}"
+          python3 -X utf8 ./scripts/publish-release-assets.py \
+            --repo "${{ github.repository }}" \
+            --tag "$TAG" \
+            --platform macos \
+            "${OUT_DIR}/EnvDock-v${VER}-darwin-arm64.zip" \
+            "${OUT_DIR}/EnvDock-v${VER}-darwin-amd64.zip" \
+            "${OUT_DIR}/EnvDock-v${VER}-darwin-arm64.dmg" \
+            "${OUT_DIR}/EnvDock-v${VER}-darwin-amd64.dmg"

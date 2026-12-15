@@ -1,0 +1,104 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (e.g. v0.5.6)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows (amd64 / arm64)
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
+          $ver = $tag.TrimStart('v', 'V')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout source at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Go vet
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Inno Setup 6
+        id: inno
+        shell: pwsh
+        run: |
+          $candidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'Inno Setup (ISCC.exe) is unavailable on this runner.' }
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows amd64 & arm64 packages
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $iscc = "${{ steps.inno.outputs.iscc }}"
+          $outDir = Join-Path $env:RUNNER_TEMP "envdock-win-$ver"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          pwsh -NoProfile -File .\scripts\build-windows.ps1 `
+            -OutputDirectory $outDir -Architecture amd64 -Version $ver -Installer -InnoSetupExe $iscc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -File .\scripts\build-windows.ps1 `
+            -OutputDirectory $outDir -Architecture arm64 -Version $ver -Installer -InnoSetupExe $iscc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-ChildItem -LiteralPath $outDir | Format-Table Name, Length -AutoSize
+
+      - name: Publish Windows assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = Join-Path $env:RUNNER_TEMP "envdock-win-$ver"
+          python -X utf8 .\scripts\publish-release-assets.py `
+            --repo "${{ github.repository }}" `
+            --tag "$tag" `
+            --platform windows `
+            (Join-Path $outDir "EnvDock-v$ver-windows-amd64-setup.exe") `
+            (Join-Path $outDir "EnvDock-v$ver-windows-amd64.zip") `
+            (Join-Path $outDir "EnvDock-v$ver-windows-arm64-setup.exe") `
+            (Join-Path $outDir "EnvDock-v$ver-windows-arm64.zip")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
