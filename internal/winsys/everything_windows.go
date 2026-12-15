@@ -20,11 +20,12 @@ import (
 
 // EverythingStatus reports whether a running or installed Everything instance was detected.
 type EverythingStatus struct {
-	Available      bool   `json:"available"`
-	Installed      bool   `json:"installed"`
-	ExecutablePath string `json:"executablePath,omitempty"`
-	Instance       string `json:"instance,omitempty"`
-	Label          string `json:"label"`
+	Available       bool     `json:"available"`
+	Installed       bool     `json:"installed"`
+	ExecutablePath  string   `json:"executablePath,omitempty"`
+	Instance        string   `json:"instance,omitempty"`
+	Label           string   `json:"label"`
+	UnindexedDrives []string `json:"unindexedDrives,omitempty"`
 }
 
 // FileSearchItem represents a single file or folder returned by Everything.
@@ -156,10 +157,11 @@ func DetectEverything(customInstance string) EverythingStatus {
 		label += "（正在建索引）"
 	}
 	return EverythingStatus{
-		Available: true,
-		Installed: true,
-		Instance:  inst,
-		Label:     label,
+		Available:       true,
+		Installed:       true,
+		Instance:        inst,
+		Label:           label,
+		UnindexedDrives: ListUnindexedDriveLabels(inst),
 	}
 }
 
@@ -225,6 +227,11 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 	}
 	targetHwnd, inst := findEverythingWindow(customInstance)
 	if targetHwnd == 0 {
+		if scope != "" && offset == 0 && ctx.Err() == nil {
+			fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+			fb.Instance = strings.TrimSpace(customInstance)
+			return fb, nil
+		}
 		return FileSearchResult{Available: false, Instance: strings.TrimSpace(customInstance), Items: []FileSearchItem{}}, nil
 	}
 
@@ -270,6 +277,15 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 			res.Items = RankFileSearchItems(res.Items, query, rules)
 			if len(res.Items) > maxResults {
 				res.Items = res.Items[:maxResults]
+			}
+		}
+		if err == nil && offset == 0 && scope != "" && len(res.Items) == 0 && ctx.Err() == nil {
+			if query == "" || isScopeUnindexedByEverything(ctx, targetHwnd, inst, scope) {
+				fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+				if len(fb.Items) > 0 {
+					fb.Instance = inst
+					return fb, nil
+				}
 			}
 		}
 		return res, err
@@ -505,6 +521,16 @@ func QueryEverythingWithRules(ctx context.Context, query string, offset, maxResu
 		}
 	}
 
+	if scope != "" && len(res.Items) == 0 && ctx.Err() == nil {
+		if isScopeUnindexedByEverything(ctx, targetHwnd, inst, scope) {
+			fb := ScanLocalScopeFallback(ctx, scope, query, maxResults, rules)
+			if len(fb.Items) > 0 {
+				fb.Instance = inst
+				return fb, nil
+			}
+		}
+	}
+
 	if shouldRank && len(res.Items) > 0 {
 		res.Items = RankFileSearchItems(res.Items, query, rules)
 		if len(res.Items) > maxResults {
@@ -672,9 +698,65 @@ func InvalidateEverythingCache() {
 	everythingPrefixCache = nil
 	everythingPrefixMu.Unlock()
 
+	everythingScopeProbeMu.Lock()
+	clear(everythingScopeProbeCache)
+	everythingScopeProbeMu.Unlock()
+
+	InvalidateEverythingVolumeCache()
+
 	everythingHanziIdx.mu.Lock()
 	everythingHanziIdx.deltaRefreshAt = time.Time{}
 	everythingHanziIdx.mu.Unlock()
+}
+
+type scopeProbeEntry struct {
+	unindexed bool
+	at        time.Time
+}
+
+var (
+	everythingScopeProbeMu    sync.Mutex
+	everythingScopeProbeCache = make(map[string]scopeProbeEntry, 32)
+)
+
+const everythingScopeProbeTTL = 15 * time.Second
+
+// isScopeUnindexedByEverything checks with a lightweight 1-result Everything
+// query whether scopeDir has any entries in Everything's index at all, caching
+// the verdict briefly so repeated keystrokes inside an unindexed network/FUSE
+// directory go straight to local fallback without redundant IPC probes.
+func isScopeUnindexedByEverything(ctx context.Context, targetHwnd uintptr, inst, scope string) bool {
+	if targetHwnd == 0 || scope == "" {
+		return true
+	}
+	key := fmt.Sprintf("%d|%s", targetHwnd, strings.ToLower(scope))
+	now := time.Now()
+	everythingScopeProbeMu.Lock()
+	if ent, ok := everythingScopeProbeCache[key]; ok && now.Sub(ent.at) < everythingScopeProbeTTL {
+		everythingScopeProbeMu.Unlock()
+		return ent.unindexed
+	}
+	everythingScopeProbeMu.Unlock()
+
+	probeDir := scope
+	if !strings.HasSuffix(probeDir, `\`) {
+		probeDir += `\`
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	probeRes, _, probeErr := queryEverythingWindow(probeCtx, targetHwnd, inst, `path:"`+probeDir+`"`, 0, 1, everythingIPCSortNameAsc)
+	cancel()
+	if probeErr != nil {
+		return false
+	}
+	unindexed := probeRes.Total == 0 && len(probeRes.Items) == 0
+
+	everythingScopeProbeMu.Lock()
+	if len(everythingScopeProbeCache) >= 64 {
+		clear(everythingScopeProbeCache)
+	}
+	everythingScopeProbeCache[key] = scopeProbeEntry{unindexed: unindexed, at: now}
+	everythingScopeProbeMu.Unlock()
+	return unindexed
 }
 
 func triggerHanziIndexWarmup(targetHwnd uintptr, instance string) {

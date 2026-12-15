@@ -944,7 +944,7 @@ function scheduleFileSearch() {
     text = state.query.trim();
     scopeDir = state.explorerRecursive ? state.explorerDir : '';
     limit = 60;
-    wantFiles = Boolean(state.explorerRecursive && scopeDir && state.filesEnabled && state.everythingStatus?.available && text.length > 0);
+    wantFiles = Boolean(state.explorerRecursive && scopeDir && state.filesEnabled && text.length > 0);
   } else if (state.mode === 'quick-switch') {
     text = state.query.trim();
     limit = 50;
@@ -955,7 +955,7 @@ function scheduleFileSearch() {
     const activeCat = state.scopedFileDir ? 'file' : (parsed.prefix ? parsed.prefix.category : state.category);
     scopeDir = state.scopedFileDir || '';
     limit = activeCat === 'file' ? 60 : 25;
-    wantFiles = Boolean(state.filesEnabled && state.everythingStatus?.available && (text.length > 0 || scopeDir) && (activeCat === 'all' || activeCat === 'file'));
+    wantFiles = Boolean(state.filesEnabled && (state.everythingStatus?.available || scopeDir) && (text.length > 0 || scopeDir) && (activeCat === 'all' || activeCat === 'file'));
   }
 
   const cacheKey = `${scopeDir}|${text}`;
@@ -3764,10 +3764,27 @@ function buildEmptyStateNode(activeCat, text, counts = null) {
     : (activeCat !== 'all' && scopedCatLabel
       ? `按 Backspace 退出「${scopedCatLabel}」范围搜索全部，或尝试其他关键词。`
       : '试试更换关键词、拼音首字母，或输入完整网址直接访问。');
+  const unindexedDrives = state.platform !== 'darwin' && state.filesEnabled && Array.isArray(state.everythingStatus?.unindexedDrives)
+    ? state.everythingStatus.unindexedDrives
+    : [];
+  const showUnindexedHint = unindexedDrives.length > 0 && (activeCat === 'file' || activeCat === 'all') && !state.scopedFileDir;
+  const unindexedNote = showUnindexedHint
+    ? h('div', { className: 'empty-actions' },
+      h('span', { className: 'empty-subhint' }, `未纳入索引的磁盘：${unindexedDrives.slice(0, 3).join('、')}${unindexedDrives.length > 3 ? ' 等' : ''}`),
+      h('button', {
+        type: 'button',
+        className: 'btn-action',
+        onClick: () => {
+          void call('quick.openMain', { page: 'settings' }).then(() => requestHide()).catch((err) => showToast(err?.message || '打开设置失败', true));
+        },
+      }, '配置磁盘索引'),
+    )
+    : null;
   return h('div', { className: 'empty-state' },
     emptyIcon(),
     h('strong', {}, '没有匹配的结果'),
     emptyHint,
+    unindexedNote,
   );
 }
 

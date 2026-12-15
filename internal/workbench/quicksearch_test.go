@@ -490,4 +490,17 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 	if colRes["collapsed"] != true {
 		t.Fatalf("unexpected quick.collapseDialogDock result: %+v", colRes)
 	}
+
+	// Everything folder-index overview & sync validation endpoints.
+	rt := must(t, s, false, "settings.runtime", map[string]any{}).(map[string]any)
+	if _, ok := rt["everythingIndexOverview"]; !ok {
+		t.Fatal("settings.runtime missing everythingIndexOverview")
+	}
+	ov := must(t, s, false, "quick.everythingIndexOverview", map[string]any{})
+	if ov == nil {
+		t.Fatal("quick.everythingIndexOverview returned nil")
+	}
+	if _, err := invoke(t, s, false, "quick.syncEverythingFolders", map[string]any{}); err == nil {
+		t.Fatal("expected quick.syncEverythingFolders to reject empty add/remove lists")
+	}
 }

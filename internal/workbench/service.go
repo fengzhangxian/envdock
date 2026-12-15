@@ -202,7 +202,7 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.favoriteImport(ctx, action, raw)
 	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored":
 		return s.favoriteSyncAction(ctx, action)
-	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.fileIcons", "quick.filePreview", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.recordUse", "quick.resetUse", "quick.excludeDir", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.expandDialogDock", "quick.collapseDialogDock", "quick.openMain":
+	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.fileIcons", "quick.filePreview", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.everythingIndexOverview", "quick.syncEverythingFolders", "quick.recordUse", "quick.resetUse", "quick.excludeDir", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.expandDialogDock", "quick.collapseDialogDock", "quick.openMain":
 		return s.quickSearch(ctx, action, raw)
 	case "settings.get":
 		return s.Settings(ctx)
@@ -227,10 +227,11 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 	case "settings.runtime":
 		cfg := s.storedSettingsFallback(ctx)
 		return map[string]any{
-			"platform":               runtime.GOOS,
-			"quickSearchHotkeyError": s.platform.QuickSearchHotkeyError(),
-			"everythingStatus":       winsys.DetectEverything(cfg.EverythingInstance),
-			"appCount":               s.cachedAppCount(),
+			"platform":                runtime.GOOS,
+			"quickSearchHotkeyError":  s.platform.QuickSearchHotkeyError(),
+			"everythingStatus":        winsys.DetectEverything(cfg.EverythingInstance),
+			"everythingIndexOverview": winsys.InspectEverythingIndexOverview(cfg.EverythingInstance),
+			"appCount":                s.cachedAppCount(),
 		}, nil
 	case "settings.hotkeyRecording":
 		p, err := decode[struct {

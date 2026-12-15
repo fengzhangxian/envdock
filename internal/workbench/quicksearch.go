@@ -80,6 +80,10 @@ func (s *Service) quickSearch(ctx context.Context, action string, raw json.RawMe
 		return s.quickStartEverything(ctx, raw)
 	case "quick.installEverything":
 		return s.quickInstallEverything(ctx, raw)
+	case "quick.everythingIndexOverview":
+		return s.quickEverythingIndexOverview(ctx, raw)
+	case "quick.syncEverythingFolders":
+		return s.quickSyncEverythingFolders(ctx, raw)
 	case "quick.recordUse":
 		p, err := decode[struct {
 			Key   string `json:"key"`
@@ -275,7 +279,10 @@ func (s *Service) cachedEverythingStatus(customInstance string, force bool) wins
 	}
 	st := winsys.DetectEverything(inst)
 	s.evStatusMu.Lock()
-	changed := s.evStatusCache.Available != st.Available || s.evStatusCache.Installed != st.Installed || s.evStatusCache.Instance != st.Instance
+	changed := s.evStatusCache.Available != st.Available ||
+		s.evStatusCache.Installed != st.Installed ||
+		s.evStatusCache.Instance != st.Instance ||
+		strings.Join(s.evStatusCache.UnindexedDrives, "\x00") != strings.Join(st.UnindexedDrives, "\x00")
 	s.evStatusCache = st
 	s.evStatusInst = inst
 	s.evStatusAt = time.Now()

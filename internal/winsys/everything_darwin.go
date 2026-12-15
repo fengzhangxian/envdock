@@ -20,11 +20,12 @@ import (
 // On macOS, EnvDock uses the built-in Spotlight metadata index (mdfind) as the
 // native zero-install equivalent of Everything on Windows.
 type EverythingStatus struct {
-	Available      bool   `json:"available"`
-	Installed      bool   `json:"installed"`
-	ExecutablePath string `json:"executablePath,omitempty"`
-	Instance       string `json:"instance,omitempty"`
-	Label          string `json:"label"`
+	Available       bool     `json:"available"`
+	Installed       bool     `json:"installed"`
+	ExecutablePath  string   `json:"executablePath,omitempty"`
+	Instance        string   `json:"instance,omitempty"`
+	Label           string   `json:"label"`
+	UnindexedDrives []string `json:"unindexedDrives,omitempty"`
 }
 
 // FileSearchItem represents a single file or folder returned by Spotlight / file search.

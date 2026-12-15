@@ -1184,6 +1184,52 @@ func (s *Service) quickInstallEverything(ctx context.Context, raw json.RawMessag
 	return st, nil
 }
 
+func (s *Service) quickEverythingIndexOverview(ctx context.Context, raw json.RawMessage) (any, error) {
+	inst := s.resolveEverythingInstance(ctx, raw)
+	winsys.InvalidateEverythingVolumeCache()
+	return winsys.InspectEverythingIndexOverview(inst), nil
+}
+
+func (s *Service) quickSyncEverythingFolders(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decode[struct {
+		Instance            *string  `json:"instance"`
+		AddPaths            []string `json:"addPaths"`
+		RemovePaths         []string `json:"removePaths"`
+		UpdateIntervalHours int      `json:"updateIntervalHours"`
+		MonitorChanges      *bool    `json:"monitorChanges"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(p.AddPaths)+len(p.RemovePaths) == 0 {
+		return nil, errors.New("请指定需要添加或移除的索引目录")
+	}
+	if len(p.AddPaths) > 64 || len(p.RemovePaths) > 64 {
+		return nil, errors.New("单次最多变更 64 个索引目录")
+	}
+	inst := s.storedSettingsFallback(ctx).EverythingInstance
+	if p.Instance != nil {
+		inst = strings.TrimSpace(*p.Instance)
+	}
+	ov, st, syncErr := winsys.SyncEverythingFolders(ctx, winsys.EverythingFolderSyncRequest{
+		Instance:            inst,
+		AddPaths:            p.AddPaths,
+		RemovePaths:         p.RemovePaths,
+		UpdateIntervalHours: p.UpdateIntervalHours,
+		MonitorChanges:      p.MonitorChanges,
+	})
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	s.cachedEverythingStatus(inst, true)
+	s.snapshotEpoch.Add(1)
+	s.platform.NotifyQuickSearchSettingsChanged()
+	return map[string]any{
+		"overview":         ov,
+		"everythingStatus": st,
+	}, nil
+}
+
 func (s *Service) resolveEverythingInstance(ctx context.Context, raw json.RawMessage) string {
 	if len(raw) > 0 {
 		if decoded, err := decode[struct {

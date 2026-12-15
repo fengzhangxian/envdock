@@ -1733,6 +1733,25 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     : { available: false, installed: false, label: '未安装 Everything' };
   let evStatus = runtime.everythingStatus || defaultEvFallback;
   const evBadge = h('span', { className: evStatus.available ? 'status running' : 'status stopped' }, evStatus.label || (evStatus.available ? `已连接 ${engineName}` : defaultEvFallback.label));
+  let evIndexOverview = runtime.everythingIndexOverview || { supported: !isMac, everythingRunning: Boolean(evStatus.available), volumes: [], folders: [] };
+  let evIndexBusy = false;
+  let evIndexPanel = null;
+  let renderEvIndexPanel = () => {};
+
+  const refreshEvIndexOverview = async (inst) => {
+    if (isMac || !ctx) return null;
+    try {
+      const ov = await ctx.call('quick.everythingIndexOverview', { instance: inst ?? '' });
+      if (ov) {
+        evIndexOverview = ov;
+        renderEvIndexPanel();
+      }
+      return ov;
+    } catch {
+      return null;
+    }
+  };
+
   const evActionBtn = button('', () => {
     const isStart = Boolean(evStatus.installed);
     evActionBtn.disabled = true;
@@ -1743,6 +1762,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       const inst = form?.elements.namedItem('everythingInstance')?.value?.trim() ?? '';
       const st = await ctx.call(isStart ? 'quick.startEverything' : 'quick.installEverything', { instance: inst });
       syncEvUI(st);
+      await refreshEvIndexOverview(inst);
       return st;
     }, {
       success: (st) => (st?.available ? `${st.label}。` : (st?.label || '操作已完成。')),
@@ -1759,6 +1779,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       const inst = form?.elements.namedItem('everythingInstance')?.value?.trim() ?? '';
       const st = await ctx.call('quick.everythingStatus', { instance: inst });
       syncEvUI(st);
+      await refreshEvIndexOverview(inst);
       return st;
     }, { success: (st) => (st?.available ? `${st.label}。` : (st?.label || `未检测到 ${engineName} 运行。`)) }).finally(() => {
       detectEvBtn.disabled = false;
@@ -1776,6 +1797,219 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     }
   };
   syncEvUI(evStatus);
+
+  if (!isMac) {
+    const intervalSelect = h('select', { className: 'ev-interval-select', 'aria-label': '新增目录定时更新频率' },
+      h('option', { value: '1' }, '每 1 小时更新'),
+      h('option', { value: '3' }, '每 3 小时更新'),
+      h('option', { value: '6', selected: true }, '每 6 小时更新（推荐）'),
+      h('option', { value: '12' }, '每 12 小时更新'),
+      h('option', { value: '24' }, '每 24 小时更新'),
+      h('option', { value: '0' }, '仅手动更新'),
+    );
+    const volListBox = h('div', { className: 'ev-index-list' });
+    const folderListBox = h('div', { className: 'ev-index-list' });
+    const folderSection = h('div', { className: 'ev-index-sub' },
+      h('div', { className: 'ev-index-subtitle' }, '已加入 Everything 的文件夹索引'),
+      folderListBox,
+    );
+    const manualInput = h('input', {
+      type: 'text',
+      className: 'ev-manual-path-input',
+      placeholder: '输入挂载盘路径或 UNC 共享路径，如 H:\\工作文档 或 \\\\nas\\share',
+    });
+    const manualRow = h('div', { className: 'ev-manual-row', hidden: true });
+
+    const currentEvInst = () => {
+      const form = evIndexPanel?.closest('form');
+      return form?.elements.namedItem('everythingInstance')?.value?.trim() ?? '';
+    };
+
+    const runFolderSync = (payload, successMsg) => {
+      if (!ctx || evIndexBusy) return;
+      evIndexBusy = true;
+      renderEvIndexPanel();
+      const inst = currentEvInst();
+      const hours = Number.parseInt(intervalSelect.value, 10);
+      void ctx.run(async () => {
+        const res = await ctx.call('quick.syncEverythingFolders', {
+          instance: inst,
+          updateIntervalHours: Number.isFinite(hours) ? hours : 6,
+          ...payload,
+        });
+        if (res?.overview) evIndexOverview = res.overview;
+        if (res?.everythingStatus) syncEvUI(res.everythingStatus);
+        return res;
+      }, { success: successMsg }).finally(() => {
+        evIndexBusy = false;
+        renderEvIndexPanel();
+      });
+    };
+
+    const manualConfirmBtn = button('加入索引', () => {
+      const target = manualInput.value.trim();
+      if (!target) return;
+      manualInput.value = '';
+      manualRow.hidden = true;
+      runFolderSync({ addPaths: [target] }, `已将「${target}」加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+    }, 'primary');
+    const manualCancelBtn = button('取消', () => {
+      manualRow.hidden = true;
+      manualInput.value = '';
+    }, 'ghost');
+    manualInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        manualConfirmBtn.click();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        manualCancelBtn.click();
+      }
+    });
+    manualRow.append(manualInput, manualConfirmBtn, manualCancelBtn);
+
+    const addFolderBtn = button('+ 选择目录', () => {
+      if (!ctx || evIndexBusy) return;
+      void ctx.call('settings.pickFolder', { title: '选择要加入 Everything 索引的目录' }).then((res) => {
+        const picked = String(res?.path || '').trim();
+        if (!picked) return;
+        runFolderSync({ addPaths: [picked] }, `已将「${picked}」加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+      }).catch(() => {});
+    });
+    const addUncBtn = button('+ 输入共享/自定义路径', () => {
+      manualRow.hidden = !manualRow.hidden;
+      if (!manualRow.hidden) manualInput.focus();
+    });
+    const refreshVolBtn = button('刷新检测', () => {
+      if (!ctx || evIndexBusy) return;
+      evIndexBusy = true;
+      renderEvIndexPanel();
+      void ctx.run(async () => {
+        const inst = currentEvInst();
+        const [st, ov] = await Promise.all([
+          ctx.call('quick.everythingStatus', { instance: inst }),
+          ctx.call('quick.everythingIndexOverview', { instance: inst }),
+        ]);
+        if (st) syncEvUI(st);
+        if (ov) evIndexOverview = ov;
+        return ov;
+      }, { success: '已刷新磁盘与 Everything 文件夹索引状态。' }).finally(() => {
+        evIndexBusy = false;
+        renderEvIndexPanel();
+      });
+    });
+
+    const formatDriveType = (dt) => {
+      if (dt === 'remote') return '网络驱动器';
+      if (dt === 'removable') return '可移动磁盘';
+      return '虚拟/非 NTFS 盘';
+    };
+
+    const formatInterval = (hours) => (hours > 0 ? `每 ${hours} 小时更新` : '仅手动更新');
+
+    renderEvIndexPanel = () => {
+      const volumes = Array.isArray(evIndexOverview?.volumes) ? evIndexOverview.volumes : [];
+      const nonAutoVolumes = volumes.filter((v) => !v.autoIndexed);
+      const folders = Array.isArray(evIndexOverview?.folders) ? evIndexOverview.folders : [];
+
+      addFolderBtn.disabled = evIndexBusy;
+      addUncBtn.disabled = evIndexBusy;
+      refreshVolBtn.disabled = evIndexBusy;
+      intervalSelect.disabled = evIndexBusy;
+      manualConfirmBtn.disabled = evIndexBusy;
+
+      if (!nonAutoVolumes.length) {
+        volListBox.replaceChildren(h('div', { className: 'dir-rule-empty' }, '当前挂载的磁盘均已由 Everything 自动索引（NTFS/ReFS）；如需索引未映射盘符的 UNC 网络共享，可点击下方「+ 输入共享/自定义路径」。'));
+      } else {
+        volListBox.replaceChildren(...nonAutoVolumes.map((v) => {
+          const subs = Array.isArray(v.indexedSubfolders) ? v.indexedSubfolders : [];
+          const titleParts = [v.drive];
+          if (v.label) titleParts.push(v.label);
+          const metaParts = [v.fileSystem || formatDriveType(v.driveType)];
+          if (v.remotePath) metaParts.push(v.remotePath);
+          if (!v.accessible) metaParts.push('当前离线');
+
+          let badgeClass = 'status stopped';
+          let badgeText = '未索引';
+          if (v.folderIndexed) {
+            badgeClass = 'status running';
+            badgeText = '已索引整盘';
+          } else if (subs.length > 0) {
+            badgeClass = 'status running';
+            badgeText = `已索引 ${subs.length} 个子目录`;
+          }
+
+          const rowActions = [];
+          if (v.folderIndexed) {
+            const rmBtn = button('取消索引', () => {
+              runFolderSync({ removePaths: [v.root] }, `已从 Everything 文件夹索引中移除 ${v.drive}。`);
+            }, 'ghost');
+            rmBtn.disabled = evIndexBusy;
+            rowActions.push(rmBtn);
+          } else {
+            const idxBtn = button('索引此盘', () => {
+              runFolderSync({ addPaths: [v.root] }, `已将 ${v.drive} 加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+            }, 'primary');
+            idxBtn.disabled = evIndexBusy || !v.accessible;
+            const subBtn = button('仅索引子目录…', () => {
+              if (!ctx || evIndexBusy) return;
+              void ctx.call('settings.pickFolder', { title: `选择 ${v.drive} 中需要索引的子目录` }).then((res) => {
+                const picked = String(res?.path || '').trim();
+                if (!picked) return;
+                runFolderSync({ addPaths: [picked] }, `已将「${picked}」加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+              }).catch(() => {});
+            });
+            subBtn.disabled = evIndexBusy || !v.accessible;
+            rowActions.push(idxBtn, subBtn);
+          }
+
+          return h('div', { className: 'ev-index-row' },
+            h('div', { className: 'ev-index-info' },
+              h('div', { className: 'ev-index-title-line' },
+                h('strong', { className: 'ev-index-drive' }, titleParts.join(' ')),
+                h('span', { className: badgeClass }, badgeText),
+              ),
+              h('div', { className: 'ev-index-meta', title: metaParts.join(' · ') }, metaParts.join(' · ')),
+            ),
+            h('div', { className: 'actions ev-index-actions' }, ...rowActions),
+          );
+        }));
+      }
+
+      folderSection.hidden = folders.length === 0;
+      if (folders.length > 0) {
+        folderListBox.replaceChildren(...folders.map((f) => {
+          const rmBtn = button('移除', () => {
+            runFolderSync({ removePaths: [f.path] }, `已从 Everything 文件夹索引中移除「${f.path}」。`);
+          }, 'ghost');
+          rmBtn.disabled = evIndexBusy;
+          const meta = `${formatInterval(f.updateIntervalHours)}${f.available ? '' : ' · 当前离线'}`;
+          return h('div', { className: 'dir-rule-row' },
+            h('span', { className: 'dir-rule-path', title: f.path }, f.path),
+            h('span', { className: 'ev-folder-meta' }, meta),
+            rmBtn,
+          );
+        }));
+      }
+    };
+
+    renderEvIndexPanel();
+    evIndexPanel = h('div', { className: 'field full ev-index-field' },
+      h('label', {}, '网络磁盘与非 NTFS 索引（Everything 文件夹索引）'),
+      h('div', { className: 'ev-index-help' }, 'Everything 默认仅自动索引本地 NTFS 盘；NAS/极空间挂载盘（FUSE/WebDAV）、SMB 网络驱动器与 exFAT 盘需加入文件夹索引。如网盘容量较大，建议点击「仅索引子目录…」以减少扫描开销。'),
+      h('div', { className: 'ev-index-editor' },
+        volListBox,
+        folderSection,
+        manualRow,
+        h('div', { className: 'actions ev-index-toolbar' },
+          intervalSelect,
+          addFolderBtn,
+          addUncBtn,
+          refreshVolBtn,
+        ),
+      ),
+    );
+  }
 
   const dirRuleField = (name, label, initialDirs, { allowRestoreDefaults = false } = {}) => {
     let dirs = Array.isArray(initialDirs) ? initialDirs.filter(Boolean) : [];
@@ -1908,6 +2142,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
         ),
       ),
     ),
+    evIndexPanel,
     dirRuleField('fileSearchPriorityDirs', '优先目录（搜索与快速跳转优先展示）', settings.fileSearchPriorityDirs, { allowRestoreDefaults: true }),
     dirRuleField('fileSearchExcludeDirs', '自定义排除目录', settings.fileSearchExcludeDirs)),
   group('审计保留', numbers('auditRetentionDays', '保留天数', 1, 3650), numbers('auditMaxEntries', '最多保留条数', 10, 500000))];
