@@ -159,6 +159,64 @@ func TestSkippableServiceConfig(t *testing.T) {
 	}
 }
 
+func TestSkippableExecutableProbe(t *testing.T) {
+	for _, err := range []error{
+		os.ErrNotExist,
+		os.ErrPermission,
+		windows.ERROR_ACCESS_DENIED,
+		&os.PathError{Op: "CreateFile", Path: `C:\Users\Admin\.local\share\ego\active_version_dir\minio.exe`, Err: errorUntrustedMountPoint},
+		windows.ERROR_MOUNT_POINT_NOT_RESOLVED,
+		windows.ERROR_CANT_ACCESS_FILE,
+		windows.ERROR_CANT_RESOLVE_FILENAME,
+		windows.ERROR_INVALID_REPARSE_DATA,
+		windows.ERROR_REPARSE_TAG_INVALID,
+		windows.ERROR_REPARSE_TAG_MISMATCH,
+		windows.ERROR_REPARSE_POINT_ENCOUNTERED,
+		windows.ERROR_BAD_PATHNAME,
+		windows.ERROR_INVALID_NAME,
+		windows.ERROR_DIRECTORY,
+		windows.ERROR_NOT_READY,
+	} {
+		if !skippableExecutableProbe(err) {
+			t.Errorf("skippableExecutableProbe(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{nil, errors.New("unexpected failure"), windows.ERROR_INVALID_HANDLE} {
+		if skippableExecutableProbe(err) {
+			t.Errorf("skippableExecutableProbe(%v) = true, want false", err)
+		}
+	}
+}
+
+func TestDetectWindowsExecutablesSkipsNonDirAndMissingPathDirs(t *testing.T) {
+	root := t.TempDir()
+	fileInPath := filepath.Join(root, "not-a-dir.txt")
+	if err := os.WriteFile(fileInPath, []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingDir := filepath.Join(root, "missing")
+	validDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(validDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	redis := filepath.Join(validDir, "redis-server.exe")
+	if err := os.WriteFile(redis, []byte("not executed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := detectWindowsExecutables(context.Background(), nil, []string{
+		fileInPath,
+		missingDir,
+		strings.ReplaceAll(validDir, `\`, `/`),
+		strings.ToUpper(validDir),
+	}, nil)
+	if err != nil {
+		t.Fatalf("detectWindowsExecutables() err = %v, want nil", err)
+	}
+	if len(got) != 1 || got[0].instance.Executable != redis {
+		t.Fatalf("detectWindowsExecutables() = %+v, want single redis candidate %q", got, redis)
+	}
+}
+
 func TestDetectWindowsWrapperServiceKeyword(t *testing.T) {
 	cases := []struct{ name, display, kind, version string }{
 		{"CodexEMQX532", "Codex EMQX 5.3.2 (1883)", "emqx", "5.3.2"},

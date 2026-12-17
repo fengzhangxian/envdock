@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -299,6 +300,33 @@ func detectWindowsServiceCommand(manager windows.Handle, name *uint16) (string, 
 	return windows.UTF16PtrToString(config.BinaryPathName), nil
 }
 
+// errorUntrustedMountPoint is Win32 ERROR_UNTRUSTED_MOUNT_POINT (448).
+// Windows RedirectionGuard returns it when an elevated process traverses a
+// user-owned junction or mount point (such as a PATH entry under %USERPROFILE%).
+const errorUntrustedMountPoint syscall.Errno = 448
+
+// skippableExecutableProbe reports filesystem errors that only mean one
+// candidate path or PATH directory cannot be traversed or inspected by this
+// process. EnvDock could not launch through such paths either, so detection
+// skips them instead of surfacing noisy partial-failure warnings.
+func skippableExecutableProbe(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, errorUntrustedMountPoint) ||
+		errors.Is(err, windows.ERROR_MOUNT_POINT_NOT_RESOLVED) ||
+		errors.Is(err, windows.ERROR_CANT_ACCESS_FILE) ||
+		errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME) ||
+		errors.Is(err, windows.ERROR_INVALID_REPARSE_DATA) ||
+		errors.Is(err, windows.ERROR_REPARSE_TAG_INVALID) ||
+		errors.Is(err, windows.ERROR_REPARSE_TAG_MISMATCH) ||
+		errors.Is(err, windows.ERROR_REPARSE_POINT_ENCOUNTERED) ||
+		errors.Is(err, windows.ERROR_BAD_PATHNAME) ||
+		errors.Is(err, windows.ERROR_INVALID_NAME) ||
+		errors.Is(err, windows.ERROR_DIRECTORY) ||
+		errors.Is(err, windows.ERROR_NOT_READY)
+}
+
 // No current-directory, UNC or mapped network drive probes. PATH is an
 // inventory hint only; the returned executable must be explicitly registered.
 func detectWindowsExecutables(ctx context.Context, programFiles, pathDirs, scanRoots []string) ([]windowsDetection, error) {
@@ -318,7 +346,7 @@ func detectWindowsExecutables(ctx context.Context, programFiles, pathDirs, scanR
 		seen[key] = true
 		info, err := os.Stat(path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if !skippableExecutableProbe(err) {
 				scanErr = errors.Join(scanErr, fmt.Errorf("检查中间件程序失败：%w", err))
 			}
 			return
@@ -389,7 +417,7 @@ func detectWindowsExecutables(ctx context.Context, programFiles, pathDirs, scanR
 			}
 			installRoot := filepath.Join(root, layout.root)
 			entries, err := os.ReadDir(installRoot)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err != nil && !skippableExecutableProbe(err) {
 				scanErr = errors.Join(scanErr, fmt.Errorf("检查中间件安装目录失败：%w", err))
 			}
 			for _, entry := range entries {
@@ -412,11 +440,28 @@ func detectWindowsExecutables(ctx context.Context, programFiles, pathDirs, scanR
 		binaryNames = append(binaryNames, name)
 	}
 	sort.Strings(binaryNames)
+	seenDirs := make(map[string]bool, len(pathDirs))
 	for _, dir := range pathDirs {
 		if ctx.Err() != nil {
 			break
 		}
 		if !isFixedDrivePath(dir) {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		dirKey := strings.ToLower(dir)
+		if seenDirs[dirKey] {
+			continue
+		}
+		seenDirs[dirKey] = true
+		info, err := os.Stat(dir)
+		if err != nil {
+			if !skippableExecutableProbe(err) {
+				scanErr = errors.Join(scanErr, fmt.Errorf("检查中间件目录失败：%w", err))
+			}
+			continue
+		}
+		if !info.IsDir() {
 			continue
 		}
 		for _, name := range binaryNames {
