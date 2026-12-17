@@ -462,7 +462,7 @@ func TestDiscoverWindowsSystemComponentsAndIcons(t *testing.T) {
 	var cpApplets []InstalledApp
 	var settingsPages []InstalledApp
 	foundByLaunch := make(map[string]InstalledApp)
-	foundByTargetBase := make(map[string]InstalledApp)
+	foundByTargetBase := make(map[string][]InstalledApp)
 	for _, app := range apps {
 		if prev, dup := seenIDs[app.ID]; dup {
 			t.Fatalf("duplicate app ID %s: %+v vs %+v", app.ID, prev, app)
@@ -475,7 +475,7 @@ func TestDiscoverWindowsSystemComponentsAndIcons(t *testing.T) {
 		foundByLaunch[lowLaunch] = app
 		if app.TargetPath != "" {
 			base := strings.ToLower(filepath.Base(app.TargetPath))
-			foundByTargetBase[base] = app
+			foundByTargetBase[base] = append(foundByTargetBase[base], app)
 		}
 		if strings.EqualFold(app.Name, "Control Panel") || strings.EqualFold(app.Name, "控制面板") ||
 			strings.HasSuffix(lowLaunch, `\control.exe`) || strings.Contains(lowLaunch, "microsoft.windows.controlpanel") {
@@ -506,14 +506,23 @@ func TestDiscoverWindowsSystemComponentsAndIcons(t *testing.T) {
 	}
 	t.Logf("enumerated %d Control Panel applets and %d Windows Settings pages", len(cpApplets), len(settingsPages))
 
+	findSystemTool := func(base string) (InstalledApp, bool) {
+		for _, app := range foundByTargetBase[base] {
+			if app.Kind == "system" {
+				return app, true
+			}
+		}
+		return InstalledApp{}, false
+	}
+
 	for _, wantBase := range []string{"ncpa.cpl", "diskmgmt.msc", "services.msc", "taskmgr.exe", "regedit.exe", "sysdm.cpl", "cmd.exe"} {
-		app, ok := foundByTargetBase[wantBase]
-		if !ok {
+		matches := foundByTargetBase[wantBase]
+		if len(matches) == 0 {
 			t.Errorf("missing built-in Windows system tool %s", wantBase)
 			continue
 		}
-		if app.Kind != "system" {
-			t.Errorf("system tool %s (%q) has kind=%q; want system", wantBase, app.Name, app.Kind)
+		if _, ok := findSystemTool(wantBase); !ok {
+			t.Errorf("system tool %s found only with non-system kinds: %+v", wantBase, matches)
 		}
 	}
 	for _, wantURI := range []string{"ms-settings:display", "ms-settings:network-proxy", "ms-settings:windowsupdate", "ms-settings:bluetooth"} {
@@ -534,10 +543,10 @@ func TestDiscoverWindowsSystemComponentsAndIcons(t *testing.T) {
 		"cpApplet": firstNonEmpty(cpApplets[0].IconTarget, cpApplets[0].Launch),
 		"settings": windowsSettingsAppIconTarget,
 	}
-	if ncpa, ok := foundByTargetBase["ncpa.cpl"]; ok {
+	if ncpa, ok := findSystemTool("ncpa.cpl"); ok {
 		iconTargets["ncpa"] = firstNonEmpty(ncpa.IconTarget, ncpa.Launch)
 	}
-	if disk, ok := foundByTargetBase["diskmgmt.msc"]; ok {
+	if disk, ok := findSystemTool("diskmgmt.msc"); ok {
 		iconTargets["diskmgmt"] = firstNonEmpty(disk.IconTarget, disk.Launch)
 	}
 	icons := ExtractShellIconsPNG(iconTargets, 48)
