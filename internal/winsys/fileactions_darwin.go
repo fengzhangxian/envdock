@@ -59,12 +59,17 @@ func OpenURL(rawURL string) error {
 	return exec.Command("/usr/bin/open", u.String()).Start()
 }
 
-// LaunchDesktopTarget launches a macOS .app bundle or executable.
+// LaunchDesktopTarget launches a macOS .app bundle, system URI, or executable.
 func LaunchDesktopTarget(target, args, workDir string, _ bool) error {
-	clean := filepath.Clean(strings.TrimSpace(target))
-	if clean == "" {
+	raw := strings.TrimSpace(target)
+	if raw == "" {
 		return errors.New("缺少目标程序路径")
 	}
+	lowRaw := strings.ToLower(raw)
+	if strings.HasPrefix(lowRaw, "x-apple.") || strings.Contains(raw, "://") {
+		return exec.Command("/usr/bin/open", raw).Start()
+	}
+	clean := filepath.Clean(raw)
 	if strings.HasSuffix(strings.ToLower(clean), ".app") {
 		cmdArgs := []string{"-a", clean}
 		if strings.TrimSpace(args) != "" {

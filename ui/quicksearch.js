@@ -380,6 +380,31 @@ function isAppItem(item) {
   return item?.category === 'app';
 }
 
+function isSystemApp(app) {
+  return app?.kind === 'system';
+}
+
+function canRunAppAsAdmin(app) {
+  if (!app || app.kind === 'store') return false;
+  const target = String(app.targetPath || '').trim().toLowerCase();
+  const launch = String(app.launch || '').trim().toLowerCase();
+  const check = target || launch;
+  if (!check) return false;
+  if (check.startsWith('shell:') || check.startsWith('ms-settings:') || check.startsWith('x-apple.')) return false;
+  if (check.endsWith('.cpl')) return false;
+  if (!target && launch.endsWith('.lnk')) return false;
+  return true;
+}
+
+function isReadableSystemURI(launch) {
+  const s = String(launch || '').trim();
+  const low = s.toLowerCase();
+  if (!s) return false;
+  if (low.startsWith('ms-settings:') || low.startsWith('x-apple.systempreferences:')) return true;
+  if (low.startsWith('shell:') && !low.includes('::{') && !low.startsWith('shell:appsfolder\\')) return true;
+  return false;
+}
+
 function isFileItem(item) {
   return item?.category === 'file';
 }
@@ -457,9 +482,10 @@ function makeItemIconNode(item) {
     return box;
   }
   if (isAppItem(item)) {
-    const box = h('div', { className: 'item-icon kind-app', 'aria-hidden': 'true' }, makeIconSVG('app'));
+    const fallbackKind = isSystemApp(item.data) ? 'system' : 'app';
+    const box = h('div', { className: 'item-icon kind-app', 'aria-hidden': 'true' }, makeIconSVG(fallbackKind));
     const cached = state.appIconCache.get(item.id);
-    if (cached) applyAppIconToIconBox(box, cached);
+    if (cached) applyAppIconToIconBox(box, cached, fallbackKind);
     return box;
   }
   if (isFileItem(item)) {
@@ -539,7 +565,7 @@ function requestQuickFileIcons(items) {
   }
 }
 
-function applyAppIconToIconBox(box, dataURL) {
+function applyAppIconToIconBox(box, dataURL, fallbackKind = 'app') {
   const src = safeFavicon(dataURL);
   if (!src || !box) return;
   const img = h('img', {
@@ -550,7 +576,7 @@ function applyAppIconToIconBox(box, dataURL) {
     decoding: 'async',
     onError: () => {
       box.classList.remove('has-icon');
-      box.replaceChildren(makeIconSVG('app'));
+      box.replaceChildren(makeIconSVG(fallbackKind));
     },
   });
   box.classList.add('has-icon');
@@ -567,10 +593,12 @@ function setBoundedMap(map, key, value, maxSize = 300) {
 
 function requestQuickAppIcons(items) {
   const ids = [];
+  const fallbackKindById = new Map();
   for (const item of items) {
     if (!isAppItem(item) || state.appIconCache.has(item.id) || state.appIconMissing.has(item.id) || state.appIconPending.has(item.id)) continue;
     state.appIconPending.add(item.id);
     ids.push(item.id);
+    fallbackKindById.set(item.id, isSystemApp(item.data) ? 'system' : 'app');
   }
   if (!ids.length) return;
   const reqEpoch = state.appIconReqSeq;
@@ -587,15 +615,16 @@ function requestQuickAppIcons(items) {
             if (state.appIconMissing.size < 512) state.appIconMissing.add(id);
             continue;
           }
-          setBoundedMap(state.appIconCache, id, safe, 300);
+          setBoundedMap(state.appIconCache, id, safe, 512);
+          const fallbackKind = fallbackKindById.get(id) || 'app';
           const itemKey = `app:${id}`;
           const row = state.rowNodeMap.get(itemKey);
           if (row && row.isConnected) {
-            applyAppIconToIconBox(row.querySelector('.item-icon'), safe);
+            applyAppIconToIconBox(row.querySelector('.item-icon'), safe, fallbackKind);
           }
           if (state.detailKey === itemKey) {
             const detailIcon = detailPaneInner.querySelector('.detail-title-with-icon .item-icon');
-            if (detailIcon) applyAppIconToIconBox(detailIcon, safe);
+            if (detailIcon) applyAppIconToIconBox(detailIcon, safe, fallbackKind);
           }
         }
       })
@@ -741,14 +770,28 @@ function canonicalURLKey(raw) {
 function buildItems(snapshot) {
   const list = [];
   for (const app of snapshot.apps || []) {
+    const isSystem = app.kind === 'system';
+    const isStore = app.kind === 'store';
     const cleanLaunch = String(app.launch || '').toLowerCase().startsWith('shell:') ? 'Windows 应用' : app.launch;
+    const fallbackSub = isSystem
+      ? (state.platform === 'darwin' ? 'macOS 系统组件' : 'Windows 系统组件')
+      : (isStore ? 'Windows 应用' : cleanLaunch);
+    const kindKeywords = isSystem
+      ? '系统 组件 工具 system'
+      : (isStore ? '商店 应用 store' : '桌面 应用 app');
+    const subtitle = app.description || app.targetPath || fallbackSub;
+    const extraFields = [
+      app.keywords,
+      app.targetPath && app.targetPath !== subtitle ? app.targetPath : '',
+      kindKeywords,
+    ].filter(Boolean);
     list.push({
       key: `app:${app.id}`,
       id: app.id,
       category: 'app',
       title: app.name,
-      subtitle: app.targetPath || (app.kind === 'store' ? 'Windows 应用' : cleanLaunch),
-      extraFields: [app.keywords, app.targetPath, app.kind === 'store' ? '商店 应用 store' : '桌面 应用 app'].filter(Boolean),
+      subtitle,
+      extraFields,
       data: app,
     });
   }
@@ -1376,17 +1419,17 @@ function buildActionsForItem(item) {
     const isMac = state.platform === 'darwin';
     const app = item.data || {};
     const targetPath = app.targetPath || '';
-    const isShellApp = String(app.launch || '').toLowerCase().startsWith('shell:');
+    const openLabel = isSystemApp(app) ? '打开系统组件' : '启动应用';
     actions.push({
       id: 'launch',
       icon: 'launch',
-      label: '启动应用',
+      label: openLabel,
       sub: item.title,
       hint: 'Enter',
       run: () => call('quick.launchApp', { id: item.id, asAdmin: false }),
       hideAfter: true,
     });
-    if (!isMac && !isShellApp) {
+    if (!isMac && canRunAppAsAdmin(app)) {
       actions.push({
         id: 'launchAdmin',
         icon: 'shield',
@@ -2062,6 +2105,9 @@ function buildCatIconSVG(category) {
     addPath('M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4-2.9-2.8 4-.6L8 2.2z');
   } else if (category === 'app') {
     addPath('M2.8 3.2h4.2v4.2H2.8zM9 3.2h4.2v4.2H9zM2.8 9.2h4.2v4.2H2.8zM9 9.2h4.2v4.2H9z');
+  } else if (category === 'system') {
+    addPath('M8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z');
+    addPath('M8 2.1v1.4M8 12.5v1.4M2.1 8h1.4M12.5 8h1.4M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1');
   } else if (category === 'folder') {
     addPath('M2.2 4.2a1 1 0 0 1 1-1h3l1.4 1.5h5.2a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2z');
   } else if (category === 'file') {
@@ -2093,7 +2139,8 @@ function makeBadges(item) {
   const nodes = [];
   const pill = (text, cls = '') => h('span', { className: cls ? `pill ${cls}` : 'pill' }, text);
   if (item.category === 'app') {
-    nodes.push(pill(item.data.kind === 'store' ? '商店应用' : '应用', 'web'));
+    if (item.data.kind === 'system') nodes.push(pill('系统组件', 'system'));
+    else nodes.push(pill(item.data.kind === 'store' ? '商店应用' : '应用', 'web'));
   } else if (item.category === 'file') {
     if (item.data.isDir) nodes.push(pill('文件夹'));
     else {
@@ -2125,7 +2172,11 @@ function makeBadges(item) {
 }
 
 function primaryCopyPayload(item) {
-  if (item.category === 'app') return { text: item.data.targetPath || item.title, label: item.data.targetPath ? '路径' : '名称' };
+  if (item.category === 'app') {
+    if (item.data.targetPath) return { text: item.data.targetPath, label: '路径' };
+    if (isReadableSystemURI(item.data.launch)) return { text: item.data.launch, label: '入口' };
+    return { text: item.title, label: '名称' };
+  }
   if (item.category === 'file') return { text: item.data.path, label: '路径' };
   if (item.category === 'favorite' || item.category === 'direct') return { text: item.data.url, label: '网址' };
   if (item.category === 'config') return { text: item.data.address, label: '地址' };
@@ -3086,13 +3137,28 @@ function renderDetail(item) {
   if (item.category === 'app') {
     const isMac = state.platform === 'darwin';
     const app = item.data;
+    const typeLabel = isMac
+      ? (isSystemApp(app) ? 'macOS 系统组件 / 设置' : 'macOS 应用程序')
+      : (isSystemApp(app) ? 'Windows 系统组件 / 设置' : (app.kind === 'store' ? 'Windows 商店 / 内置应用' : 'Windows 桌面应用'));
     fields.push(buildFieldCard(
       '类型',
-      h('div', { className: 'field-value note-text' }, isMac ? 'macOS 应用程序' : (app.kind === 'store' ? 'Windows 商店 / 内置应用' : 'Windows 桌面应用')),
+      h('div', { className: 'field-value note-text' }, typeLabel),
     ));
+    if (app.description) {
+      fields.push(buildFieldCard('说明', h('div', { className: 'field-value note-text' }, app.description)));
+    }
     if (app.targetPath) {
       fields.push(buildFieldCard('程序路径', h('div', { className: 'field-value' }, app.targetPath), [
         copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(app.targetPath, '路径', btn); }),
+      ]));
+    } else if (isReadableSystemURI(app.launch)) {
+      fields.push(buildFieldCard('系统入口', h('div', { className: 'field-value' }, app.launch), [
+        copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(app.launch, '入口', btn); }),
+      ]));
+    }
+    if (app.args) {
+      fields.push(buildFieldCard('启动参数', h('div', { className: 'field-value' }, app.args), [
+        copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(app.args, '参数', btn); }),
       ]));
     }
     if (app.sourcePath && app.sourcePath !== app.targetPath) {
@@ -3100,8 +3166,8 @@ function renderDetail(item) {
         copyChip('复制', (btn) => { recordUse(item.key); void copyPlain(app.sourcePath, '快捷方式路径', btn); }),
       ]));
     }
-    footers.push(h('button', { type: 'button', className: 'btn-action primary', onClick: () => { void launchAppEntry(item, false); } }, '启动应用'));
-    if (!isMac && app.kind !== 'store' && app.targetPath && !String(app.targetPath).toLowerCase().startsWith('shell:')) {
+    footers.push(h('button', { type: 'button', className: 'btn-action primary', onClick: () => { void launchAppEntry(item, false); } }, isSystemApp(app) ? '打开' : '启动应用'));
+    if (!isMac && canRunAppAsAdmin(app)) {
       footers.push(h('button', { type: 'button', className: 'btn-action', onClick: () => { void launchAppEntry(item, true); } }, '管理员运行'));
     }
     if (app.targetPath || app.sourcePath) {
@@ -5196,16 +5262,15 @@ function buildContextMenuEntries(item) {
     const app = item.data || {};
     const targetPath = app.targetPath || '';
     const revealPath = targetPath || app.sourcePath || '';
-    const isShellApp = String(app.launch || '').toLowerCase().startsWith('shell:');
     entries.push({
       id: 'launch',
-      label: '启动应用',
+      label: isSystemApp(app) ? '打开' : '启动应用',
       hint: 'Enter',
       primary: true,
       run: () => launchAppEntry(item, false),
       hideAfter: false, // launchAppEntry handles hide
     });
-    if (!isMac && !isShellApp && app.kind !== 'store') {
+    if (!isMac && canRunAppAsAdmin(app)) {
       entries.push({
         id: 'launchAdmin',
         label: '以管理员身份运行',

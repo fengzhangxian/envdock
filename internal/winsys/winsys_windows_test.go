@@ -321,8 +321,13 @@ func TestDesktopShellCOMLayoutAndDispatch(t *testing.T) {
 	errCh := make(chan error, 1)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran.txt")
+	markerDefaultVerb := filepath.Join(dir, "ran-default.txt")
 	script := filepath.Join(dir, "shell,exec=ok.cmd")
+	scriptDefaultVerb := filepath.Join(dir, "shell-default-verb.cmd")
 	if err := os.WriteFile(script, []byte("@echo ok>\""+marker+"\"\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scriptDefaultVerb, []byte("@echo ok>\""+markerDefaultVerb+"\"\r\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	go func() {
@@ -335,7 +340,10 @@ func TestDesktopShellCOMLayoutAndDispatch(t *testing.T) {
 			if execDispID == 0 {
 				return errors.New("unexpected zero DISPID for ShellExecute")
 			}
-			return invokeDesktopShellExecute(shellDisp, execDispID, script, windows.SW_HIDE)
+			if err := invokeDesktopShellExecute(shellDisp, execDispID, script, windows.SW_HIDE); err != nil {
+				return err
+			}
+			return invokeDesktopShellExecuteFull(shellDisp, execDispID, scriptDefaultVerb, "", "", "", windows.SW_HIDE)
 		})
 	}()
 	if err := <-errCh; err != nil {
@@ -343,12 +351,14 @@ func TestDesktopShellCOMLayoutAndDispatch(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(marker); err == nil && strings.Contains(string(data), "ok") {
+		d1, e1 := os.ReadFile(marker)
+		d2, e2 := os.ReadFile(markerDefaultVerb)
+		if e1 == nil && strings.Contains(string(d1), "ok") && e2 == nil && strings.Contains(string(d2), "ok") {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("desktop IShellDispatch2::ShellExecute did not execute %s", script)
+	t.Fatalf("desktop IShellDispatch2::ShellExecute did not execute %s and %s", script, scriptDefaultVerb)
 }
 
 func TestQuoteWindowsArgumentDoublesTrailingBackslash(t *testing.T) {
@@ -397,7 +407,11 @@ func TestDiscoverInstalledAppsAndIconExtraction(t *testing.T) {
 		if len(targets) >= 24 {
 			break
 		}
-		targets[app.ID] = app.Launch
+		iconSrc := app.IconTarget
+		if iconSrc == "" {
+			iconSrc = app.Launch
+		}
+		targets[app.ID] = iconSrc
 	}
 	iconStart := time.Now()
 	icons := ExtractShellIconsPNG(targets, 48)
@@ -408,6 +422,129 @@ func TestDiscoverInstalledAppsAndIconExtraction(t *testing.T) {
 	for id, pngBytes := range icons {
 		if len(pngBytes) < 8 || string(pngBytes[:8]) != "\x89PNG\r\n\x1a\n" {
 			t.Errorf("icon %s is not a valid PNG header", id)
+		}
+	}
+}
+
+func TestDiscoverWindowsSystemComponentsAndIcons(t *testing.T) {
+	// Helper unit tests for KnownFolder GUID resolution and Control Panel CLSID extraction.
+	if got := resolveKnownFolderPrefix(`{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\services.msc`); !strings.HasSuffix(strings.ToLower(got), `\system32\services.msc`) {
+		t.Fatalf("resolveKnownFolderPrefix(System32) = %q", got)
+	}
+	if got := resolveKnownFolderPrefix(`{F38BF404-1D43-42F2-9305-67DE0B28FC23}\regedit.exe`); !strings.HasSuffix(strings.ToLower(got), `\regedit.exe`) {
+		t.Fatalf("resolveKnownFolderPrefix(Windows) = %q", got)
+	}
+	if got := extractControlPanelCLSID(`::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{7b81be6a-ce2b-4676-a29e-eb907a5126c5}`); got != `{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}` {
+		t.Fatalf("extractControlPanelCLSID = %q", got)
+	}
+	if got := extractControlPanelCLSID(`::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\字体`); got != "" {
+		t.Fatalf("extractControlPanelCLSID(Fonts) = %q; want empty", got)
+	}
+
+	// Non-elevatable system URI / CPL targets must be rejected cleanly when asAdmin=true.
+	for _, blocked := range []string{
+		"ms-settings:display",
+		`shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}`,
+		`C:\Windows\System32\ncpa.cpl`,
+	} {
+		if err := LaunchDesktopTarget(blocked, "", "", true); err == nil {
+			t.Errorf("LaunchDesktopTarget(%q, asAdmin=true) unexpectedly succeeded", blocked)
+		}
+	}
+
+	apps, err := DiscoverInstalledApps()
+	if err != nil {
+		t.Fatalf("DiscoverInstalledApps: %v", err)
+	}
+
+	seenIDs := make(map[string]InstalledApp, len(apps))
+	var controlPanels []InstalledApp
+	var cpApplets []InstalledApp
+	var settingsPages []InstalledApp
+	foundByLaunch := make(map[string]InstalledApp)
+	foundByTargetBase := make(map[string]InstalledApp)
+	for _, app := range apps {
+		if prev, dup := seenIDs[app.ID]; dup {
+			t.Fatalf("duplicate app ID %s: %+v vs %+v", app.ID, prev, app)
+		}
+		seenIDs[app.ID] = app
+		if strings.HasPrefix(app.Name, "::") || strings.HasPrefix(app.Name, "{") {
+			t.Errorf("discovered app with raw CLSID display name: %+v", app)
+		}
+		lowLaunch := strings.ToLower(app.Launch)
+		foundByLaunch[lowLaunch] = app
+		if app.TargetPath != "" {
+			base := strings.ToLower(filepath.Base(app.TargetPath))
+			foundByTargetBase[base] = app
+		}
+		if strings.EqualFold(app.Name, "Control Panel") || strings.EqualFold(app.Name, "控制面板") ||
+			strings.HasSuffix(lowLaunch, `\control.exe`) || strings.Contains(lowLaunch, "microsoft.windows.controlpanel") {
+			controlPanels = append(controlPanels, app)
+		}
+		if strings.HasPrefix(lowLaunch, "shell:::{26ee0668-") {
+			cpApplets = append(cpApplets, app)
+		}
+		if strings.HasPrefix(lowLaunch, "ms-settings:") {
+			settingsPages = append(settingsPages, app)
+		}
+	}
+
+	if len(controlPanels) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated Control Panel entry, got %d: %+v", len(controlPanels), controlPanels)
+	}
+	cp := controlPanels[0]
+	if cp.Kind != "system" {
+		t.Fatalf("Control Panel kind = %q; want system", cp.Kind)
+	}
+	if !strings.Contains(strings.ToLower(cp.Keywords+" "+cp.Name), "control") {
+		t.Fatalf("Control Panel missing English keyword: %+v", cp)
+	}
+	t.Logf("Control Panel: name=%q launch=%q target=%q keywords=%q", cp.Name, cp.Launch, cp.TargetPath, cp.Keywords)
+
+	if len(cpApplets) < 10 {
+		t.Fatalf("expected dynamically enumerated Control Panel applets (>=10), got %d", len(cpApplets))
+	}
+	t.Logf("enumerated %d Control Panel applets and %d Windows Settings pages", len(cpApplets), len(settingsPages))
+
+	for _, wantBase := range []string{"ncpa.cpl", "diskmgmt.msc", "services.msc", "taskmgr.exe", "regedit.exe", "sysdm.cpl", "cmd.exe"} {
+		app, ok := foundByTargetBase[wantBase]
+		if !ok {
+			t.Errorf("missing built-in Windows system tool %s", wantBase)
+			continue
+		}
+		if app.Kind != "system" {
+			t.Errorf("system tool %s (%q) has kind=%q; want system", wantBase, app.Name, app.Kind)
+		}
+	}
+	for _, wantURI := range []string{"ms-settings:display", "ms-settings:network-proxy", "ms-settings:windowsupdate", "ms-settings:bluetooth"} {
+		app, ok := foundByLaunch[wantURI]
+		if !ok {
+			t.Errorf("missing Windows Settings page %s", wantURI)
+			continue
+		}
+		if app.Kind != "system" || app.IconTarget == "" {
+			t.Errorf("settings page %s has unexpected metadata: %+v", wantURI, app)
+		}
+	}
+
+	// Verify real shell PNG icon extraction works for Control Panel, a dynamic Control Panel applet,
+	// a System32 .cpl/.msc tool, and Windows Settings.
+	iconTargets := map[string]string{
+		"control":  firstNonEmpty(cp.IconTarget, cp.Launch),
+		"cpApplet": firstNonEmpty(cpApplets[0].IconTarget, cpApplets[0].Launch),
+		"settings": windowsSettingsAppIconTarget,
+	}
+	if ncpa, ok := foundByTargetBase["ncpa.cpl"]; ok {
+		iconTargets["ncpa"] = firstNonEmpty(ncpa.IconTarget, ncpa.Launch)
+	}
+	if disk, ok := foundByTargetBase["diskmgmt.msc"]; ok {
+		iconTargets["diskmgmt"] = firstNonEmpty(disk.IconTarget, disk.Launch)
+	}
+	icons := ExtractShellIconsPNG(iconTargets, 48)
+	for label, target := range iconTargets {
+		raw, ok := icons[label]
+		if !ok || len(raw) < 8 || string(raw[:8]) != "\x89PNG\r\n\x1a\n" {
+			t.Errorf("failed to extract valid PNG icon for %s (%q), len=%d", label, target, len(raw))
 		}
 	}
 }

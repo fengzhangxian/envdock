@@ -2133,7 +2133,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     })),
   group('快速搜索扩展',
     h('div', { className: 'settings-toggles full' },
-      toggleRow('quickSearchAppsEnabled', '搜索本机应用（前缀 a）', isMac ? '索引 /Applications 与 ~/Applications 中的应用，支持拼音模糊匹配。' : '索引开始菜单、桌面与 Windows 应用，支持拼音模糊匹配。', settings.quickSearchAppsEnabled !== false),
+      toggleRow('quickSearchAppsEnabled', '搜索本机应用与系统组件（前缀 a）', isMac ? '索引应用程序与系统设置组件，支持拼音模糊匹配。' : '索引开始菜单、桌面、控制面板、系统组件与 Windows 应用，支持拼音模糊匹配。', settings.quickSearchAppsEnabled !== false),
       toggleRow(
         'quickSearchFilesEnabled',
         isMac ? '通过 Spotlight 搜索本机文件（前缀 l）' : '通过 Everything 搜索本机文件（前缀 l）',

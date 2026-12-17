@@ -15,15 +15,19 @@ import (
 	"sync"
 )
 
-// InstalledApp describes a locally installed macOS .app bundle discoverable by quick search.
+// InstalledApp describes a locally installed macOS .app bundle or built-in
+// system setting discoverable by quick search.
 type InstalledApp struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Kind       string `json:"kind"` // "desktop"
-	Launch     string `json:"launch"`
-	TargetPath string `json:"targetPath,omitempty"`
-	SourcePath string `json:"sourcePath,omitempty"`
-	Keywords   string `json:"keywords,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"` // "desktop" or "system"
+	Launch      string `json:"launch"`
+	Args        string `json:"args,omitempty"`
+	TargetPath  string `json:"targetPath,omitempty"`
+	SourcePath  string `json:"sourcePath,omitempty"`
+	IconTarget  string `json:"-"`
+	Description string `json:"description,omitempty"`
+	Keywords    string `json:"keywords,omitempty"`
 }
 
 func appBundleRoots() []string {
@@ -31,6 +35,7 @@ func appBundleRoots() []string {
 		"/Applications",
 		"/System/Applications",
 		"/System/Applications/Utilities",
+		"/System/Library/CoreServices/Applications",
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		roots = append(roots, filepath.Join(home, "Applications"))
@@ -69,11 +74,15 @@ func DiscoverInstalledApps() ([]InstalledApp, error) {
 				}
 				seen[key] = true
 				displayName, keywords := readMacAppMetadata(clean, strings.TrimSuffix(name, filepath.Ext(name)))
+				kind := "desktop"
+				if isMacSystemApp(clean) {
+					kind = "system"
+				}
 				sum := sha256.Sum256([]byte("macapp:" + key))
 				out = append(out, InstalledApp{
 					ID:         hex.EncodeToString(sum[:12]),
 					Name:       displayName,
-					Kind:       "desktop",
+					Kind:       kind,
 					Launch:     clean,
 					TargetPath: clean,
 					SourcePath: clean,
@@ -91,10 +100,77 @@ func DiscoverInstalledApps() ([]InstalledApp, error) {
 		scan(root, 0)
 	}
 
+	out = append(out, discoverMacSystemSettings()...)
+
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	return out, nil
+}
+
+func isMacSystemApp(cleanPath string) bool {
+	low := strings.ToLower(cleanPath)
+	if strings.HasPrefix(low, "/system/applications/utilities/") || strings.HasPrefix(low, "/system/library/coreservices/applications/") {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(cleanPath))
+	return base == "system settings.app" || base == "system preferences.app"
+}
+
+func macSystemSettingsIconBundle() string {
+	for _, cand := range []string{
+		"/System/Applications/System Settings.app",
+		"/System/Applications/System Preferences.app",
+	} {
+		if st, err := os.Stat(cand); err == nil && st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func discoverMacSystemSettings() []InstalledApp {
+	iconBundle := macSystemSettingsIconBundle()
+	type paneSpec struct {
+		name     string
+		uri      string
+		keywords string
+	}
+	panes := []paneSpec{
+		{"Wi-Fi 设置", "x-apple.systempreferences:com.apple.wifi-settings-extension", "Wi-Fi WLAN wireless 无线网络"},
+		{"网络设置", "x-apple.systempreferences:com.apple.Network-Settings.extension", "Network Ethernet VPN Proxy 网络 以太网 代理"},
+		{"蓝牙设置", "x-apple.systempreferences:com.apple.BluetoothSettings", "Bluetooth 蓝牙 设备"},
+		{"显示器设置", "x-apple.systempreferences:com.apple.Displays-Settings.extension", "Displays resolution scale 分辨率 缩放 显示器 亮度"},
+		{"声音设置", "x-apple.systempreferences:com.apple.Sound-Settings.extension", "Sound audio volume speaker mic 声音 音量 音频"},
+		{"电池设置", "x-apple.systempreferences:com.apple.Battery-Settings.extension", "Battery Power Sleep 电池 电源 睡眠"},
+		{"通用设置", "x-apple.systempreferences:com.apple.systempreferences.GeneralSettings", "General About 通用 关于"},
+		{"软件更新", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension", "Software Update 系统更新 检查更新"},
+		{"存储空间", "x-apple.systempreferences:com.apple.settings.Storage", "Storage disk space 存储空间 磁盘空间"},
+		{"外观设置", "x-apple.systempreferences:com.apple.Appearance-Settings.extension", "Appearance dark mode light theme 外观 深色模式 浅色模式"},
+		{"键盘设置", "x-apple.systempreferences:com.apple.Keyboard-Settings.extension", "Keyboard shortcuts input source 键盘 快捷键 输入法"},
+		{"触控板设置", "x-apple.systempreferences:com.apple.Trackpad-Settings.extension", "Trackpad gesture 触控板 手势"},
+		{"隐私与安全性", "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension", "Privacy Security permissions 隐私 安全 权限"},
+		{"用户与群组", "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension", "Users Groups Account 用户 账户"},
+		{"共享设置", "x-apple.systempreferences:com.apple.Sharing-Settings.extension", "Sharing SSH AirDrop 共享 远程登录"},
+		{"登录项", "x-apple.systempreferences:com.apple.LoginItems-Settings.extension", "Login Items startup 开机启动 登录项"},
+		{"桌面与程序坞", "x-apple.systempreferences:com.apple.Desktop-Settings.extension", "Desktop Dock 桌面 程序坞"},
+		{"打印机与扫描仪", "x-apple.systempreferences:com.apple.Print-Scan-Settings.extension", "Printers Scanners 打印机 扫描仪"},
+	}
+
+	out := make([]InstalledApp, 0, len(panes))
+	for _, p := range panes {
+		sum := sha256.Sum256([]byte("macsys:" + strings.ToLower(p.uri)))
+		out = append(out, InstalledApp{
+			ID:          hex.EncodeToString(sum[:12]),
+			Name:        p.name,
+			Kind:        "system",
+			Launch:      p.uri,
+			IconTarget:  iconBundle,
+			Description: "macOS 系统设置",
+			Keywords:    p.keywords + " System Settings 系统设置",
+		})
+	}
+	return out
 }
 
 func readMacAppMetadata(appBundle, fallback string) (string, string) {

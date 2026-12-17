@@ -21,16 +21,19 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// InstalledApp describes a locally installed Windows desktop or Store app
-// discoverable by EnvDock quick search.
+// InstalledApp describes a locally installed Windows desktop, Store, or built-in
+// system component/setting discoverable by EnvDock quick search.
 type InstalledApp struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Kind       string `json:"kind"` // "desktop" or "store"
-	Launch     string `json:"launch"`
-	TargetPath string `json:"targetPath,omitempty"`
-	SourcePath string `json:"sourcePath,omitempty"`
-	Keywords   string `json:"keywords,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"` // "desktop", "store", or "system"
+	Launch      string `json:"launch"`
+	Args        string `json:"args,omitempty"`
+	TargetPath  string `json:"targetPath,omitempty"`
+	SourcePath  string `json:"sourcePath,omitempty"`
+	IconTarget  string `json:"-"`
+	Description string `json:"description,omitempty"`
+	Keywords    string `json:"keywords,omitempty"`
 }
 
 var (
@@ -181,20 +184,32 @@ func discoverInstalledAppsSTA() ([]InstalledApp, error) {
 		}
 		nameKey := strings.ToLower(candidate.Name)
 
-		if targetKey != "" {
-			if idx, ok := byTarget[targetKey]; ok {
-				apps[idx].Keywords = mergeAppKeywords(apps[idx].Keywords, candidate.Name, candidate.Keywords)
-				if apps[idx].SourcePath == "" && candidate.SourcePath != "" {
-					apps[idx].SourcePath = candidate.SourcePath
-				}
-				return
+		mergeInto := func(existing *InstalledApp, idx int) {
+			existing.Keywords = mergeAppKeywords(existing.Keywords, candidate.Name, candidate.Keywords)
+			if existing.SourcePath == "" && candidate.SourcePath != "" {
+				existing.SourcePath = candidate.SourcePath
 			}
-		}
-		if idx, ok := byName[nameKey]; ok {
-			existing := &apps[idx]
-			existing.Keywords = mergeAppKeywords(existing.Keywords, candidate.Keywords)
-			// Prefer desktop shortcut with concrete target path over a duplicate without target path.
-			if existing.TargetPath == "" && candidate.TargetPath != "" {
+			if existing.Description == "" && candidate.Description != "" {
+				existing.Description = candidate.Description
+			}
+			if existing.IconTarget == "" && candidate.IconTarget != "" {
+				existing.IconTarget = candidate.IconTarget
+			}
+			if candidate.Kind == "system" {
+				existing.Kind = "system"
+			}
+			// Prefer concrete non-.lnk target path over empty or virtual shell .lnk target.
+			existingIsVirtualLnk := strings.HasSuffix(strings.ToLower(existing.TargetPath), ".lnk")
+			candidateIsConcrete := candidate.TargetPath != "" && !strings.HasSuffix(strings.ToLower(candidate.TargetPath), ".lnk")
+			if (existing.TargetPath == "" || existingIsVirtualLnk) && candidateIsConcrete {
+				existing.TargetPath = candidate.TargetPath
+				if existingIsVirtualLnk || strings.HasPrefix(strings.ToLower(existing.Launch), "shell:") {
+					existing.Launch = candidate.Launch
+					if candidate.Args != "" {
+						existing.Args = candidate.Args
+					}
+				}
+			} else if existing.TargetPath == "" && candidate.TargetPath != "" {
 				existing.TargetPath = candidate.TargetPath
 				if existing.Kind == "desktop" && candidate.Launch != "" {
 					existing.Launch = candidate.Launch
@@ -203,10 +218,20 @@ func discoverInstalledAppsSTA() ([]InstalledApp, error) {
 			if targetKey != "" {
 				byTarget[targetKey] = idx
 			}
+		}
+
+		if targetKey != "" {
+			if idx, ok := byTarget[targetKey]; ok {
+				mergeInto(&apps[idx], idx)
+				return
+			}
+		}
+		if idx, ok := byName[nameKey]; ok {
+			mergeInto(&apps[idx], idx)
 			return
 		}
 
-		candidate.ID = makeAppID(candidate.Kind, candidate.Launch, candidate.TargetPath, candidate.Name)
+		candidate.ID = makeAppID(candidate.Kind, dedupeKey, candidate.Launch, candidate.TargetPath, candidate.Args, candidate.Name)
 		idx := len(apps)
 		apps = append(apps, candidate)
 		byName[nameKey] = idx
@@ -215,28 +240,42 @@ func discoverInstalledAppsSTA() ([]InstalledApp, error) {
 		}
 	}
 
-	// 1. Start Menu shortcuts (full Start Menu root + Programs, highest fidelity names/args/.exe targets).
+	// 1. Start Menu shortcuts (full Start Menu root + Programs, localized display names + .exe targets).
 	for _, root := range startMenuDirs() {
-		for _, sc := range scanShortcutDir(root, 5) {
+		for _, sc := range scanShortcutDir(root, 5, true) {
 			addOrMerge(sc.app, sc.dedupeKey)
 		}
 	}
 
 	// 2. Desktop top-level shortcuts (covers portable/green apps pinned only to Desktop).
 	for _, root := range desktopDirs() {
-		for _, sc := range scanShortcutDir(root, 0) {
+		for _, sc := range scanShortcutDir(root, 0, false) {
 			addOrMerge(sc.app, sc.dedupeKey)
 		}
 	}
 
 	// 3. shell:AppsFolder (UWP / Microsoft Store / Windows built-in apps + registered Win32 apps).
 	if hrInit >= 0 || hrInit == rpcEChangedMode {
-		for _, app := range enumerateAppsFolder() {
-			addOrMerge(app, "")
+		for _, entry := range enumerateAppsFolder() {
+			addOrMerge(entry.app, entry.dedupeKey)
+		}
+		// 4. Control Panel applets (dynamically enumerated from FOLDERID_ControlPanelFolder).
+		for _, entry := range enumerateControlPanelApplets() {
+			addOrMerge(entry.app, entry.dedupeKey)
 		}
 	}
 
-	// 4. Registry App Paths (additional registered executables like notepad/mstsc/etc.).
+	// 5. Built-in Windows system tools, MMC snap-ins, CPL applets, and shell folders.
+	for _, entry := range discoverWindowsSystemTools() {
+		addOrMerge(entry.app, entry.dedupeKey)
+	}
+
+	// 6. Commonly used Windows Settings (ms-settings:) pages.
+	for _, entry := range discoverWindowsSettingsPages() {
+		addOrMerge(entry.app, entry.dedupeKey)
+	}
+
+	// 7. Registry App Paths (additional registered executables like notepad/mstsc/etc.).
 	for _, app := range scanRegistryAppPaths() {
 		addOrMerge(app, "")
 	}
@@ -304,9 +343,21 @@ func desktopDirs() []string {
 	return dirs
 }
 
-func scanShortcutDir(root string, maxDepth int) []scannedShortcut {
+func scanShortcutDir(root string, maxDepth int, localize bool) []scannedShortcut {
 	var out []scannedShortcut
 	rootClean := filepath.Clean(root)
+	winDir, sys32Dir, _ := windowsDirs()
+	desktopIniCache := make(map[string]bool, 32)
+	dirHasDesktopIni := func(dir string) bool {
+		key := strings.ToLower(dir)
+		if v, ok := desktopIniCache[key]; ok {
+			return v
+		}
+		_, err := os.Stat(filepath.Join(dir, "desktop.ini"))
+		has := err == nil
+		desktopIniCache[key] = has
+		return has
+	}
 	_ = filepath.WalkDir(rootClean, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -329,7 +380,16 @@ func scanShortcutDir(root string, maxDepth int) []scannedShortcut {
 		if ext != ".lnk" && ext != ".appref-ms" {
 			return nil
 		}
-		name := strings.TrimSpace(strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())))
+		rawName := strings.TrimSpace(strings.TrimSuffix(d.Name(), filepath.Ext(d.Name())))
+		if rawName == "" || isNoiseAppName(rawName) {
+			return nil
+		}
+		name := rawName
+		if localize && ext == ".lnk" && (dirHasDesktopIni(filepath.Dir(path)) || isSystemStartMenuShortcut(path, "")) {
+			if localized := localizedShellDisplayName(path); localized != "" {
+				name = localized
+			}
+		}
 		if name == "" || isNoiseAppName(name) {
 			return nil
 		}
@@ -352,6 +412,9 @@ func scanShortcutDir(root string, maxDepth int) []scannedShortcut {
 		}
 
 		var kwParts []string
+		if !strings.EqualFold(rawName, name) {
+			kwParts = append(kwParts, rawName)
+		}
 		relDir := filepath.Dir(path)
 		if rel, relErr := filepath.Rel(rootClean, relDir); relErr == nil && rel != "." {
 			cleanedRel := strings.TrimPrefix(rel, "Programs"+string(filepath.Separator))
@@ -367,21 +430,44 @@ func scanShortcutDir(root string, maxDepth int) []scannedShortcut {
 			}
 		}
 
+		kind := "desktop"
+		if localize && isSystemStartMenuShortcut(path, target) {
+			kind = "system"
+		}
+
 		dedupeKey := canonicalAppPath(target)
 		if normArgs := strings.ToLower(strings.TrimSpace(args)); dedupeKey != "" && normArgs != "" {
 			// Preserve distinct shortcuts that share a host executable (cmd.exe, powershell.exe,
 			// chrome_proxy.exe, mmc.exe, Update.exe --processStart ...) with different arguments.
 			dedupeKey = dedupeKey + "|" + normArgs
 		}
+		var description string
+		targetPath := firstNonEmpty(target, path)
+		if dedupeKey == "" && localize {
+			switch strings.ToLower(rawName) {
+			case "control panel":
+				dedupeKey = canonicalAppPath(filepath.Join(sys32Dir, "control.exe"))
+				kind = "system"
+			case "file explorer":
+				dedupeKey = canonicalAppPath(filepath.Join(winDir, "explorer.exe"))
+				kind = "system"
+			case "run":
+				kind = "system"
+				targetPath = ""
+				description = "Windows 系统工具 · 运行对话框 (Win+R)"
+				kwParts = append(kwParts, "win+r", "运行")
+			}
+		}
 
 		out = append(out, scannedShortcut{
 			app: InstalledApp{
-				Name:       name,
-				Kind:       "desktop",
-				Launch:     path,
-				TargetPath: firstNonEmpty(target, path),
-				SourcePath: path,
-				Keywords:   strings.Join(kwParts, " "),
+				Name:        name,
+				Kind:        kind,
+				Launch:      path,
+				TargetPath:  targetPath,
+				SourcePath:  path,
+				Description: description,
+				Keywords:    strings.Join(kwParts, " "),
 			},
 			dedupeKey: dedupeKey,
 		})
@@ -451,7 +537,7 @@ func resolveShortcutTargetAndArgs(lnkPath string) (string, string) {
 	return target, args
 }
 
-func enumerateAppsFolder() []InstalledApp {
+func enumerateAppsFolder() []discoveredAppEntry {
 	var folderPtr unsafe.Pointer
 	r1, _, _ := procSHGetKnownFolderItem.Call(
 		uintptr(unsafe.Pointer(&folderIDAppsFolder)),
@@ -481,7 +567,8 @@ func enumerateAppsFolder() []InstalledApp {
 	defer comRelease(enumPtr)
 	enum := (*iEnumShellItems)(enumPtr)
 
-	var out []InstalledApp
+	winDir, sys32Dir, _ := windowsDirs()
+	var out []discoveredAppEntry
 	const batchSize = 64
 	var batch [batchSize]*iShellItem
 	for len(out) < 2000 {
@@ -516,35 +603,75 @@ func enumerateAppsFolder() []InstalledApp {
 			}
 
 			kind := "desktop"
-			var targetPath string
+			var targetPath, dedupeKey, description string
 			var kwParts []string
-			if strings.Contains(parsing, "!") {
-				kind = "store"
-				if prefix, _, ok := strings.Cut(parsing, "_"); ok {
-					prefix = strings.TrimPrefix(prefix, "Microsoft.")
-					if prefix != "" && !strings.EqualFold(prefix, name) {
-						kwParts = append(kwParts, prefix)
+
+			lowParsing := strings.ToLower(parsing)
+			switch lowParsing {
+			case "microsoft.windows.controlpanel":
+				kind = "system"
+				dedupeKey = canonicalAppPath(filepath.Join(sys32Dir, "control.exe"))
+				description = "Windows 控制面板"
+				kwParts = append(kwParts, "Control Panel", "control.exe", "cpl")
+			case "microsoft.windows.explorer":
+				kind = "system"
+				dedupeKey = canonicalAppPath(filepath.Join(winDir, "explorer.exe"))
+				description = "Windows 系统组件 · explorer.exe"
+				kwParts = append(kwParts, "File Explorer", "explorer.exe")
+			case "microsoft.windows.remotedesktop":
+				kind = "system"
+				dedupeKey = canonicalAppPath(filepath.Join(sys32Dir, "mstsc.exe"))
+				description = "Windows 系统工具 · mstsc.exe"
+				kwParts = append(kwParts, "Remote Desktop Connection", "mstsc", "rdp")
+			case "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel":
+				kind = "system"
+				dedupeKey = "ms-settings:"
+				description = "Windows 设置 · Settings"
+				kwParts = append(kwParts, "Settings", "Windows Settings", "ms-settings:")
+			default:
+				if strings.Contains(parsing, "!") {
+					kind = "store"
+					if prefix, _, ok := strings.Cut(parsing, "_"); ok {
+						prefix = strings.TrimPrefix(prefix, "Microsoft.")
+						if prefix != "" && !strings.EqualFold(prefix, name) {
+							kwParts = append(kwParts, prefix)
+						}
 					}
-				}
-			} else if filepath.IsAbs(parsing) {
-				targetPath = filepath.Clean(parsing)
-				base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
-				if base != "" && !strings.EqualFold(base, name) {
-					kwParts = append(kwParts, base)
-				}
-			} else if idx := strings.LastIndexAny(parsing, `\/`); idx >= 0 {
-				base := strings.TrimSuffix(parsing[idx+1:], filepath.Ext(parsing[idx+1:]))
-				if base != "" && !strings.EqualFold(base, name) {
-					kwParts = append(kwParts, base)
+				} else if resolved := resolveKnownFolderPrefix(parsing); resolved != "" {
+					targetPath = resolved
+					dedupeKey = canonicalAppPath(resolved)
+					base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
+					if base != "" && !strings.EqualFold(base, name) {
+						kwParts = append(kwParts, base)
+					}
+					ext := strings.ToLower(filepath.Ext(targetPath))
+					if ext == ".msc" || ext == ".cpl" || strings.HasPrefix(strings.ToLower(targetPath), strings.ToLower(winDir)+`\`) {
+						kind = "system"
+					}
+				} else if filepath.IsAbs(parsing) {
+					targetPath = filepath.Clean(parsing)
+					base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
+					if base != "" && !strings.EqualFold(base, name) {
+						kwParts = append(kwParts, base)
+					}
+				} else if idx := strings.LastIndexAny(parsing, `\/`); idx >= 0 {
+					base := strings.TrimSuffix(parsing[idx+1:], filepath.Ext(parsing[idx+1:]))
+					if base != "" && !strings.EqualFold(base, name) {
+						kwParts = append(kwParts, base)
+					}
 				}
 			}
 
-			out = append(out, InstalledApp{
-				Name:       name,
-				Kind:       kind,
-				Launch:     `shell:AppsFolder\` + parsing,
-				TargetPath: targetPath,
-				Keywords:   strings.Join(kwParts, " "),
+			out = append(out, discoveredAppEntry{
+				app: InstalledApp{
+					Name:        name,
+					Kind:        kind,
+					Launch:      `shell:AppsFolder\` + parsing,
+					TargetPath:  targetPath,
+					Description: description,
+					Keywords:    strings.Join(kwParts, " "),
+				},
+				dedupeKey: dedupeKey,
 			})
 		}
 		if fetched < batchSize {
@@ -876,8 +1003,12 @@ func canonicalAppPath(p string) string {
 	return strings.ToLower(filepath.Clean(p))
 }
 
-func makeAppID(kind, launch, target, name string) string {
-	sum := sha256.Sum256([]byte(kind + "|" + strings.ToLower(strings.TrimSpace(firstNonEmpty(target, launch, name)))))
+func makeAppID(kind, dedupeKey, launch, target, args, name string) string {
+	idKey := strings.ToLower(strings.TrimSpace(firstNonEmpty(dedupeKey, target, launch, name)))
+	if a := strings.ToLower(strings.TrimSpace(args)); a != "" && !strings.Contains(idKey, "|") {
+		idKey += "|" + a
+	}
+	sum := sha256.Sum256([]byte(kind + "|" + idKey))
 	return hex.EncodeToString(sum[:8])
 }
 

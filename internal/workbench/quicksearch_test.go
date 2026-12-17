@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"envdock/internal/winsys"
 )
 
 func TestSettingsQuickSearchHotkeyDefaultsAndValidation(t *testing.T) {
@@ -249,10 +251,36 @@ func TestQuickAppsFilesAndSettingsCompatibility(t *testing.T) {
 		t.Fatalf("unexpected legacy defaults: %+v", legacy)
 	}
 
-	// Snapshot includes apps and everythingStatus.
+	// Snapshot includes apps, built-in OS system components, and everythingStatus.
 	snap := must(t, s, false, "quick.snapshot", map[string]any{}).(map[string]any)
-	if _, ok := snap["apps"]; !ok {
+	rawSnapApps, ok := snap["apps"]
+	if !ok {
 		t.Fatal("quick.snapshot missing apps")
+	}
+	snapApps, _ := rawSnapApps.([]winsys.InstalledApp)
+	var systemAppIDs []string
+	for _, a := range snapApps {
+		if a.Kind == "system" {
+			systemAppIDs = append(systemAppIDs, a.ID)
+		}
+	}
+	if len(systemAppIDs) == 0 {
+		t.Fatalf("expected built-in system components in quick.snapshot apps, got %d apps with 0 system items", len(snapApps))
+	}
+	// Shared-icon deduplication & IconTarget extraction works through quick.appIcons.
+	sampleSysIDs := systemAppIDs
+	if len(sampleSysIDs) > 8 {
+		sampleSysIDs = sampleSysIDs[:8]
+	}
+	sysIconRes := must(t, s, false, "quick.appIcons", map[string]any{"ids": sampleSysIDs}).(map[string]any)
+	sysIcons := sysIconRes["icons"].(map[string]string)
+	if len(sysIcons) == 0 {
+		t.Fatalf("expected at least one extracted PNG icon for system components %v", sampleSysIDs)
+	}
+	for id, dataURL := range sysIcons {
+		if !strings.HasPrefix(dataURL, "data:image/png;base64,") {
+			t.Fatalf("system component icon %s is not PNG data URL: %q", id, dataURL)
+		}
 	}
 	if _, ok := snap["everythingStatus"]; !ok {
 		t.Fatal("quick.snapshot missing everythingStatus")

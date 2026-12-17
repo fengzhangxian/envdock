@@ -25,8 +25,8 @@ const (
 	appIconCacheDirName = "appicon-cache"
 	maxAppIconBatchIDs  = 64
 	maxAppIconBytes     = 128 << 10
-	maxAppIconMemCount  = 256
-	maxAppIconDiskCount = 400
+	maxAppIconMemCount  = 512
+	maxAppIconDiskCount = 600
 )
 
 // WarmQuickApps populates the local installed-application index and
@@ -170,8 +170,10 @@ func (s *Service) quickAppIcons(raw json.RawMessage) (any, error) {
 	}
 
 	icons := make(map[string]string, len(p.IDs))
-	missingTargets := make(map[string]string)
-	missingKeys := make(map[string]string)
+	// Deduplicate shell icon extraction by cacheKey so shared icons (e.g.
+	// Windows Settings ms-settings:* entries) are extracted only once per batch.
+	missingTargets := make(map[string]string)   // cacheKey -> shell target
+	missingIDsByKey := make(map[string][]string) // cacheKey -> app IDs
 
 	for _, id := range p.IDs {
 		id = strings.TrimSpace(id)
@@ -190,27 +192,34 @@ func (s *Service) quickAppIcons(raw json.RawMessage) (any, error) {
 		if s.isAppIconMiss(cacheKey) {
 			continue
 		}
-		target := app.Launch
+		target := strings.TrimSpace(app.IconTarget)
+		if target == "" {
+			target = app.Launch
+		}
 		if target == "" {
 			target = app.TargetPath
 		}
 		if target != "" {
-			missingTargets[id] = target
-			missingKeys[id] = cacheKey
+			if _, exists := missingTargets[cacheKey]; !exists {
+				missingTargets[cacheKey] = target
+			}
+			missingIDsByKey[cacheKey] = append(missingIDsByKey[cacheKey], id)
 		}
 	}
 
 	if len(missingTargets) > 0 {
 		extracted := winsys.ExtractShellIconsPNG(missingTargets, 48)
-		for id, cacheKey := range missingKeys {
-			pngBytes := extracted[id]
+		for cacheKey := range missingTargets {
+			pngBytes := extracted[cacheKey]
 			if len(pngBytes) == 0 || len(pngBytes) > maxAppIconBytes {
 				s.markAppIconMiss(cacheKey)
 				continue
 			}
 			dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
-			icons[id] = dataURL
 			s.writeAppIconCache(cacheKey, pngBytes, dataURL)
+			for _, id := range missingIDsByKey[cacheKey] {
+				icons[id] = dataURL
+			}
 		}
 	}
 
@@ -613,6 +622,10 @@ func (s *Service) quickExcludeDir(ctx context.Context, raw json.RawMessage) (any
 }
 
 func appIconCacheKey(app winsys.InstalledApp) string {
+	if iconSrc := strings.TrimSpace(app.IconTarget); iconSrc != "" {
+		sum := sha256.Sum256([]byte("v2|icon|" + strings.ToLower(iconSrc)))
+		return hex.EncodeToString(sum[:12])
+	}
 	sum := sha256.Sum256([]byte("v1|" + strings.ToLower(strings.TrimSpace(app.Launch)) + "|" + strings.ToLower(strings.TrimSpace(app.TargetPath))))
 	return hex.EncodeToString(sum[:12])
 }
@@ -741,8 +754,8 @@ func pruneAppIconDiskCache(dir string) {
 	if len(files) <= maxAppIconDiskCount {
 		return
 	}
-	// Remove oldest icons down to 300 entries in O(N log N).
-	const keep = 300
+	// Remove oldest icons down to 450 entries in O(N log N).
+	const keep = 450
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].mtime.Before(files[j].mtime)
 	})
@@ -771,7 +784,7 @@ func (s *Service) quickLaunchApp(raw json.RawMessage) (any, error) {
 	if p.AsAdmin && app.TargetPath != "" {
 		target = app.TargetPath
 	}
-	return done, winsys.LaunchDesktopTarget(target, "", "", p.AsAdmin)
+	return done, winsys.LaunchDesktopTarget(target, app.Args, "", p.AsAdmin)
 }
 
 const appIconMissTTL = 5 * time.Minute

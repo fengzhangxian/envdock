@@ -90,8 +90,9 @@ func LaunchDesktopTarget(target, args, workDir string, asAdmin bool) error {
 		return errors.New("启动参数或工作目录无效")
 	}
 	if asAdmin {
-		if strings.HasPrefix(strings.ToLower(target), "shell:") {
-			return errors.New("商店应用不支持以管理员身份运行")
+		lowTarget := strings.ToLower(target)
+		if strings.HasPrefix(lowTarget, "shell:") || strings.HasPrefix(lowTarget, "ms-settings:") || strings.HasSuffix(lowTarget, ".cpl") {
+			return errors.New("该系统组件或应用不支持以管理员身份运行")
 		}
 		var argsPtr, dirPtr *uint16
 		var err error
@@ -115,7 +116,9 @@ func LaunchDesktopTarget(target, args, workDir string, asAdmin bool) error {
 		return nil
 	}
 	if IsElevated() {
-		if err := shellExecuteViaDesktop(target, args, workDir, "open", windows.SW_SHOWNORMAL); err != nil {
+		// Pass empty verb so Explorer invokes the target's default shell verb
+		// (e.g. "cplopen" for .cpl Control Panel files and "open" for .exe/.msc/.lnk/URIs).
+		if err := shellExecuteViaDesktop(target, args, workDir, "", windows.SW_SHOWNORMAL); err != nil {
 			return fmt.Errorf("通过桌面启动应用失败：%w", err)
 		}
 		return nil
@@ -136,7 +139,9 @@ func LaunchDesktopTarget(target, args, workDir string, asAdmin bool) error {
 	if err != nil {
 		return err
 	}
-	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), targetPtr, argsPtr, dirPtr, windows.SW_SHOWNORMAL); err != nil {
+	// Pass nil verb so ShellExecute uses the registered default verb (required for .cpl
+	// files which register "cplopen" rather than "open", while preserving "open" fallback).
+	if err := windows.ShellExecute(0, nil, targetPtr, argsPtr, dirPtr, windows.SW_SHOWNORMAL); err != nil {
 		return fmt.Errorf("启动应用失败：%w", err)
 	}
 	return nil
@@ -531,20 +536,21 @@ func invokeDesktopShellExecuteFull(shellDisp *iDispatch, execDispID int32, targe
 		vDir = comVariant{vt: vtBSTR, val: bstrDir}
 	}
 
-	if verb == "" {
-		verb = "open"
+	var vVerb comVariant
+	if verb != "" {
+		bstrVerb, err := allocBSTR(verb)
+		if err != nil {
+			return err
+		}
+		defer freeBSTR(bstrVerb)
+		vVerb = comVariant{vt: vtBSTR, val: bstrVerb}
 	}
-	bstrVerb, err := allocBSTR(verb)
-	if err != nil {
-		return err
-	}
-	defer freeBSTR(bstrVerb)
 
 	// IDispatch::Invoke receives arguments in reverse order of:
 	// ShellExecute(File, vArgs, vDir, vOperation, vShow)
 	args := [5]comVariant{
 		{vt: vtI4, val: uintptr(uint32(show))},
-		{vt: vtBSTR, val: bstrVerb},
+		vVerb,
 		vDir,
 		vArgs,
 		{vt: vtBSTR, val: bstrFile},

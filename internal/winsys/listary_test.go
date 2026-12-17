@@ -191,8 +191,8 @@ func TestLiveAcceptanceEndToEnd(t *testing.T) {
 		if len(iconTargets) >= 12 {
 			break
 		}
-		if a.Launch != "" {
-			iconTargets[a.ID] = a.Launch
+		if src := firstNonEmpty(a.IconTarget, a.Launch); src != "" {
+			iconTargets[a.ID] = src
 		}
 	}
 	t1 := time.Now()
