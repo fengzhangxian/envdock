@@ -589,22 +589,26 @@ func (s *Service) runUpdateDownload(ctx context.Context, cancel context.CancelFu
 }
 
 var (
-	reSHA256CommentBlock = regexp.MustCompile(`(?is)<!--\s*sha256:[^->]*:start\s*-->.*?<!--\s*sha256:[^->]*:end\s*-->`)
-	reHTMLComment        = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reMarkdownHeading    = regexp.MustCompile(`^\s*(#{1,6})\s+(.+?)\s*$`)
-	reSHA256Heading      = regexp.MustCompile(`(?i)\bsha[- ]?256\b|校验值|校验和|\bchecksums?\b`)
-	reStandaloneSHA256   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:\x60?[0-9a-f]{64}\x60?\s+\S+|\S[^\n]*[:：]\s*\x60?[0-9a-f]{64}\x60?)\s*$`)
-	reMultiBlankLines    = regexp.MustCompile(`\n{3,}`)
+	reSHA256CommentBlock   = regexp.MustCompile(`(?is)<!--\s*sha256:[^->]*:start\s*-->.*?<!--\s*sha256:[^->]*:end\s*-->`)
+	reHTMLComment          = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reMarkdownHeading      = regexp.MustCompile(`^\s*(#{1,6})\s+(.+?)\s*$`)
+	reIgnoredNotesHeading  = regexp.MustCompile(`(?i)\bsha[- ]?256\b|校验值|校验和|\bchecksums?\b|^安装与更新$|^安装说明$|^installation\b`)
+	reStandaloneSHA256     = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:\x60?[0-9a-f]{64}\x60?\s+\S+|\S[^\n]*[:：]\s*\x60?[0-9a-f]{64}\x60?)\s*$`)
+	reFullChangelogLine    = regexp.MustCompile(`(?i)^\s*(?:\*\*)?full\s+changelog(?:\*\*)?\s*[:：]\s*https?://\S+\s*$`)
+	reLeadingVersionHeader = regexp.MustCompile(`(?i)^\x{feff}?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+`)
+	reMultiBlankLines      = regexp.MustCompile(`\n{3,}`)
 )
 
 // sanitizeReleaseNotesForDisplay removes SHA-256 checksum sections, raw 64-hex
-// digest lines, and HTML comment markers from GitHub Release bodies for display
+// digest lines, web download boilerplate ("安装与更新"), bare Full Changelog
+// compare links, and HTML comment markers from GitHub Release bodies for display
 // in the About page. Security verification still reads the raw release body
 // before this cleanup runs.
 func sanitizeReleaseNotesForDisplay(raw string) string {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	text = reSHA256CommentBlock.ReplaceAllString(text, "")
 	text = reHTMLComment.ReplaceAllString(text, "")
+	text = reLeadingVersionHeader.ReplaceAllString(text, "")
 
 	lines := strings.Split(text, "\n")
 	out := make([]string, 0, len(lines))
@@ -612,11 +616,11 @@ func sanitizeReleaseNotesForDisplay(raw string) string {
 	for _, line := range lines {
 		if m := reMarkdownHeading.FindStringSubmatch(line); m != nil {
 			level := len(m[1])
-			title := m[2]
+			title := strings.TrimSpace(m[2])
 			if skipLevel > 0 && level <= skipLevel {
 				skipLevel = 0
 			}
-			if skipLevel == 0 && reSHA256Heading.MatchString(title) {
+			if skipLevel == 0 && reIgnoredNotesHeading.MatchString(title) {
 				skipLevel = level
 				continue
 			}
@@ -624,7 +628,7 @@ func sanitizeReleaseNotesForDisplay(raw string) string {
 		if skipLevel > 0 {
 			continue
 		}
-		if reStandaloneSHA256.MatchString(line) {
+		if reStandaloneSHA256.MatchString(line) || reFullChangelogLine.MatchString(line) {
 			continue
 		}
 		out = append(out, line)

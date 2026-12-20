@@ -212,19 +212,22 @@ func TestUpdateCheckDownloadVerifyAndInstallFlow(t *testing.T) {
 }
 
 func TestUpdateSanitizeReleaseNotesAndAutoInstall(t *testing.T) {
-	sample := "## EnvDock v0.6.3\n\n**Full Changelog**: https://github.com/fengzhangxian/envdock/compare/v0.6.2...v0.6.3\n\n" +
+	sample := "## EnvDock v0.6.5\n\n### 更新内容\n- 全站支持毛玻璃与透明度调节\n- 去掉界面噪点颗粒与点阵背景\n\n" +
+		"**Full Changelog**: https://github.com/fengzhangxian/envdock/compare/v0.6.4...v0.6.5\n\n" +
 		"### 安装与更新\n- Windows 一键升级\n\n" +
 		"### SHA-256 校验值\n<!-- sha256:windows:start -->\n" +
-		"- EnvDock-v0.6.3-windows-amd64-setup.exe : " + strings.Repeat("a", 64) + "\n" +
+		"- EnvDock-v0.6.5-windows-amd64-setup.exe : " + strings.Repeat("a", 64) + "\n" +
 		"<!-- sha256:windows:end -->\n<!-- sha256:macos:start -->\n" +
-		"- EnvDock-v0.6.3-darwin-arm64.zip : " + strings.Repeat("b", 64) + "\n" +
+		"- EnvDock-v0.6.5-darwin-arm64.zip : " + strings.Repeat("b", 64) + "\n" +
 		"<!-- sha256:macos:end -->\n"
 	cleaned := sanitizeReleaseNotesForDisplay(sample)
-	if strings.Contains(cleaned, "SHA-256") || strings.Contains(cleaned, "sha256:") || strings.Contains(cleaned, strings.Repeat("a", 16)) {
-		t.Fatalf("sanitizeReleaseNotesForDisplay left checksum noise: %q", cleaned)
+	for _, banned := range []string{"SHA-256", "sha256:", strings.Repeat("a", 16), "Full Changelog", "安装与更新", "Windows 一键升级"} {
+		if strings.Contains(cleaned, banned) {
+			t.Fatalf("sanitizeReleaseNotesForDisplay left boilerplate %q in: %q", banned, cleaned)
+		}
 	}
-	if !strings.Contains(cleaned, "Full Changelog") || !strings.Contains(cleaned, "Windows 一键升级") {
-		t.Fatalf("sanitizeReleaseNotesForDisplay stripped valid content: %q", cleaned)
+	if !strings.Contains(cleaned, "全站支持毛玻璃与透明度调节") || !strings.Contains(cleaned, "去掉界面噪点颗粒与点阵背景") {
+		t.Fatalf("sanitizeReleaseNotesForDisplay stripped real changelog: %q", cleaned)
 	}
 
 	origVer := AppVersion

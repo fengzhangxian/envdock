@@ -2984,14 +2984,16 @@ async function aboutView(ctx) {
       const m = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line);
       if (m) {
         const level = m[1].length;
+        const title = m[2].trim();
         if (skipLevel > 0 && level <= skipLevel) skipLevel = 0;
-        if (skipLevel === 0 && /sha[- ]?256|校验值|校验和|checksums?/i.test(m[2])) {
+        if (skipLevel === 0 && /sha[- ]?256|校验值|校验和|checksums?|^安装与更新$|^安装说明$|^installation\b/i.test(title)) {
           skipLevel = level;
           continue;
         }
       }
       if (skipLevel > 0) continue;
       if (/^\s*(?:[-*]\s+)?(?:`?[0-9a-f]{64}`?\s+\S+|\S[^\n]*[:：]\s*`?[0-9a-f]{64}`?)\s*$/i.test(line)) continue;
+      if (/^\s*(?:\*\*)?full\s+changelog(?:\*\*)?\s*[:：]\s*https?:\/\/\S+\s*$/i.test(line)) continue;
       kept.push(line);
     }
     return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();

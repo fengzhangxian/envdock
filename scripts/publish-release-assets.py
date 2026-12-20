@@ -45,7 +45,70 @@ def render_platform_block(platform: str, entries: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
+def run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+
+def extract_git_tag_notes(tag: str) -> str:
+    """Return multi-line release notes from an annotated git tag if present."""
+    res = run_git(["tag", "-l", "--format=%(contents)", tag])
+    if res.returncode != 0:
+        return ""
+    raw = res.stdout.replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    first = lines[0].strip()
+    # Ignore bare default tag titles like "EnvDock v0.6.5" with no body.
+    if re.fullmatch(r"(?:EnvDock\s+)?v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", first, re.IGNORECASE):
+        body = "\n".join(lines[1:]).strip()
+        return body
+    return raw
+
+
+def extract_git_commit_notes(tag: str) -> str:
+    """Build a markdown changelog from git commits between the previous v* tag and tag."""
+    prev = run_git(["describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^"])
+    rev_range = f"{prev.stdout.strip()}..{tag}" if prev.returncode == 0 and prev.stdout.strip() else f"{tag}~10..{tag}"
+    res = run_git(["log", "--no-merges", "--format=%s%x1f%b%x1e", rev_range])
+    if res.returncode != 0 or not res.stdout.strip():
+        return ""
+    bullets: list[str] = []
+    for entry in res.stdout.split("\x1e"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split("\x1f", 1)
+        subject = parts[0].strip()
+        body = parts[1].strip() if len(parts) > 1 else ""
+        if not subject:
+            continue
+        subject = re.sub(r"^Release\s+v?\d+\.\d+\.\d+[^:：]*[:：]\s*", "", subject, flags=re.IGNORECASE).strip()
+        if subject:
+            bullets.append(f"- {subject}")
+        for line in body.splitlines():
+            s = line.strip()
+            if s.startswith(("- ", "* ")):
+                bullets.append(f"  {s}")
+    if not bullets:
+        return ""
+    return "### 更新内容\n" + "\n".join(bullets)
+
+
 def fetch_generated_changelog(repo: str, tag: str) -> str:
+    tag_notes = extract_git_tag_notes(tag)
+    if tag_notes:
+        return tag_notes
+    commit_notes = extract_git_commit_notes(tag)
+    if commit_notes:
+        return commit_notes
     res = run_gh(
         ["api", f"repos/{repo}/releases/generate-notes", "-f", f"tag_name={tag}", "--jq", ".body"],
         check=False,
