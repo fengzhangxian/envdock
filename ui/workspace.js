@@ -2522,11 +2522,19 @@ function settingsFields(settings, runtime = {}, ctx = null) {
     };
 
     const formatInterval = (hours) => (hours > 0 ? `每 ${hours} 小时更新` : '仅手动更新');
+    const normFolderPathKey = (p) => String(p || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+
+    const volSection = h('div', { className: 'ev-index-sub' },
+      h('div', { className: 'ev-index-subtitle' }, '发现未索引的非 NTFS / 网络磁盘'),
+      volListBox,
+    );
 
     renderEvIndexPanel = () => {
       const volumes = Array.isArray(evIndexOverview?.volumes) ? evIndexOverview.volumes : [];
       const nonAutoVolumes = volumes.filter((v) => !v.autoIndexed);
+      const unindexedVolumes = nonAutoVolumes.filter((v) => !v.folderIndexed);
       const folders = Array.isArray(evIndexOverview?.folders) ? evIndexOverview.folders : [];
+      const volByRootKey = new Map(nonAutoVolumes.map((v) => [normFolderPathKey(v.root), v]));
 
       addFolderBtn.disabled = evIndexBusy;
       addUncBtn.disabled = evIndexBusy;
@@ -2534,10 +2542,14 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       intervalSelect.disabled = evIndexBusy;
       manualConfirmBtn.disabled = evIndexBusy;
 
-      if (!nonAutoVolumes.length) {
+      const showEmptyAllIndexed = unindexedVolumes.length === 0 && folders.length === 0;
+      volSection.hidden = unindexedVolumes.length === 0 && !showEmptyAllIndexed;
+      volSection.querySelector('.ev-index-subtitle').hidden = showEmptyAllIndexed;
+
+      if (showEmptyAllIndexed) {
         volListBox.replaceChildren(h('div', { className: 'dir-rule-empty' }, '当前挂载的磁盘均已由 Everything 自动索引（NTFS/ReFS）；如需索引未映射盘符的 UNC 网络共享，可点击下方「+ 输入共享/自定义路径」。'));
-      } else {
-        volListBox.replaceChildren(...nonAutoVolumes.map((v) => {
+      } else if (unindexedVolumes.length > 0) {
+        volListBox.replaceChildren(...unindexedVolumes.map((v) => {
           const subs = Array.isArray(v.indexedSubfolders) ? v.indexedSubfolders : [];
           const titleParts = [v.drive];
           if (v.label) titleParts.push(v.label);
@@ -2545,39 +2557,22 @@ function settingsFields(settings, runtime = {}, ctx = null) {
           if (v.remotePath) metaParts.push(v.remotePath);
           if (!v.accessible) metaParts.push('当前离线');
 
-          let badgeClass = 'status stopped';
-          let badgeText = '未索引';
-          if (v.folderIndexed) {
-            badgeClass = 'status running';
-            badgeText = '已索引整盘';
-          } else if (subs.length > 0) {
-            badgeClass = 'status running';
-            badgeText = `已索引 ${subs.length} 个子目录`;
-          }
+          const badgeClass = subs.length > 0 ? 'status running' : 'status stopped';
+          const badgeText = subs.length > 0 ? `已索引 ${subs.length} 个子目录` : '未索引';
 
-          const rowActions = [];
-          if (v.folderIndexed) {
-            const rmBtn = button('取消索引', () => {
-              runFolderSync({ removePaths: [v.root] }, `已从 Everything 文件夹索引中移除 ${v.drive}。`);
-            }, 'ghost');
-            rmBtn.disabled = evIndexBusy;
-            rowActions.push(rmBtn);
-          } else {
-            const idxBtn = button('索引此盘', () => {
-              runFolderSync({ addPaths: [v.root] }, `已将 ${v.drive} 加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
-            }, 'primary');
-            idxBtn.disabled = evIndexBusy || !v.accessible;
-            const subBtn = button('仅索引子目录…', () => {
-              if (!ctx || evIndexBusy) return;
-              void ctx.call('settings.pickFolder', { title: `选择 ${v.drive} 中需要索引的子目录` }).then((res) => {
-                const picked = String(res?.path || '').trim();
-                if (!picked) return;
-                runFolderSync({ addPaths: [picked] }, `已将「${picked}」加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
-              }).catch(() => {});
-            });
-            subBtn.disabled = evIndexBusy || !v.accessible;
-            rowActions.push(idxBtn, subBtn);
-          }
+          const idxBtn = button('索引此盘', () => {
+            runFolderSync({ addPaths: [v.root] }, `已将 ${v.drive} 加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+          }, 'primary');
+          idxBtn.disabled = evIndexBusy || !v.accessible;
+          const subBtn = button('仅索引子目录…', () => {
+            if (!ctx || evIndexBusy) return;
+            void ctx.call('settings.pickFolder', { title: `选择 ${v.drive} 中需要索引的子目录` }).then((res) => {
+              const picked = String(res?.path || '').trim();
+              if (!picked) return;
+              runFolderSync({ addPaths: [picked] }, `已将「${picked}」加入 Everything 索引并重载，首次扫描完成后即可搜索。`);
+            }).catch(() => {});
+          });
+          subBtn.disabled = evIndexBusy || !v.accessible;
 
           return h('div', { className: 'ev-index-row' },
             h('div', { className: 'ev-index-info' },
@@ -2587,18 +2582,39 @@ function settingsFields(settings, runtime = {}, ctx = null) {
               ),
               h('div', { className: 'ev-index-meta', title: metaParts.join(' · ') }, metaParts.join(' · ')),
             ),
-            h('div', { className: 'actions ev-index-actions' }, ...rowActions),
+            h('div', { className: 'actions ev-index-actions' }, idxBtn, subBtn),
           );
         }));
+      } else {
+        volListBox.replaceChildren();
       }
 
       folderSection.hidden = folders.length === 0;
       if (folders.length > 0) {
         folderListBox.replaceChildren(...folders.map((f) => {
-          const rmBtn = button('移除', () => {
+          const matchedVol = volByRootKey.get(normFolderPathKey(f.path));
+          const rmBtn = button('取消索引', () => {
             runFolderSync({ removePaths: [f.path] }, `已从 Everything 文件夹索引中移除「${f.path}」。`);
           }, 'ghost');
           rmBtn.disabled = evIndexBusy;
+          if (matchedVol) {
+            const titleParts = [matchedVol.drive];
+            if (matchedVol.label) titleParts.push(matchedVol.label);
+            const metaParts = [matchedVol.fileSystem || formatDriveType(matchedVol.driveType)];
+            if (matchedVol.remotePath) metaParts.push(matchedVol.remotePath);
+            metaParts.push(formatInterval(f.updateIntervalHours));
+            if (!f.available || !matchedVol.accessible) metaParts.push('当前离线');
+            return h('div', { className: 'ev-index-row' },
+              h('div', { className: 'ev-index-info' },
+                h('div', { className: 'ev-index-title-line' },
+                  h('strong', { className: 'ev-index-drive' }, titleParts.join(' ')),
+                  h('span', { className: 'status running' }, '已索引整盘'),
+                ),
+                h('div', { className: 'ev-index-meta', title: metaParts.join(' · ') }, metaParts.join(' · ')),
+              ),
+              h('div', { className: 'actions ev-index-actions' }, rmBtn),
+            );
+          }
           const meta = `${formatInterval(f.updateIntervalHours)}${f.available ? '' : ' · 当前离线'}`;
           return h('div', { className: 'dir-rule-row' },
             h('span', { className: 'dir-rule-path', title: f.path }, f.path),
@@ -2614,7 +2630,7 @@ function settingsFields(settings, runtime = {}, ctx = null) {
       h('label', {}, '网络磁盘与非 NTFS 索引（Everything 文件夹索引）'),
       h('div', { className: 'ev-index-help' }, 'Everything 默认仅自动索引本地 NTFS 盘；NAS/极空间挂载盘（FUSE/WebDAV）、SMB 网络驱动器与 exFAT 盘需加入文件夹索引。如网盘容量较大，建议点击「仅索引子目录…」以减少扫描开销。'),
       h('div', { className: 'ev-index-editor' },
-        volListBox,
+        volSection,
         folderSection,
         manualRow,
         h('div', { className: 'actions ev-index-toolbar' },
@@ -2953,6 +2969,31 @@ async function aboutView(ctx) {
     });
   });
 
+  const stripReleaseNotesNoise = (raw) => {
+    let text = String(raw || '').replace(/\r\n/g, '\n');
+    text = text.replace(/<!--\s*sha256:[^->]*:start\s*-->[\s\S]*?<!--\s*sha256:[^->]*:end\s*-->/gi, '');
+    text = text.replace(/<!--[\s\S]*?-->/g, '');
+    text = text.replace(/^\uFEFF?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+/i, '');
+    const lines = text.split('\n');
+    const kept = [];
+    let skipLevel = 0;
+    for (const line of lines) {
+      const m = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line);
+      if (m) {
+        const level = m[1].length;
+        if (skipLevel > 0 && level <= skipLevel) skipLevel = 0;
+        if (skipLevel === 0 && /sha[- ]?256|校验值|校验和|checksums?/i.test(m[2])) {
+          skipLevel = level;
+          continue;
+        }
+      }
+      if (skipLevel > 0) continue;
+      if (/^\s*(?:[-*]\s+)?(?:`?[0-9a-f]{64}`?\s+\S+|\S[^\n]*[:：]\s*`?[0-9a-f]{64}`?)\s*$/i.test(line)) continue;
+      kept.push(line);
+    }
+    return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
+
   const schedulePoll = () => {
     stopPoll();
     if (!ctx.active() || state.status !== 'downloading') return;
@@ -2967,8 +3008,14 @@ async function aboutView(ctx) {
         renderUpdate();
         if (state.status === 'downloading') {
           schedulePoll();
+        } else if (state.status === 'installing') {
+          ctx.notify(`v${state.latestVersion} 已校验完成，正在自动安装并重启…`);
         } else if (state.status === 'downloaded') {
-          ctx.notify(`v${state.latestVersion} 安装包已下载并校验完成，点击「立即安装并重启」完成升级。`);
+          if (state.error) {
+            ctx.notify(state.error, true);
+          } else {
+            ctx.notify(`v${state.latestVersion} 安装包已下载并校验完成，点击「立即安装并重启」完成升级。`);
+          }
         } else if (state.status === 'error' && state.error) {
           ctx.notify(state.error, true);
         }
@@ -3001,11 +3048,15 @@ async function aboutView(ctx) {
     });
   });
 
-  const downloadBtn = button('下载并更新', () => {
+  const downloadBtn = button('立即更新并重启', () => {
     void ctx.run(async () => {
-      state = await ctx.call('update.download');
+      state = await ctx.call('update.download', { autoInstall: true });
       renderUpdate();
-      if (state.status === 'downloading') schedulePoll();
+      if (state.status === 'downloading') {
+        schedulePoll();
+      } else if (state.status === 'installing') {
+        ctx.notify('正在启动安装程序，EnvDock 即将退出并自动重启…');
+      }
       return state;
     }, { concurrent: true });
   }, 'primary');
@@ -3069,7 +3120,7 @@ async function aboutView(ctx) {
     if (verifiedText) metaParts.push(verifiedText);
     statusDetail.textContent = metaParts.join(' · ');
 
-    if (state.status === 'error' && state.error) {
+    if ((state.status === 'error' || state.status === 'downloaded') && state.error) {
       errorBox.textContent = state.error;
       errorBox.hidden = false;
     } else {
@@ -3109,14 +3160,13 @@ async function aboutView(ctx) {
     }
     actionRow.replaceChildren(...btns);
 
-    if (state.releaseNotes) {
-      const notesKey = `${state.latestVersion || ''}|${state.publishedAt || ''}|${state.releaseNotes}`;
+    const cleanedNotes = state.releaseNotes ? stripReleaseNotesNoise(state.releaseNotes) : '';
+    if (cleanedNotes) {
+      const notesKey = `${state.latestVersion || ''}|${state.publishedAt || ''}|${cleanedNotes}`;
       if (notesPanel.dataset.renderedKey !== notesKey) {
         notesPanel.dataset.renderedKey = notesKey;
         const pubText = state.publishedAt ? `发布于 ${formatSyncTime(state.publishedAt)}` : '';
         const heading = state.latestVersion ? `最新发行说明 · v${state.latestVersion}` : '版本说明';
-        const cleanedNotes = String(state.releaseNotes || '')
-          .replace(/^\uFEFF?\s*(?:#{1,3}\s+|\*\*)?(?:EnvDock\s+)?v?\d+\.\d+[^\n]*\n+/i, '');
         const mdBody = renderMarkdownDOM(cleanedNotes, {
           onOpenURL: (url) => { void ctx.call('quick.openURL', { url }).catch(() => {}); },
         });
@@ -3149,6 +3199,7 @@ async function aboutView(ctx) {
     autoToggle,
     notesPanel,
   ));
+  updatePanel.classList.add('about-update-panel');
 
   return {
     sections: [h('div', { className: 'about-stack' }, heroPanel, updatePanel)],

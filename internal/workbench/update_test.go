@@ -121,13 +121,19 @@ func TestUpdateCheckDownloadVerifyAndInstallFlow(t *testing.T) {
 		t.Fatal("expected AutoCheckUpdates=true after update.setAutoCheck")
 	}
 
-	// 1. Check detects v0.5.0 > 0.4.0 and notifies platform.
+	// 1. Check detects v0.5.0 > 0.4.0, keeps ExpectedSHA256, strips SHA-256 noise from ReleaseNotes, and notifies platform.
 	checked := must(t, s, false, "update.check", map[string]any{}).(UpdateState)
 	if checked.Status != "available" || !checked.HasUpdate || checked.LatestVersion != "0.5.0" {
 		t.Fatalf("unexpected check state: %+v", checked)
 	}
 	if checked.ExpectedSHA256 != expectedSHA {
 		t.Fatalf("expectedSHA256 = %q, want %q", checked.ExpectedSHA256, expectedSHA)
+	}
+	if strings.Contains(checked.ReleaseNotes, "SHA-256") || strings.Contains(checked.ReleaseNotes, expectedSHA) {
+		t.Fatalf("ReleaseNotes should strip SHA-256 checksum section, got %q", checked.ReleaseNotes)
+	}
+	if !strings.Contains(checked.ReleaseNotes, "新增自动更新测试") {
+		t.Fatalf("ReleaseNotes should preserve changelog content, got %q", checked.ReleaseNotes)
 	}
 	if p.updateNotifiedVersion != "0.5.0" {
 		t.Fatalf("expected NotifyUpdateAvailable(0.5.0), got %q", p.updateNotifiedVersion)
@@ -203,4 +209,91 @@ func TestUpdateCheckDownloadVerifyAndInstallFlow(t *testing.T) {
 		t.Fatal("expected QuitApp() to be invoked after launching silent updater")
 	}
 	_ = context.Background()
+}
+
+func TestUpdateSanitizeReleaseNotesAndAutoInstall(t *testing.T) {
+	sample := "## EnvDock v0.6.3\n\n**Full Changelog**: https://github.com/fengzhangxian/envdock/compare/v0.6.2...v0.6.3\n\n" +
+		"### 安装与更新\n- Windows 一键升级\n\n" +
+		"### SHA-256 校验值\n<!-- sha256:windows:start -->\n" +
+		"- EnvDock-v0.6.3-windows-amd64-setup.exe : " + strings.Repeat("a", 64) + "\n" +
+		"<!-- sha256:windows:end -->\n<!-- sha256:macos:start -->\n" +
+		"- EnvDock-v0.6.3-darwin-arm64.zip : " + strings.Repeat("b", 64) + "\n" +
+		"<!-- sha256:macos:end -->\n"
+	cleaned := sanitizeReleaseNotesForDisplay(sample)
+	if strings.Contains(cleaned, "SHA-256") || strings.Contains(cleaned, "sha256:") || strings.Contains(cleaned, strings.Repeat("a", 16)) {
+		t.Fatalf("sanitizeReleaseNotesForDisplay left checksum noise: %q", cleaned)
+	}
+	if !strings.Contains(cleaned, "Full Changelog") || !strings.Contains(cleaned, "Windows 一键升级") {
+		t.Fatalf("sanitizeReleaseNotesForDisplay stripped valid content: %q", cleaned)
+	}
+
+	origVer := AppVersion
+	AppVersion = "0.6.2"
+	t.Cleanup(func() { AppVersion = origVer })
+
+	payloadBytes := []byte("MZ-auto-install-test-payload")
+	sum := sha256.Sum256(payloadBytes)
+	expectedSHA := hex.EncodeToString(sum[:])
+	assetName := fmt.Sprintf("EnvDock-v0.6.4-windows-%s-setup.exe", runtime.GOARCH)
+	if runtime.GOOS == "darwin" {
+		assetName = fmt.Sprintf("EnvDock-v0.6.4-darwin-%s.zip", runtime.GOARCH)
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubReleasePayload{
+				TagName:     "v0.6.4",
+				Name:        "EnvDock v0.6.4",
+				Body:        fmt.Sprintf("## EnvDock v0.6.4\n\n- 自动安装测试\n\n### SHA-256 校验值\n- %s : %s\n", assetName, expectedSHA),
+				HTMLURL:     "https://github.com/fengzhangxian/envdock/releases/tag/v0.6.4",
+				PublishedAt: "2026-12-20T12:00:00Z",
+				Assets: []githubReleaseAsset{{
+					Name:               assetName,
+					Size:               int64(len(payloadBytes)),
+					BrowserDownloadURL: srv.URL + "/download/" + assetName,
+				}},
+			})
+		case "/download/" + assetName:
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payloadBytes)))
+			_, _ = w.Write(payloadBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	s, p := setup(t)
+	s.updateAPIBase = srv.URL
+	s.updateTempDir = t.TempDir()
+
+	var mu sync.Mutex
+	launched := 0
+	s.updateLauncher = func(exePath string, args []string) error {
+		mu.Lock()
+		launched++
+		mu.Unlock()
+		return nil
+	}
+
+	must(t, s, false, "update.check", map[string]any{})
+	must(t, s, false, "update.download", map[string]any{"autoInstall": true})
+
+	deadline := time.Now().Add(3 * time.Second)
+	var final UpdateState
+	for time.Now().Before(deadline) {
+		final = must(t, s, false, "update.status", map[string]any{}).(UpdateState)
+		if final.Status == "installing" && p.quitCalled > 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	gotLaunched := launched
+	mu.Unlock()
+	if final.Status != "installing" || gotLaunched != 1 || p.quitCalled == 0 {
+		t.Fatalf("autoInstall did not launch installer and quit automatically: status=%+v launched=%d quit=%d", final, gotLaunched, p.quitCalled)
+	}
 }

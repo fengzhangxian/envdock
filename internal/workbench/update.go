@@ -133,7 +133,15 @@ func (s *Service) updateAction(ctx context.Context, action string, raw json.RawM
 	case "update.check":
 		return s.CheckUpdate(ctx, true)
 	case "update.download":
-		return s.StartUpdateDownload(ctx)
+		var p struct {
+			AutoInstall bool `json:"autoInstall"`
+		}
+		if len(raw) > 2 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, errors.New("请求字段无效")
+			}
+		}
+		return s.StartUpdateDownloadWithOptions(ctx, p.AutoInstall)
 	case "update.cancelDownload":
 		return s.CancelUpdateDownload(ctx), nil
 	case "update.install":
@@ -319,7 +327,7 @@ func (s *Service) CheckUpdate(ctx context.Context, manual bool) (UpdateState, er
 		CheckedAt:      time.Now().Format(time.RFC3339),
 		LatestVersion:  latestVer,
 		ReleaseName:    strings.TrimSpace(release.Name),
-		ReleaseNotes:   strings.TrimSpace(release.Body),
+		ReleaseNotes:   sanitizeReleaseNotesForDisplay(release.Body),
 		PublishedAt:    strings.TrimSpace(release.PublishedAt),
 		ReleaseURL:     releaseURL,
 		AssetName:      asset.Name,
@@ -368,6 +376,10 @@ func (s *Service) failUpdateCheck(ctx context.Context, prev UpdateState, err err
 // StartUpdateDownload downloads the matched Windows installer from GitHub in the background
 // while streaming SHA-256 verification and live progress.
 func (s *Service) StartUpdateDownload(ctx context.Context) (UpdateState, error) {
+	return s.StartUpdateDownloadWithOptions(ctx, false)
+}
+
+func (s *Service) StartUpdateDownloadWithOptions(ctx context.Context, autoInstall bool) (UpdateState, error) {
 	s.updateMu.Lock()
 	st := s.updateState
 	if st.Status == "downloading" || st.Status == "installing" {
@@ -385,6 +397,9 @@ func (s *Service) StartUpdateDownload(ctx context.Context) (UpdateState, error) 
 	if st.Status == "downloaded" && st.InstallerPath != "" {
 		if ok, _ := verifyExistingInstaller(st.InstallerPath, st.AssetSize, st.ExpectedSHA256); ok {
 			s.updateMu.Unlock()
+			if autoInstall {
+				return s.InstallDownloadedUpdate(ctx)
+			}
 			return s.updateStatusSnapshot(ctx), nil
 		}
 	}
@@ -408,11 +423,11 @@ func (s *Service) StartUpdateDownload(ctx context.Context) (UpdateState, error) 
 	target := s.updateState
 	s.updateMu.Unlock()
 
-	go s.runUpdateDownload(dlCtx, cancel, target, customHost)
+	go s.runUpdateDownload(dlCtx, cancel, target, customHost, autoInstall)
 	return s.updateStatusSnapshot(ctx), nil
 }
 
-func (s *Service) runUpdateDownload(ctx context.Context, cancel context.CancelFunc, target UpdateState, customHost string) {
+func (s *Service) runUpdateDownload(ctx context.Context, cancel context.CancelFunc, target UpdateState, customHost string, autoInstall bool) {
 	defer cancel()
 
 	dir := s.updateDownloadDir()
@@ -563,6 +578,61 @@ func (s *Service) runUpdateDownload(ctx context.Context, cancel context.CancelFu
 	s.updateState.VerifiedSHA256 = verified
 	s.updateState.Error = ""
 	s.updateMu.Unlock()
+
+	if autoInstall && ctx.Err() == nil {
+		if _, err := s.InstallDownloadedUpdate(context.Background()); err != nil {
+			s.updateMu.Lock()
+			s.updateState.Error = err.Error()
+			s.updateMu.Unlock()
+		}
+	}
+}
+
+var (
+	reSHA256CommentBlock = regexp.MustCompile(`(?is)<!--\s*sha256:[^->]*:start\s*-->.*?<!--\s*sha256:[^->]*:end\s*-->`)
+	reHTMLComment        = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reMarkdownHeading    = regexp.MustCompile(`^\s*(#{1,6})\s+(.+?)\s*$`)
+	reSHA256Heading      = regexp.MustCompile(`(?i)\bsha[- ]?256\b|校验值|校验和|\bchecksums?\b`)
+	reStandaloneSHA256   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s+)?(?:\x60?[0-9a-f]{64}\x60?\s+\S+|\S[^\n]*[:：]\s*\x60?[0-9a-f]{64}\x60?)\s*$`)
+	reMultiBlankLines    = regexp.MustCompile(`\n{3,}`)
+)
+
+// sanitizeReleaseNotesForDisplay removes SHA-256 checksum sections, raw 64-hex
+// digest lines, and HTML comment markers from GitHub Release bodies for display
+// in the About page. Security verification still reads the raw release body
+// before this cleanup runs.
+func sanitizeReleaseNotesForDisplay(raw string) string {
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	text = reSHA256CommentBlock.ReplaceAllString(text, "")
+	text = reHTMLComment.ReplaceAllString(text, "")
+
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	skipLevel := 0
+	for _, line := range lines {
+		if m := reMarkdownHeading.FindStringSubmatch(line); m != nil {
+			level := len(m[1])
+			title := m[2]
+			if skipLevel > 0 && level <= skipLevel {
+				skipLevel = 0
+			}
+			if skipLevel == 0 && reSHA256Heading.MatchString(title) {
+				skipLevel = level
+				continue
+			}
+		}
+		if skipLevel > 0 {
+			continue
+		}
+		if reStandaloneSHA256.MatchString(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+
+	cleaned := strings.TrimSpace(strings.Join(out, "\n"))
+	cleaned = reMultiBlankLines.ReplaceAllString(cleaned, "\n\n")
+	return cleaned
 }
 
 func (s *Service) failUpdateDownload(err error) {

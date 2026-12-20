@@ -2824,11 +2824,39 @@ button.mcp-node:hover .mcp-node-tail { color: var(--accent); opacity: 1; }
   border-color: var(--active-line);
   font-weight: 650;
 }
+.workspace:has(.about-stack) {
+  display: flex;
+  flex-direction: column;
+}
+.workspace:has(.about-stack) #view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
+.about-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: 1rem;
+  width: 100%;
+}
+.about-update-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
+.about-update-panel > .update-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
 .update-notes {
   background: color-mix(in srgb, var(--canvas) 54%, var(--surface) 46%);
   border-color: var(--line);
-  max-height: clamp(13rem, 34dvh, 22rem);
-  overflow-y: auto;
+  flex: 1 1 auto;
+  align-content: start;
+  max-height: none;
+  overflow: visible;
 }
 .update-notes-body .md-doc code {
   font-size: .86em;
