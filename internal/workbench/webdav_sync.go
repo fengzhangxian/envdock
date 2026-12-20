@@ -949,6 +949,15 @@ func (s *Service) SyncWebDAVNow(ctx context.Context, mode, trigger string) (WebD
 		report.Downloaded += scopeRep.Downloaded
 		report.Deleted += scopeRep.DeletedLocal + scopeRep.DeletedRemote
 		report.Conflicts += scopeRep.Conflicts
+
+		// Automatically collapse cross-device duplicate favorite IDs sharing the
+		// same canonical URL after bidirectional sync/pull so all machines
+		// deterministically converge to one record per URL.
+		if scope == "favorite" && mode != "push" {
+			if dedupRemoved, dedupErr := s.deduplicateFavoritesAuto(ctx); dedupErr == nil && dedupRemoved > 0 {
+				report.Deleted += dedupRemoved
+			}
+		}
 	}
 
 	if anyRemoteWrite {

@@ -697,3 +697,79 @@ func TestWebDAVForcePushRotatesPasswordAndRebuildsCorruptRemote(t *testing.T) {
 		t.Fatalf("expected sync after empty rebuild push to succeed, got %v", err)
 	}
 }
+
+func TestWebDAVSyncAutoDeduplicatesCrossDeviceFavoritesAndConverges(t *testing.T) {
+	dav := newTestWebDAVServer("dev", "dav-secret")
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+
+	devA, _ := setup(t)
+	devB, _ := setup(t)
+	devA.webdavHTTPClient = srv.Client()
+	devB.webdavHTTPClient = srv.Client()
+
+	baseCfg := map[string]any{
+		"enabled":            true,
+		"url":                srv.URL,
+		"username":           "dev",
+		"password":           "dav-secret",
+		"remotePath":         "/EnvDock",
+		"encryptionPassword": "fav-dedup-password-123",
+		"scopes": map[string]bool{
+			"config":   false,
+			"favorite": true,
+			"settings": false,
+		},
+		"autoSyncOnStartup": false,
+		"autoSyncOnChange":  false,
+	}
+	must(t, devA, false, "webdav.save", baseCfg)
+	must(t, devB, false, "webdav.save", baseCfg)
+
+	// Device A and Device B independently create different random IDs for the exact same URL
+	// (simulating legacy pre-v0.6.2 auto-sync or cross-device tombstone resurrection).
+	must(t, devA, false, "favorite.save", map[string]any{
+		"name": "星舵管理后台", "url": "https://www.fengzx.net/starhelm-relay/admin/",
+		"description": "StarHelm Relay · 运维控制台", "group": "Infinity", "tags": []string{"Infinity", "A端"},
+	})
+	must(t, devB, false, "favorite.save", map[string]any{
+		"name": "星舵管理后台", "url": "https://www.fengzx.net/starhelm-relay/admin/",
+		"description": "StarHelm Relay · 运维控制台", "group": "Infinity", "tags": []string{"Infinity", "B端"},
+	})
+
+	// Round 1: Device A uploads its copy; Device B pulls Device A's copy and auto-deduplicates immediately.
+	must(t, devA, false, "webdav.sync", map[string]any{"mode": "sync"})
+	must(t, devB, false, "webdav.sync", map[string]any{"mode": "sync"})
+
+	bFavs1, err := list[Favorite](context.Background(), devB.store, "favorite")
+	if err != nil || len(bFavs1) != 1 {
+		t.Fatalf("expected Device B to auto-deduplicate to 1 favorite immediately after sync, got %d: %+v (err %v)", len(bFavs1), bFavs1, err)
+	}
+	if !hasFavoriteTag(bFavs1[0].Tags, "A端") || !hasFavoriteTag(bFavs1[0].Tags, "B端") {
+		t.Fatalf("expected merged tags on Device B winner, got %+v", bFavs1[0].Tags)
+	}
+
+	// Round 2: Device B pushes its dedup tombstone; Device A syncs and converges to the exact same single ID.
+	must(t, devB, false, "webdav.sync", map[string]any{"mode": "sync"})
+	must(t, devA, false, "webdav.sync", map[string]any{"mode": "sync"})
+
+	aFavs, err := list[Favorite](context.Background(), devA.store, "favorite")
+	if err != nil || len(aFavs) != 1 {
+		t.Fatalf("expected Device A to converge to 1 favorite, got %d: %+v (err %v)", len(aFavs), aFavs, err)
+	}
+	bFavs2, err := list[Favorite](context.Background(), devB.store, "favorite")
+	if err != nil || len(bFavs2) != 1 {
+		t.Fatalf("expected Device B to stay at 1 favorite, got %d: %+v (err %v)", len(bFavs2), bFavs2, err)
+	}
+	if aFavs[0].ID != bFavs2[0].ID {
+		t.Fatalf("expected Device A and Device B to converge on identical ID, got A=%s B=%s", aFavs[0].ID, bFavs2[0].ID)
+	}
+
+	// Round 3: Follow-up sync on both devices must be a clean no-op (no ping-pong loop).
+	repA3 := must(t, devA, false, "webdav.sync", map[string]any{"mode": "sync"}).(WebDAVSyncReport)
+	repB3 := must(t, devB, false, "webdav.sync", map[string]any{"mode": "sync"}).(WebDAVSyncReport)
+	if repA3.Uploaded != 0 || repA3.Downloaded != 0 || repA3.Deleted != 0 ||
+		repB3.Uploaded != 0 || repB3.Downloaded != 0 || repB3.Deleted != 0 {
+		t.Fatalf("expected steady no-op after convergence, got A=%+v B=%+v", repA3, repB3)
+	}
+}

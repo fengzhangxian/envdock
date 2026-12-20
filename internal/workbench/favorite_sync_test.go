@@ -310,13 +310,17 @@ func TestFavoriteSyncInfinityBgTextEnrichmentAndDeduplication(t *testing.T) {
 		t.Fatalf("available browsers = %+v, want InfinityCount=4", st0.AvailableBrowsers)
 	}
 
-	// Sync: should add apigw (deterministic ID), upgrade StarHelm + DingTalk names, and leave manual favorite untouched.
+	// Sync: should auto-deduplicate the two StarHelm rows (preserving merged tags),
+	// add apigw (deterministic ID), upgrade StarHelm + DingTalk names, and leave manual favorite untouched.
 	st1 := must(t, s, false, "favorite.syncNow", map[string]any{}).(FavoriteSyncStatus)
-	if st1.LastAdded != 1 || st1.LastUpdated != 2 || st1.LastSkipped != 1 {
-		t.Fatalf("sync1 status = %+v, want added=1 updated=2 skipped=1", st1)
+	if st1.LastAdded != 1 || st1.LastUpdated != 2 || st1.LastSkipped != 1 || st1.LastDeduplicated != 1 || st1.DuplicateCount != 0 || st1.IgnoredCount != 0 {
+		t.Fatalf("sync1 status = %+v, want added=1 updated=2 skipped=1 dedup=1 dupCount=0 ignored=0", st1)
 	}
 
-	// Deduplicate: should merge the two StarHelm rows (keeping merged tags) and drop duplicate count to 0 without ignoring URL.
+	// Also verify explicit manual deduplication works directly on newly created duplicates.
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "重复手工项", "url": "https://www.fengzx.net/starhelm-relay/admin/", "group": "Infinity", "tags": []string{"额外标签"},
+	})
 	stDedup := must(t, s, false, "favorite.syncDeduplicate", map[string]any{}).(FavoriteSyncStatus)
 	if stDedup.LastDeduplicated != 1 || stDedup.DuplicateCount != 0 || stDedup.IgnoredCount != 0 {
 		t.Fatalf("dedup status = %+v, want lastDeduplicated=1 duplicateCount=0 ignored=0", stDedup)

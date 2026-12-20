@@ -437,9 +437,29 @@ func (s *Service) DeduplicateFavorites(ctx context.Context) (FavoriteSyncStatus,
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
+	removed, _, err := s.deduplicateFavoritesLocked(ctx)
+	st := s.getFavoriteSyncStatus(ctx)
+	st.LastDeduplicated = removed
+	return st, err
+}
+
+// deduplicateFavoritesAuto runs deterministic canonical-URL deduplication after
+// remote WebDAV pulls so legacy/cross-device duplicate favorite IDs converge to
+// a single record automatically across machines.
+func (s *Service) deduplicateFavoritesAuto(ctx context.Context) (int, error) {
+	s.syncMu.Lock()
+	removed, _, err := s.deduplicateFavoritesLocked(ctx)
+	s.syncMu.Unlock()
+	if err == nil && removed > 0 && s.platform != nil {
+		s.platform.NotifyFavoritesSynced(removed)
+	}
+	return removed, err
+}
+
+func (s *Service) deduplicateFavoritesLocked(ctx context.Context) (removed int, updated int, err error) {
 	favs, err := list[Favorite](ctx, s.store, "favorite")
 	if err != nil {
-		return s.getFavoriteSyncStatus(ctx), err
+		return 0, 0, err
 	}
 	byURL := make(map[string][]Favorite, len(favs))
 	var urlOrder []string
@@ -493,7 +513,7 @@ func (s *Service) DeduplicateFavorites(ctx context.Context) (FavoriteSyncStatus,
 		if changed {
 			rec, recErr := record("favorite", kept.ID, kept)
 			if recErr != nil {
-				return s.getFavoriteSyncStatus(ctx), recErr
+				return 0, 0, recErr
 			}
 			updates = append(updates, rec)
 		}
@@ -501,18 +521,19 @@ func (s *Service) DeduplicateFavorites(ctx context.Context) (FavoriteSyncStatus,
 
 	if len(updates) > 0 {
 		if err := s.store.PutBatch(ctx, updates); err != nil {
-			return s.getFavoriteSyncStatus(ctx), err
+			return 0, 0, err
 		}
 	}
 	if len(removeIDs) > 0 {
 		sort.Strings(removeIDs)
 		if err := s.store.Delete(ctx, "favorite", removeIDs); err != nil {
-			return s.getFavoriteSyncStatus(ctx), err
+			return 0, 0, err
 		}
 	}
-	st := s.getFavoriteSyncStatus(ctx)
-	st.LastDeduplicated = len(removeIDs)
-	return st, nil
+	if len(updates) > 0 || len(removeIDs) > 0 {
+		s.wakeWebDAVSyncFor("favorite")
+	}
+	return len(removeIDs), len(updates), nil
 }
 
 // SyncFavoritesNow performs a one-way incremental deduplicated sync from all
@@ -667,6 +688,15 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 		}
 	}
 
+	// Collapse any pre-existing duplicate canonical URLs before enriching so
+	// we never bump timestamps on doomed duplicate IDs (which would resurrect
+	// them during bidirectional WebDAV sync).
+	autoDedupRemoved, _, dedupErr := s.deduplicateFavoritesLocked(ctx)
+	if dedupErr != nil {
+		s.recordSyncOutcome(0, 0, 0, len(order), trigger, dedupErr.Error())
+		return s.getFavoriteSyncStatus(ctx), dedupErr
+	}
+
 	existingFavs, err := list[Favorite](ctx, s.store, "favorite")
 	if err != nil {
 		s.recordSyncOutcome(0, 0, 0, len(order), trigger, err.Error())
@@ -759,10 +789,12 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 	}
 
 	s.recordSyncOutcome(len(newlyAdded), updatedCount, skipped, len(order), trigger, "")
-	if (len(newlyAdded) > 0 || updatedCount > 0) && trigger != "manual" && s.platform != nil {
-		s.platform.NotifyFavoritesSynced(len(newlyAdded) + updatedCount)
+	if (len(newlyAdded) > 0 || updatedCount > 0 || autoDedupRemoved > 0) && trigger != "manual" && s.platform != nil {
+		s.platform.NotifyFavoritesSynced(len(newlyAdded) + updatedCount + autoDedupRemoved)
 	}
-	return s.getFavoriteSyncStatus(ctx), nil
+	st := s.getFavoriteSyncStatus(ctx)
+	st.LastDeduplicated = autoDedupRemoved
+	return st, nil
 }
 
 // enrichSyncedFavorite updates previously auto-synced Infinity favorites when
