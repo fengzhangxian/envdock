@@ -317,7 +317,7 @@ function requestHide() {
 
 function applyAppearance(settings) {
   if (!settings || typeof settings !== 'object') return;
-  const sig = `${settings.theme || ''}|${settings.glassTransparency ?? settings.glass ?? ''}|${settings.font || ''}|${settings.fontSize ?? ''}|${settings.lineHeight ?? ''}`;
+  const sig = `${settings.theme || ''}|${settings.glass ?? ''}|${settings.glassTransparency ?? settings.glass ?? ''}|${settings.font || ''}|${settings.fontSize ?? ''}|${settings.lineHeight ?? ''}`;
   if (sig === state.lastAppearanceKey) return;
   state.lastAppearanceKey = sig;
   const root = document.documentElement;
@@ -334,10 +334,17 @@ function applyAppearance(settings) {
   const transparency = Number.isFinite(settings.glassTransparency)
     ? Math.min(100, Math.max(0, settings.glassTransparency))
     : Number.isFinite(settings.glass) ? Math.min(100, Math.max(0, settings.glass)) : 36;
+  const blur = Number.isFinite(settings.glass)
+    ? Math.min(100, Math.max(0, settings.glass))
+    : transparency;
   const alpha = isLight
-    ? Math.max(0.89, Math.min(0.97, 0.96 - transparency * 0.0018))
-    : Math.max(0.36, Math.min(0.92, 0.88 - transparency * 0.005));
+    ? Math.max(0.58, Math.min(0.97, 0.96 - transparency * 0.0038))
+    : Math.max(0.26, Math.min(0.92, 0.88 - transparency * 0.0062));
   root.style.setProperty('--glass-alpha', alpha.toFixed(2));
+  root.style.setProperty(
+    '--glass-filter',
+    blur > 0 ? `blur(${(blur * 0.24).toFixed(1)}px) saturate(${(1 + blur * 0.0024).toFixed(2)})` : 'none',
+  );
   const font = settings.font;
   if (font === 'mono' || font === 'JetBrains Mono' || font === 'EnvDock Mono') {
     root.style.fontFamily = 'var(--mono)';

@@ -1696,15 +1696,7 @@ body {
     radial-gradient(ellipse 46% 36% at 94% 4%, color-mix(in srgb, var(--canvas-glow) calc((100% - var(--glass-mix, 0%)) * .75), transparent), transparent 68%),
     radial-gradient(ellipse 36% 36% at 12% 20%, color-mix(in srgb, var(--accent) calc((100% - var(--glass-mix, 0%)) * .07), transparent), transparent 65%);
 }
-.app-grain {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 90;
-  opacity: 0.024;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-}
-:is(:root[data-theme="light"], :root[data-theme="sand"], :root[data-theme="mint"], :root[data-theme="sakura"], :root[data-theme="slate"], :root[data-theme="lavender"]) .app-grain { opacity: 0.012; }
+.app-grain { display: none; }
 
 /* Full-height Velvet Sidebar Rail */
 .rail {
@@ -1910,15 +1902,13 @@ button.primary:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
-/* Dot-Matrix Atmospheric Stage Container (.panel) */
+/* Smooth Atmospheric Stage Container (.panel) */
 .panel {
   border-radius: 16px;
   border: 1px solid var(--line);
   background:
-    radial-gradient(circle, var(--grid-line) 1px, transparent 1px),
     radial-gradient(ellipse 56% 42% at 50% 98%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 74%),
     linear-gradient(180deg, color-mix(in srgb, var(--canvas) 54%, var(--surface) 46%) 0%, color-mix(in srgb, var(--canvas) 72%, var(--surface) 28%) 100%);
-  background-size: 22px 22px, 100% 100%, 100% 100%;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), inset 0 0 56px rgba(0, 0, 0, 0.16);
   overflow: hidden;
 }
@@ -2176,10 +2166,7 @@ button.entity-port-pill:hover { background: var(--accent-soft); color: var(--acc
   padding: 18px 20px;
   border-radius: 16px;
   border: 1px solid var(--line);
-  background:
-    radial-gradient(circle, var(--grid-line) 1px, transparent 1px),
-    linear-gradient(180deg, color-mix(in srgb, var(--canvas) 54%, var(--surface) 46%), color-mix(in srgb, var(--canvas) 74%, var(--surface) 26%));
-  background-size: 22px 22px, 100% 100%;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--canvas) 54%, var(--surface) 46%), color-mix(in srgb, var(--canvas) 74%, var(--surface) 26%));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055);
 }
 .mcp-topo-wrap {
@@ -2812,9 +2799,7 @@ button.mcp-node:hover .mcp-node-tail { color: var(--accent); opacity: 1; }
 .about-hero-panel {
   background:
     radial-gradient(ellipse 260px 140px at 8% 20%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 72%),
-    radial-gradient(circle, var(--grid-line) 1px, transparent 1px),
     linear-gradient(180deg, color-mix(in srgb, var(--surface) 82%, var(--canvas) 18%), color-mix(in srgb, var(--canvas) 66%, var(--surface) 34%));
-  background-size: 100% 100%, 22px 22px, 100% 100%;
 }
 .about-brand-mark { width: 54px; height: 54px; border-radius: 15px; overflow: hidden; padding: 0; }
 .about-brand-mark img { display: block; width: 100%; height: 100%; border-radius: inherit; }
@@ -2947,3 +2932,219 @@ button.mcp-node:hover .mcp-node-tail { color: var(--accent); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { button:active:not(:disabled), .favorite-card:hover, .favorite-card:focus-visible { transform: none; } }
 @media (forced-colors: active) { .nav-link[aria-current], .tag { outline: 1px solid Highlight; outline-offset: -1px; } }
+
+/* =========================================================================
+   UNIVERSAL FROSTED GLASS & TRANSPARENCY SYSTEM
+   Every shell region, stage panel, card, inset block, control, drawer, and
+   dialog scales smoothly with --glass-mix (0%..100%) and --glass-filter.
+   ========================================================================= */
+:root {
+  --glass-rail-top: color-mix(in srgb, color-mix(in srgb, var(--rail) 96%, var(--canvas-glow) 4%), transparent calc(var(--glass-mix, 0%) * 0.86));
+  --glass-rail-mid: color-mix(in srgb, var(--rail), transparent calc(var(--glass-mix, 0%) * 0.88));
+  --glass-rail-bot: color-mix(in srgb, var(--canvas), transparent calc(var(--glass-mix, 0%) * 0.90));
+  --glass-panel-top: color-mix(in srgb, color-mix(in srgb, var(--canvas) 48%, var(--surface) 52%), transparent calc(var(--glass-mix, 0%) * 0.78));
+  --glass-panel-bot: color-mix(in srgb, color-mix(in srgb, var(--canvas) 68%, var(--surface) 32%), transparent calc(var(--glass-mix, 0%) * 0.84));
+  --glass-card-top: color-mix(in srgb, color-mix(in srgb, var(--surface) 88%, rgba(255, 255, 255, 0.05)), transparent calc(var(--glass-mix, 0%) * 0.68));
+  --glass-card-bot: color-mix(in srgb, color-mix(in srgb, var(--surface) 92%, var(--canvas)), transparent calc(var(--glass-mix, 0%) * 0.74));
+  --glass-card-hover-top: color-mix(in srgb, color-mix(in srgb, var(--surface) 80%, rgba(255, 255, 255, 0.08)), transparent calc(var(--glass-mix, 0%) * 0.56));
+  --glass-card-hover-bot: color-mix(in srgb, color-mix(in srgb, var(--surface) 88%, var(--canvas)), transparent calc(var(--glass-mix, 0%) * 0.62));
+  --glass-inset-bg: color-mix(in srgb, color-mix(in srgb, var(--canvas) 54%, var(--surface) 46%), transparent calc(var(--glass-mix, 0%) * 0.76));
+  --glass-control-bg: color-mix(in srgb, color-mix(in srgb, var(--surface) 74%, var(--control-bg) 26%), transparent calc(var(--glass-mix, 0%) * 0.66));
+  --glass-selected-bg: color-mix(in srgb, color-mix(in srgb, var(--accent-soft) 52%, var(--surface)), transparent calc(var(--glass-mix, 0%) * 0.62));
+  --glass-bar-bg: color-mix(in srgb, var(--canvas), transparent calc(var(--glass-mix, 0%) * 0.80));
+  --glass-overlay-top: color-mix(in srgb, color-mix(in srgb, var(--surface) 92%, rgba(255, 255, 255, 0.04)), transparent calc(var(--glass-mix, 0%) * 0.42));
+  --glass-overlay-bot: color-mix(in srgb, color-mix(in srgb, var(--canvas) 90%, var(--surface) 10%), transparent calc(var(--glass-mix, 0%) * 0.46));
+}
+
+/* Shell: Sidebar, Topbar, Footer, Engine Card */
+.rail {
+  background: linear-gradient(180deg, var(--glass-rail-top) 0%, var(--glass-rail-mid) 60%, var(--glass-rail-bot) 100%);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.app-topbar {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 22%, transparent), var(--glass-bar-bg));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.app-footer {
+  background: var(--glass-bar-bg);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.engine-card {
+  background:
+    radial-gradient(ellipse 110px 60px at 0% 0%, color-mix(in srgb, var(--ready) 13%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top), var(--glass-card-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.topbar-pill,
+.topbar-sq-btn {
+  background: var(--glass-control-bg);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.nav-link[aria-current] {
+  background:
+    radial-gradient(ellipse 90px 44px at 0% 50%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top), var(--glass-card-bot));
+}
+
+/* Primary Stage Panels & About Hero / MCP Stage */
+.panel {
+  background:
+    radial-gradient(ellipse 56% 42% at 50% 98%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 74%),
+    linear-gradient(180deg, var(--glass-panel-top) 0%, var(--glass-panel-bot) 100%);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.about-hero-panel {
+  background:
+    radial-gradient(ellipse 260px 140px at 8% 20%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-panel-top) 0%, var(--glass-panel-bot) 100%);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.mcp-topo-stage {
+  background: linear-gradient(180deg, var(--glass-panel-top) 0%, var(--glass-panel-bot) 100%);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.mcp-topo-foot,
+.toolbar {
+  background: var(--glass-bar-bg);
+}
+
+/* Cards: Metrics, Favorites, Configs, Middlewares, Scenes, MCP Nodes, Feature Cards */
+.metric {
+  background:
+    radial-gradient(ellipse 140px 70px at 0% 25%, color-mix(in srgb, var(--metric-accent) 14%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top), var(--glass-card-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.favorite-card {
+  background:
+    radial-gradient(ellipse 150px 84px at 0% 24%, color-mix(in srgb, var(--c-accent) 13%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top) 0%, var(--glass-card-bot) 100%);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.favorite-card:hover,
+.favorite-card:focus-visible {
+  background:
+    radial-gradient(ellipse 170px 96px at 0% 24%, color-mix(in srgb, var(--c-accent) 18%, transparent), transparent 74%),
+    linear-gradient(180deg, var(--glass-card-hover-top) 0%, var(--glass-card-hover-bot) 100%);
+}
+.mcp-node {
+  background:
+    radial-gradient(ellipse 130px 70px at 0% 25%, color-mix(in srgb, var(--c-accent) 14%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top), var(--glass-card-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.feature-card {
+  background:
+    radial-gradient(ellipse 180px 90px at 0% 20%, color-mix(in srgb, var(--c-accent, var(--accent)) 11%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-card-top), var(--glass-card-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+
+/* Inset Containers: Release Notes, Toggles, Sync & Settings Cards, Backup, WebDAV, Tables */
+.update-notes,
+.backup-trust-strip,
+.dialog-section,
+.sync-status-card,
+.secret-card,
+.kv-editor,
+.import-group,
+.webdav-env-filter,
+.ev-index-row,
+.dir-rule-row,
+.host-line,
+.drawer-kv-card {
+  background: var(--glass-inset-bg);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.toggle-row,
+.radio-card,
+.sync-browser-card,
+.sync-type-card,
+.webdav-scope-card,
+.scene-check-grid .check,
+.theme-card,
+.theme-option {
+  background: var(--glass-control-bg);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.toggle-row:has(.toggle-input:checked),
+.radio-card:has(input:checked),
+.sync-browser-card:has(input:checked),
+.sync-type-card:has(input:checked),
+.theme-option:has(input:checked),
+.webdav-scope-card.is-selected {
+  background: var(--glass-selected-bg);
+}
+thead {
+  background: var(--glass-bar-bg);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.list-switch,
+.env-path-chip,
+.about-pill:not(.is-version),
+.sync-browser-pill:not(.is-accent),
+.sync-stat-chip:not(.is-accent):not(.is-warn),
+.webdav-env-chip:not(.is-active),
+.env-filter-pill:not(.is-active),
+.audit-toggle-pill:not(.is-active) {
+  background: var(--glass-control-bg);
+}
+
+/* Form Controls & Default Buttons */
+button:not(.primary):not(.ghost):not(.danger):not(.danger-soft-btn):not(.is-sync-active):not(.segmented-btn):not(.icon-button):not(.drawer-close-btn):not(.dialog-close-btn):not(.nav-link):not(.mcp-node):not(.env-filter-pill):not(.audit-toggle-pill):not(.webdav-env-chip):not(.webdav-more-item):not(.theme-card):not(.favorite-card-title-btn):not(.quick-pill),
+input:not([type="checkbox"], [type="radio"], [type="range"]),
+select,
+textarea,
+.stage-control-ribbon .search-control input[type="search"],
+.toolbar input[type="search"],
+.toolbar select {
+  background-color: var(--glass-control-bg);
+}
+select option {
+  background-color: var(--surface);
+  color: var(--text);
+}
+
+/* Floating Overlays: Dialogs, Slide-Over Detail Drawer, Menus, Sticky Save Bar, Toast */
+dialog {
+  background: linear-gradient(180deg, var(--glass-overlay-top), var(--glass-overlay-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.detail-drawer {
+  background:
+    radial-gradient(ellipse 200px 120px at 100% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%),
+    linear-gradient(180deg, var(--glass-overlay-top), var(--glass-overlay-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.webdav-more-menu {
+  background: linear-gradient(180deg, var(--glass-overlay-top), var(--glass-overlay-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+.settings-save-bar {
+  background: linear-gradient(180deg, var(--glass-overlay-top), var(--glass-overlay-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}
+#feedback {
+  background: linear-gradient(180deg, var(--glass-overlay-top), var(--glass-overlay-bot));
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+}

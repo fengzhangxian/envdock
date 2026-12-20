@@ -456,6 +456,8 @@ html {
   width: 100%;
   height: 100%;
   background: rgba(var(--bar-rgb), var(--glass-alpha));
+  backdrop-filter: var(--glass-filter, blur(14px) saturate(1.18));
+  -webkit-backdrop-filter: var(--glass-filter, blur(14px) saturate(1.18));
   overflow: hidden;
   font: 14px / var(--leading) var(--sans);
   letter-spacing: 0.04em;
@@ -1847,7 +1849,9 @@ kbd {
   display: flex;
   flex-direction: column;
   border-radius: var(--card-radius, 10px);
-  background: rgb(var(--bar-rgb));
+  background: rgba(var(--bar-rgb), clamp(0.56, calc(var(--glass-alpha) + 0.14), 0.94));
+  backdrop-filter: var(--glass-filter, blur(18px) saturate(1.2));
+  -webkit-backdrop-filter: var(--glass-filter, blur(18px) saturate(1.2));
   border: 1px solid var(--active-line);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
   overflow: hidden;
@@ -2365,7 +2369,9 @@ kbd {
   overflow-y: auto;
   padding: 5px;
   border-radius: 11px;
-  background: rgb(var(--bar-rgb));
+  background: rgba(var(--bar-rgb), clamp(0.62, calc(var(--glass-alpha) + 0.16), 0.95));
+  backdrop-filter: var(--glass-filter, blur(18px) saturate(1.2));
+  -webkit-backdrop-filter: var(--glass-filter, blur(18px) saturate(1.2));
   border: 1px solid color-mix(in srgb, var(--active-line) 75%, var(--bar-border));
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 1px color-mix(in srgb, var(--bar-border) 85%, transparent);
   display: flex;
@@ -2469,7 +2475,9 @@ kbd {
   z-index: 30;
   padding: 8px 16px;
   border-radius: 10px;
-  background: rgba(var(--bar-rgb), 0.9);
+  background: rgba(var(--bar-rgb), clamp(0.62, calc(var(--glass-alpha) + 0.16), 0.94));
+  backdrop-filter: var(--glass-filter, blur(16px) saturate(1.18));
+  -webkit-backdrop-filter: var(--glass-filter, blur(16px) saturate(1.18));
   border: 1px solid var(--active-line);
   color: var(--text);
   font-size: 12.5px;

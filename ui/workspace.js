@@ -1990,11 +1990,14 @@ function applyPalette({ theme, glass, glassTransparency = glass }) {
   const blur = glassLevel(glass);
   const isLight = lightThemeSet.has(resolved)
     || (resolved === 'system' && window.matchMedia?.('(prefers-color-scheme: light)')?.matches);
-  const effectiveMix = isLight ? Math.min(18, Math.round(transparency * 0.45)) : transparency;
+  const effectiveMix = isLight ? Math.min(58, Math.round(transparency * 0.58)) : transparency;
   root.dataset.theme = resolved;
-  root.dataset.glass = effectiveMix > 0 ? 'on' : 'off';
+  root.dataset.glass = (effectiveMix > 0 || blur > 0) ? 'on' : 'off';
   root.style.setProperty('--glass-mix', `${effectiveMix}%`);
-  root.style.setProperty('--glass-filter', blur ? `blur(${blur * .24}px)` : 'none');
+  root.style.setProperty(
+    '--glass-filter',
+    blur > 0 ? `blur(${(blur * 0.24).toFixed(1)}px) saturate(${(1 + blur * 0.0024).toFixed(2)})` : 'none',
+  );
   if (resolved !== lastSyncedTitlebarTheme && typeof window !== 'undefined' && typeof window.envdockCall === 'function') {
     lastSyncedTitlebarTheme = resolved;
     void window.envdockCall('settings.previewTheme', { theme: resolved }).catch(() => {});
