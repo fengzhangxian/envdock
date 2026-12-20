@@ -1476,23 +1476,24 @@ function buildWebDAVPanel(ctx, initialStatus, counts) {
   });
 
   const collectSavePayload = () => {
+    const data = new FormData(form);
     const payload = {
-      enabled: checked(form, 'enabled'),
-      url: textOf(form, 'url'),
-      username: textOf(form, 'username'),
-      remotePath: textOf(form, 'remotePath') || '/EnvDock',
+      enabled: checked(data, 'enabled'),
+      url: textOf(data, 'url'),
+      username: textOf(data, 'username'),
+      remotePath: textOf(data, 'remotePath') || '/EnvDock',
       scopes: { ...scopes },
       configFilter: {
         mode: filterMode,
         environments: [...selectedEnvs],
       },
-      autoSyncOnStartup: checked(form, 'autoSyncOnStartup'),
-      autoSyncOnChange: checked(form, 'autoSyncOnChange'),
-      autoSyncIntervalMins: Number(valueOf(form, 'autoSyncIntervalMins')) || 0,
+      autoSyncOnStartup: checked(data, 'autoSyncOnStartup'),
+      autoSyncOnChange: checked(data, 'autoSyncOnChange'),
+      autoSyncIntervalMins: Number(valueOf(data, 'autoSyncIntervalMins')) || 0,
     };
-    const passVal = valueOf(form, 'password');
+    const passVal = valueOf(data, 'password');
     if (passVal) payload.password = passVal;
-    const encVal = valueOf(form, 'encryptionPassword');
+    const encVal = valueOf(data, 'encryptionPassword');
     if (encVal) payload.encryptionPassword = encVal;
     return payload;
   };
@@ -1571,9 +1572,10 @@ function buildWebDAVPanel(ctx, initialStatus, counts) {
   document.addEventListener('keydown', onDocKeyDown);
 
   const syncBarState = () => {
+    const data = new FormData(form);
     const c = status.config || {};
-    const hasEndpoint = Boolean(textOf(form, 'url'));
-    const typedEnc = valueOf(form, 'encryptionPassword').trim();
+    const hasEndpoint = Boolean(textOf(data, 'url'));
+    const typedEnc = valueOf(data, 'encryptionPassword').trim();
     const hasEnc = typedEnc.length >= 8 || (typedEnc.length === 0 && Boolean(c.hasEncryptionPassword));
     const anyScope = Object.values(scopes).some(Boolean);
     const canSync = !busy && hasEndpoint && hasEnc && anyScope;
@@ -1653,12 +1655,13 @@ function buildWebDAVPanel(ctx, initialStatus, counts) {
   };
 
   const runTest = () => {
+    const data = new FormData(form);
     const payload = {
-      url: textOf(form, 'url'),
-      username: textOf(form, 'username'),
-      remotePath: textOf(form, 'remotePath') || '/EnvDock',
+      url: textOf(data, 'url'),
+      username: textOf(data, 'username'),
+      remotePath: textOf(data, 'remotePath') || '/EnvDock',
     };
-    const passVal = valueOf(form, 'password');
+    const passVal = valueOf(data, 'password');
     if (passVal) payload.password = passVal;
     busy = true;
     syncBarState();
