@@ -79,6 +79,9 @@ const iconPaths = {
   terminal: ['M4 17l6-6-6-6', 'M12 19h8'],
   globe: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3.6 9h16.8', 'M3.6 15h16.8', 'M12 3a14 14 0 0 1 0 18', 'M12 3a14 14 0 0 0 0 18'],
   server: ['M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z', 'M3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3z', 'M7 7.5h.01', 'M7 16.5h.01'],
+  bookmark: ['M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z'],
+  upload: ['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M17 8l-5-5-5 5', 'M12 3v12'],
+  check: ['M20 6L9 17l-5-5'],
   x: ['M18 6L6 18', 'M6 6l12 12'],
 };
 
@@ -553,6 +556,7 @@ export function makeDialog() {
   dialog.addEventListener('close', () => {
     resetPlacement();
     body.replaceChildren();
+    submit.disabled = false;
     run = undefined;
     if (previous?.isConnected) previous.focus();
     else if (!document.activeElement || document.activeElement === document.body) byId('page-title').focus();
@@ -596,6 +600,7 @@ export function makeDialog() {
     error.textContent = '';
     submit.textContent = label;
     submit.className = danger ? 'danger-solid' : 'primary';
+    submit.disabled = false;
     submit.hidden = !onSubmit;
     cancel.textContent = onSubmit ? '取消' : '关闭';
     run = onSubmit;

@@ -153,18 +153,41 @@ function formatFavoriteImportSummary(result) {
   return `收藏导入完成：${parts.join('，')}。`;
 }
 
+function importBrowserBadgeSpec(browserName = '', kind = '') {
+  if (kind === 'file') return { icon: 'folder', tone: 'file' };
+  const name = String(browserName || '').trim();
+  const low = name.toLowerCase();
+  if (low.includes('chrome')) return { glyph: 'C', tone: 'chrome' };
+  if (low.includes('edge')) return { glyph: 'E', tone: 'edge' };
+  if (low.includes('ego')) return { glyph: 'EL', tone: 'ego' };
+  if (low.includes('brave')) return { glyph: 'B', tone: 'brave' };
+  if (low.includes('arc')) return { glyph: 'A', tone: 'violet' };
+  if (low.includes('vivaldi')) return { glyph: 'V', tone: 'rose' };
+  const first = [...name].find((ch) => /[a-z0-9]/i.test(ch));
+  return first ? { glyph: first.toUpperCase(), tone: 'default' } : { icon: 'globe', tone: 'default' };
+}
+
 function importFavoritesDialog(ctx) {
   let preview = null;
+  let activeSourceKey = '';
+  let loadingSourceKey = '';
+  let loadSeq = 0;
   const selected = new Set();
   const expandedGroups = new Set();
+  const sourceButtons = new Map();
   let filterText = '';
   let tagValue = '';
   let conflictMode = 'skip';
 
-  const statusLine = h('p', { className: 'muted' }, '正在扫描本机浏览器书签…');
-  const sourceList = h('div', { className: 'import-source-list' });
-  const infinityStatusLine = h('p', { className: 'muted' }, '正在自动识别本机 Infinity 插件数据与 .infinity 备份文件…');
-  const infinitySourceList = h('div', { className: 'import-source-list' });
+  const makeSkeletonRows = () => [
+    h('div', { className: 'import-source-skeleton', 'aria-hidden': 'true' }),
+    h('div', { className: 'import-source-skeleton', 'aria-hidden': 'true' }),
+  ];
+
+  const browserBadge = h('span', { className: 'import-card-badge' }, '扫描中');
+  const sourceList = h('div', { className: 'import-source-list' }, ...makeSkeletonRows());
+  const infinityBadge = h('span', { className: 'import-card-badge' }, '扫描中');
+  const infinitySourceList = h('div', { className: 'import-source-list' }, ...makeSkeletonRows());
   const previewArea = h('div', { className: 'import-preview-area' });
 
   const blockEnter = (event) => {
@@ -172,8 +195,27 @@ function importFavoritesDialog(ctx) {
   };
 
   let summaryTitleEl = null;
-  let summaryCountEl = null;
+  let summaryStatsEl = null;
   let treeEl = null;
+
+  const syncSubmitButton = () => {
+    const submitBtn = document.getElementById('dialog-submit');
+    if (!submitBtn) return;
+    const count = preview?.items?.length ? selected.size : 0;
+    submitBtn.textContent = count > 0 ? `导入所选（${count}）` : '导入所选';
+    submitBtn.disabled = count === 0;
+  };
+
+  const syncSourceStates = () => {
+    for (const [key, btn] of sourceButtons.entries()) {
+      const isActive = Boolean(activeSourceKey && key === activeSourceKey);
+      const isLoading = Boolean(loadingSourceKey && key === loadingSourceKey);
+      btn.classList.toggle('is-active', isActive);
+      btn.classList.toggle('is-loading', isLoading);
+      btn.setAttribute('aria-pressed', String(isActive));
+      btn.disabled = Boolean(loadingSourceKey);
+    }
+  };
 
   const currentFilteredEntries = () => {
     const items = preview?.items || [];
@@ -183,10 +225,25 @@ function importFavoritesDialog(ctx) {
   };
 
   const updateSummaryCount = () => {
-    if (!preview || !summaryCountEl) return;
+    if (!preview || !summaryStatsEl) {
+      syncSubmitButton();
+      return;
+    }
     const items = preview.items || [];
     const totalNew = items.filter((item) => !item.duplicate).length;
-    summaryCountEl.textContent = `共 ${items.length} 条（新增 ${totalNew}，已存在 ${preview.duplicateCount || 0}${preview.skippedInvalid ? `，已跳过非网页 ${preview.skippedInvalid}` : ''}），当前已选 ${selected.size} 条`;
+    const chips = [
+      h('span', { className: 'sync-stat-chip mono' }, `共 ${items.length} 条`),
+      h('span', { className: 'sync-stat-chip is-ready mono' }, `新增 ${totalNew}`),
+    ];
+    if (preview.duplicateCount > 0) {
+      chips.push(h('span', { className: 'sync-stat-chip mono' }, `已存在 ${preview.duplicateCount}`));
+    }
+    if (preview.skippedInvalid > 0) {
+      chips.push(h('span', { className: 'sync-stat-chip mono' }, `跳过非网页 ${preview.skippedInvalid}`));
+    }
+    chips.push(h('span', { className: 'sync-stat-chip is-accent mono' }, `已选 ${selected.size}`));
+    summaryStatsEl.replaceChildren(...chips);
+    syncSubmitButton();
   };
 
   const renderTreeOnly = () => {
@@ -202,7 +259,7 @@ function importFavoritesDialog(ctx) {
 
     const groupNodes = [...grouped.entries()].map(([groupName, entries]) => {
       const checkedCount = entries.filter(({ idx }) => selected.has(idx)).length;
-      const groupCountEl = h('small', { className: 'muted' }, `${checkedCount} / ${entries.length}`);
+      const groupCountEl = h('small', { className: 'import-group-count mono' }, `${checkedCount} / ${entries.length}`);
       const rowBoxes = [];
       const syncGroupHeader = () => {
         const count = entries.filter(({ idx }) => selected.has(idx)).length;
@@ -244,9 +301,11 @@ function importFavoritesDialog(ctx) {
           return h('label', { className: 'import-item-row' },
             box,
             h('span', { className: 'import-item-main' },
-              h('span', { className: 'import-item-name' }, item.name,
-                item.duplicate && h('small', { className: 'tag' }, '已存在')),
-              h('small', { className: 'muted mono import-item-url' }, item.url),
+              h('span', { className: 'import-item-name' },
+                h('span', { className: 'import-item-title', title: item.name }, item.name),
+                item.duplicate && h('small', { className: 'import-dup-tag' }, '已存在'),
+              ),
+              h('small', { className: 'muted mono import-item-url', title: item.url }, item.url),
             ),
           );
         });
@@ -258,8 +317,9 @@ function importFavoritesDialog(ctx) {
 
       const details = h('details', { className: 'import-group', open: isOpen },
         h('summary', { className: 'import-group-head' },
+          h('span', { className: 'import-group-chevron', 'aria-hidden': 'true' }, iconGlyph('chevronRight', 13)),
           h('span', { className: 'import-group-check', onClick: (e) => e.stopPropagation() }, groupCheck),
-          h('strong', {}, groupName),
+          h('strong', { className: 'import-group-name', title: groupName }, groupName),
           groupCountEl,
         ),
         itemsContainer,
@@ -275,22 +335,42 @@ function importFavoritesDialog(ctx) {
       return details;
     });
 
-    treeEl.replaceChildren(...(groupNodes.length ? groupNodes : [h('p', { className: 'muted' }, '当前筛选条件下没有条目。')]));
+    treeEl.replaceChildren(...(groupNodes.length
+      ? groupNodes
+      : [h('div', { className: 'import-tree-empty muted' }, '当前筛选条件下没有匹配条目。')]));
     treeEl.scrollTop = prevScroll;
     updateSummaryCount();
   };
 
+  const mountEmptyPreview = () => {
+    summaryTitleEl = summaryStatsEl = treeEl = null;
+    previewArea.replaceChildren(
+      h('div', { className: 'import-empty-state' },
+        h('span', { className: 'import-empty-icon', 'aria-hidden': 'true' }, iconGlyph('layers', 18)),
+        h('div', { className: 'import-empty-copy' },
+          h('strong', {}, '选择上方数据源以预览待导入列表'),
+          h('p', { className: 'muted' }, '点击任意浏览器配置、Infinity 数据源或本地文件后，可按分组勾选、搜索筛选并设置标签与冲突策略。'),
+        ),
+      ),
+    );
+    syncSubmitButton();
+  };
+
   const mountPreviewShell = () => {
     if (!preview) {
-      summaryTitleEl = summaryCountEl = treeEl = null;
-      previewArea.replaceChildren(h('p', { className: 'muted import-empty-tip' },
-        '请选择上方的本机浏览器书签，或选择导出的书签文件 / Infinity 备份文件以预览可导入列表。'));
+      mountEmptyPreview();
       return;
     }
 
-    summaryTitleEl = h('strong', {}, preview.sourceLabel);
-    summaryCountEl = h('span', { className: 'muted' });
-    const summary = h('div', { className: 'import-summary' }, summaryTitleEl, summaryCountEl);
+    summaryTitleEl = h('strong', { className: 'import-summary-title' }, preview.sourceLabel);
+    summaryStatsEl = h('div', { className: 'import-summary-stats' });
+    const summary = h('div', { className: 'import-summary' },
+      h('div', { className: 'import-summary-head' },
+        h('span', { className: 'import-summary-dot', 'aria-hidden': 'true' }),
+        summaryTitleEl,
+      ),
+      summaryStatsEl,
+    );
 
     const tagInput = h('input', {
       type: 'text',
@@ -321,34 +401,60 @@ function importFavoritesDialog(ctx) {
       selected.clear();
       (preview.items || []).forEach((item, idx) => { if (!item.duplicate) selected.add(idx); });
       renderTreeOnly();
-    });
+    }, 'import-quick-btn');
     const selectAll = button('全选当前', () => {
       currentFilteredEntries().forEach(({ idx }) => selected.add(idx));
       renderTreeOnly();
-    });
+    }, 'import-quick-btn');
     const clearAll = button('清空勾选', () => {
       currentFilteredEntries().forEach(({ idx }) => selected.delete(idx));
       renderTreeOnly();
-    });
+    }, 'import-quick-btn');
 
     treeEl = h('div', { className: 'import-tree' });
     previewArea.replaceChildren(
-      summary,
-      h('div', { className: 'import-options-grid' },
-        h('div', { className: 'field' }, h('label', {}, '来源标签（便于后续筛选或清理）', tagInput)),
-        h('div', { className: 'field' }, h('label', {}, '遇到重复网址时', modeSelect)),
+      h('section', { className: 'import-preview-panel' },
+        summary,
+        h('div', { className: 'import-options-grid' },
+          h('div', { className: 'field' }, h('label', {}, '来源标签（便于后续筛选或清理）', tagInput)),
+          h('div', { className: 'field' }, h('label', {}, '遇到重复网址时', modeSelect)),
+        ),
+        h('div', { className: 'import-filter-bar' },
+          searchInput,
+          h('div', { className: 'import-quick-actions' }, selectAllNew, selectAll, clearAll),
+        ),
+        treeEl,
       ),
-      h('div', { className: 'import-filter-bar' }, searchInput, actions(selectAllNew, selectAll, clearAll)),
-      treeEl,
     );
     renderTreeOnly();
   };
 
-  const loadSource = async (payload) => {
+  const loadSource = async (payload, sourceKey = '') => {
+    const seq = ++loadSeq;
+    loadingSourceKey = sourceKey;
+    syncSourceStates();
+    if (!preview) {
+      previewArea.replaceChildren(
+        h('div', { className: 'import-empty-state is-loading', role: 'status' },
+          h('span', { className: 'import-loading-spinner', 'aria-hidden': 'true' }),
+          h('div', { className: 'import-empty-copy' },
+            h('strong', {}, '正在读取并解析收藏数据…'),
+            h('p', { className: 'muted' }, '解析完成后将按分组展示待导入清单。'),
+          ),
+        ),
+      );
+    }
     try {
       const result = await ctx.call('favorite.importParse', payload);
-      if (result?.cancelled) return;
+      if (seq !== loadSeq) return;
+      loadingSourceKey = '';
+      if (result?.cancelled) {
+        syncSourceStates();
+        if (!preview) mountEmptyPreview();
+        return;
+      }
       preview = result;
+      activeSourceKey = sourceKey;
       tagValue = result.defaultTag || '';
       filterText = '';
       selected.clear();
@@ -361,68 +467,167 @@ function importFavoritesDialog(ctx) {
       if (groupSet.size <= 6) {
         for (const g of groupSet) expandedGroups.add(g);
       }
+      syncSourceStates();
       mountPreviewShell();
     } catch (error) {
+      if (seq !== loadSeq) return;
+      loadingSourceKey = '';
+      activeSourceKey = '';
       preview = null;
       selected.clear();
       expandedGroups.clear();
-      summaryTitleEl = summaryCountEl = treeEl = null;
+      summaryTitleEl = summaryStatsEl = treeEl = null;
+      syncSourceStates();
       previewArea.replaceChildren(h('p', { className: 'feedback', 'data-state': 'error', role: 'alert' }, error?.message || '解析导入来源失败。'));
+      syncSubmitButton();
     }
   };
 
+  const makeSourceRow = ({ sourceKey, primary, secondary, kindTag, badgeSpec, count, onPick }) => {
+    const badgeEl = badgeSpec.icon
+      ? h('span', { className: 'import-row-badge', 'data-tone': badgeSpec.tone, 'aria-hidden': 'true' }, iconGlyph(badgeSpec.icon, 13))
+      : h('span', { className: 'import-row-badge', 'data-tone': badgeSpec.tone, 'aria-hidden': 'true' }, badgeSpec.glyph);
+    const row = h('button', {
+      type: 'button',
+      className: 'import-source-row',
+      'data-source-key': sourceKey,
+      'aria-pressed': 'false',
+      title: secondary ? `${primary} · ${secondary}（${count} 条）` : `${primary}（${count} 条）`,
+      onClick: onPick,
+    },
+      badgeEl,
+      h('span', { className: 'import-row-copy' },
+        h('span', { className: 'import-row-name' }, primary),
+        secondary && h('span', { className: 'import-row-sep', 'aria-hidden': 'true' }, '·'),
+        secondary && h('span', { className: 'import-row-sub' }, secondary),
+        kindTag && h('span', { className: 'import-row-kind' }, kindTag),
+      ),
+      h('span', { className: 'import-row-tail' },
+        h('span', { className: 'import-row-count mono' }, `${count} 条`),
+        h('span', { className: 'import-row-arrow', 'aria-hidden': 'true' }, iconGlyph('chevronRight', 14)),
+        h('span', { className: 'import-row-check', 'aria-hidden': 'true' }, iconGlyph('check', 13)),
+      ),
+    );
+    sourceButtons.set(sourceKey, row);
+    return row;
+  };
+
+  const makeFileTrigger = (sourceKey, label, extHint, payload) => {
+    const btn = h('button', {
+      type: 'button',
+      className: 'import-file-btn',
+      'data-source-key': sourceKey,
+      'aria-pressed': 'false',
+      onClick: () => { void loadSource(payload, sourceKey); },
+    },
+      h('span', { className: 'import-file-main' },
+        h('span', { className: 'import-file-icon', 'aria-hidden': 'true' }, iconGlyph('upload', 14)),
+        h('span', { className: 'import-file-label' }, label),
+      ),
+      h('span', { className: 'import-file-ext mono' }, extHint),
+    );
+    sourceButtons.set(sourceKey, btn);
+    return btn;
+  };
+
+  const browserFileBtn = makeFileTrigger('file:browser', '选择本地书签文件', '.html / Bookmarks', { source: 'file' });
+  const infinityFileBtn = makeFileTrigger('file:infinity', '手动选择备份文件', '.infinity / .json', { source: 'infinity' });
+
   const fileActions = h('div', { className: 'import-source-panels' },
-    h('fieldset', { className: 'import-source-box' },
-      h('legend', {}, '本机浏览器书签'),
-      statusLine,
+    h('section', { className: 'import-source-card', 'data-kind': 'browser' },
+      h('header', { className: 'import-card-head' },
+        h('span', { className: 'import-card-icon is-browser', 'aria-hidden': 'true' }, iconGlyph('bookmark', 16)),
+        h('div', { className: 'import-card-copy' },
+          h('h3', {}, '本机浏览器书签'),
+          h('p', { className: 'import-card-desc' }, '自动扫描 Chromium 书签配置，点击即刻预览'),
+        ),
+        browserBadge,
+      ),
       sourceList,
-      h('div', { className: 'actions' },
-        button('选择书签文件（.html / Bookmarks）', () => { void loadSource({ source: 'file' }); }),
-      ),
+      h('div', { className: 'import-card-foot' }, browserFileBtn),
     ),
-    h('fieldset', { className: 'import-source-box' },
-      h('legend', {}, 'Infinity 新标签页'),
-      infinityStatusLine,
-      infinitySourceList,
-      h('div', { className: 'actions' },
-        button('手动选择备份文件（.infinity / .json）', () => { void loadSource({ source: 'infinity' }); }),
+    h('section', { className: 'import-source-card', 'data-kind': 'infinity' },
+      h('header', { className: 'import-card-head' },
+        h('span', { className: 'import-card-icon is-infinity', 'aria-hidden': 'true' }, iconGlyph('sparkles', 16)),
+        h('div', { className: 'import-card-copy' },
+          h('h3', {}, 'Infinity 新标签页'),
+          h('p', { className: 'import-card-desc' }, '免手动找文件，直接读取插件与备份数据'),
+        ),
+        infinityBadge,
       ),
+      infinitySourceList,
+      h('div', { className: 'import-card-foot' }, infinityFileBtn),
     ),
   );
 
-  mountPreviewShell();
+  mountEmptyPreview();
 
   void ctx.call('favorite.importSources').then(({ items = [], infinitySources = [] }) => {
     if (!items.length) {
-      statusLine.textContent = '未检测到本机 Chromium 浏览器书签，可直接点击下方选择导出的书签文件。';
-      sourceList.replaceChildren();
+      browserBadge.textContent = '未检测到';
+      browserBadge.className = 'import-card-badge is-muted';
+      sourceList.replaceChildren(
+        h('p', { className: 'import-source-empty muted' }, '未检测到本机 Chromium 浏览器书签，可在下方选择导出的书签文件。'),
+      );
     } else {
-      statusLine.textContent = `检测到 ${items.length} 个本机浏览器书签配置，点击即可读取预览：`;
-      sourceList.replaceChildren(...items.map((src) => button(
-        `${src.browser} · ${src.profile}（${src.count} 条）`,
-        () => { void loadSource({ source: 'browser', path: src.path }); },
-      )));
+      browserBadge.textContent = `${items.length} 个配置`;
+      browserBadge.className = 'import-card-badge is-found';
+      sourceList.replaceChildren(...items.map((src, idx) => {
+        const key = `browser:${src.id || src.path || idx}`;
+        return makeSourceRow({
+          sourceKey: key,
+          primary: src.browser,
+          secondary: src.profile,
+          kindTag: '',
+          badgeSpec: importBrowserBadgeSpec(src.browser, 'browser'),
+          count: src.count,
+          onPick: () => { void loadSource({ source: 'browser', path: src.path }, key); },
+        });
+      }));
     }
 
     if (!infinitySources.length) {
-      infinityStatusLine.textContent = '未在浏览器或下载/桌面目录检测到 Infinity 数据，可点击下方手动选择导出的 .infinity 文件。';
-      infinitySourceList.replaceChildren();
+      infinityBadge.textContent = '未检测到';
+      infinityBadge.className = 'import-card-badge is-muted';
+      infinitySourceList.replaceChildren(
+        h('p', { className: 'import-source-empty muted' }, '未检测到 Infinity 插件或备份文件，可在下方手动选择导出文件。'),
+      );
     } else {
-      infinityStatusLine.textContent = `自动识别到 ${infinitySources.length} 个 Infinity 数据源，点击即可读取预览（无需手动找文件）：`;
-      infinitySourceList.replaceChildren(...infinitySources.map((src) => button(
-        `${src.kind === 'extension' ? '插件 · ' : '文件 · '}${src.label}（${src.count} 条）`,
-        () => {
-          const payload = src.kind === 'extension'
-            ? { source: 'infinity_ext', path: src.path, key: src.key }
-            : { source: 'infinity_file', path: src.path };
-          void loadSource(payload);
-        },
-        src.kind === 'extension' ? 'primary' : '',
-      )));
+      infinityBadge.textContent = `${infinitySources.length} 个数据源`;
+      infinityBadge.className = 'import-card-badge is-accent';
+      infinitySourceList.replaceChildren(...infinitySources.map((src, idx) => {
+        const key = `infinity:${src.id || src.path || idx}`;
+        const isExt = src.kind === 'extension';
+        const primary = isExt ? (src.browser || src.label) : src.label;
+        const secondary = isExt ? (src.profile || '') : '';
+        return makeSourceRow({
+          sourceKey: key,
+          primary,
+          secondary,
+          kindTag: isExt ? '插件' : '备份',
+          badgeSpec: importBrowserBadgeSpec(src.browser || src.label, isExt ? 'extension' : 'file'),
+          count: src.count,
+          onPick: () => {
+            const payload = isExt
+              ? { source: 'infinity_ext', path: src.path, key: src.key }
+              : { source: 'infinity_file', path: src.path };
+            void loadSource(payload, key);
+          },
+        });
+      }));
     }
+    syncSourceStates();
   }).catch(() => {
-    statusLine.textContent = '扫描本机浏览器书签失败，可直接选择导出的书签文件。';
-    infinityStatusLine.textContent = '自动识别 Infinity 失败，可直接手动选择导出的 .infinity 备份文件。';
+    browserBadge.textContent = '扫描失败';
+    browserBadge.className = 'import-card-badge is-muted';
+    sourceList.replaceChildren(
+      h('p', { className: 'import-source-empty muted' }, '扫描本机浏览器书签失败，可在下方手动选择书签文件。'),
+    );
+    infinityBadge.textContent = '扫描失败';
+    infinityBadge.className = 'import-card-badge is-muted';
+    infinitySourceList.replaceChildren(
+      h('p', { className: 'import-source-empty muted' }, '自动识别 Infinity 失败，可在下方手动选择 .infinity 备份文件。'),
+    );
   });
 
   ctx.prompt({
@@ -441,6 +646,7 @@ function importFavoritesDialog(ctx) {
       );
     },
   });
+  syncSubmitButton();
 }
 
 function formatSyncTime(value) {
