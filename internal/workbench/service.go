@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,6 +137,17 @@ type Service struct {
 	updateAPIBase          string // test hook; empty uses GitHubLatestAPIURL
 	updateTempDir          string // test hook; empty uses %TEMP%\EnvDock-Updates
 	updateLauncher         func(exePath string, args []string) error
+	webdavSyncMu           sync.Mutex
+	webdavStateMu          sync.Mutex
+	webdavStateLoaded      bool
+	webdavState            webdavSyncDiskState
+	webdavRunning          atomic.Bool
+	webdavWake             chan struct{}
+	webdavDirtyMask        atomic.Uint32
+	webdavLastSyncedSeq    atomic.Uint64
+	webdavChangeDebounce   time.Duration // optional test override; 0 uses default 5s
+	webdavStartupDelay     time.Duration // optional test override; 0 uses default 3s
+	webdavHTTPClient       *http.Client  // optional test override
 	mcpFailed              atomic.Bool
 }
 
@@ -147,6 +160,7 @@ func New(s *store.Store, m middlewareManager, p Platform) *Service {
 		middlewareControlSlots: make(chan struct{}, middlewareControlConcurrency),
 		syncWake:               make(chan struct{}, 1),
 		updateWake:             make(chan struct{}, 1),
+		webdavWake:             make(chan struct{}, 1),
 	}
 }
 
@@ -172,10 +186,17 @@ func (s *Service) Call(ctx context.Context, action string, raw json.RawMessage) 
 }
 
 func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, ai bool) (value any, err error) {
+	seqBefore := s.store.WriteSeq()
 	// 单个操作出现未预期异常时返回错误，不让整个工作台退出。
 	defer func() {
 		if recover() != nil {
 			value, err = nil, errors.New("操作未完成：内部异常，请重试或重启工作台")
+			return
+		}
+		if err == nil && s.store.WriteSeq() != seqBefore && !strings.HasPrefix(action, "webdav.") {
+			if scope := webdavScopeForAction(action); scope != "" {
+				s.wakeWebDAVSyncFor(scope)
+			}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -281,6 +302,8 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.updateAction(ctx, action, raw)
 	case "mcp.list", "mcp.copy":
 		return s.mcpSettings(ctx, action, raw)
+	case "webdav.status", "webdav.save", "webdav.test", "webdav.sync":
+		return s.webdavAction(ctx, action, raw)
 	case "audit.list", "audit.clear", "audit.export", "backup.export", "backup.import":
 		return s.localData(ctx, action, raw)
 	default:

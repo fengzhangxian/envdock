@@ -373,7 +373,7 @@ func TestUnsupportedStoreSchemaIsNotRecreated(t *testing.T) {
 	s, err := Open(dir)
 	must(t, err)
 	must(t, s.Put(ctx, Record{Kind: "local", ID: "saved", Data: json.RawMessage(`true`)}))
-	_, err = s.db.ExecContext(ctx, `PRAGMA user_version = 3`)
+	_, err = s.db.ExecContext(ctx, `PRAGMA user_version = 4`)
 	must(t, err)
 	must(t, s.Close())
 	if incompatible, err := Open(dir); err == nil {

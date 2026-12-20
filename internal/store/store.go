@@ -96,6 +96,19 @@ END;
 PRAGMA user_version = 2;
 `
 
+const syncMetaSchema = `
+CREATE TABLE sync_record_meta (
+	kind TEXT NOT NULL,
+	id TEXT NOT NULL,
+	updated_at INTEGER NOT NULL,
+	deleted_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (kind, id)
+) WITHOUT ROWID;
+INSERT OR IGNORE INTO sync_record_meta (kind, id, updated_at, deleted_at)
+	SELECT kind, id, 0, 0 FROM records;
+PRAGMA user_version = 3;
+`
+
 // Open creates or opens envdock.db in dir.
 func Open(dir string) (*Store, error) {
 	if dir == "" {
@@ -176,7 +189,12 @@ func (s *Store) initialize(ctx context.Context) error {
 				VALUES (1, ?, ?, (SELECT COUNT(*) FROM audit_log))`, DefaultAuditDays, DefaultAuditMax); err != nil {
 				return err
 			}
+			fallthrough
 		case 2:
+			if _, err := tx.ExecContext(ctx, syncMetaSchema); err != nil {
+				return err
+			}
+		case 3:
 		default:
 			return fmt.Errorf("unsupported store schema version %d", version)
 		}
@@ -261,11 +279,9 @@ func (s *Store) Get(ctx context.Context, kind, id string) (Record, error) {
 // Put upserts by (kind, id). An empty Secret clears the stored credential
 // unless KeepSecret is true; a new record with KeepSecret has no credential.
 func (s *Store) Put(ctx context.Context, record Record) error {
-	if err := putRecord(ctx, s.db, record); err != nil {
-		return err
-	}
-	s.writeSeq.Add(1)
-	return nil
+	return s.transact(ctx, func(tx *sql.Tx) error {
+		return putRecord(ctx, tx, record)
+	})
 }
 
 // PutBatch applies Put semantics to each record in order, atomically.
@@ -307,7 +323,10 @@ func putRecord(ctx context.Context, writer recordWriter, record Record) error {
 		ON CONFLICT(kind, id) DO UPDATE SET data = excluded.data,
 		secret = CASE WHEN ? THEN records.secret ELSE excluded.secret END`,
 		record.Kind, record.ID, []byte(record.Data), ciphertext, record.KeepSecret)
-	return err
+	if err != nil {
+		return err
+	}
+	return upsertSyncMeta(ctx, writer, record.Kind, record.ID, time.Now().UnixMilli(), 0)
 }
 
 func (s *Store) Reveal(ctx context.Context, kind, id string) (string, error) {
@@ -326,6 +345,7 @@ func (s *Store) Delete(ctx context.Context, kind string, ids []string) error {
 		return nil
 	}
 	return s.transact(ctx, func(tx *sql.Tx) error {
+		nowMs := time.Now().UnixMilli()
 		const chunkSize = 200
 		for start := 0; start < len(ids); start += chunkSize {
 			end := min(start+chunkSize, len(ids))
@@ -341,8 +361,35 @@ func (s *Store) Delete(ctx context.Context, kind string, ids []string) error {
 				ph.WriteByte('?')
 				args = append(args, id)
 			}
+			// Record deletion tombstones only for records that actually existed.
+			existingRows, err := tx.QueryContext(ctx, `SELECT id FROM records WHERE kind = ? AND id IN (`+ph.String()+`)`, args...)
+			if err != nil {
+				return err
+			}
+			var existedIDs []string
+			for existingRows.Next() {
+				var id string
+				if err := existingRows.Scan(&id); err != nil {
+					existingRows.Close()
+					return err
+				}
+				existedIDs = append(existedIDs, id)
+			}
+			if err := existingRows.Err(); err != nil {
+				existingRows.Close()
+				return err
+			}
+			existingRows.Close()
+			if len(existedIDs) == 0 {
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE kind = ? AND id IN (`+ph.String()+`)`, args...); err != nil {
 				return err
+			}
+			for _, id := range existedIDs {
+				if err := upsertSyncMeta(ctx, tx, kind, id, nowMs, nowMs); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/scrypt"
@@ -111,9 +112,10 @@ func (s *Store) backupSnapshot(ctx context.Context) ([]backupSnapshotRow, error)
 		SELECT kind, id, data, secret,
 			octet_length(kind) + octet_length(id) + octet_length(data) + COALESCE(octet_length(secret), 0) AS size
 		FROM records
+		WHERE kind != ?3
 	) SELECT size, CASE WHEN size <= ?1 THEN kind END, CASE WHEN size <= ?1 THEN id END,
 		CASE WHEN size <= ?1 THEN data END, CASE WHEN size <= ?1 THEN secret END
-		FROM sized ORDER BY sized.kind, sized.id LIMIT ?2`, maxBackupData, maxBackupRows+1)
+		FROM sized ORDER BY sized.kind, sized.id LIMIT ?2`, maxBackupData, maxBackupRows+1, KindSyncConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -405,6 +407,7 @@ func applyBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord, mod
 	if err != nil {
 		return err
 	}
+	nowMs := time.Now().UnixMilli()
 	if mode == RestoreOverwrite {
 		var exists int
 		err := tx.QueryRowContext(ctx, `SELECT 1 FROM records WHERE kind = ? AND id = ?`, record.Kind, record.ID).Scan(&exists)
@@ -415,6 +418,9 @@ func applyBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord, mod
 		if _, err := tx.ExecContext(ctx, `INSERT INTO records (kind, id, data, secret) VALUES (?, ?, ?, ?)
 			ON CONFLICT(kind, id) DO UPDATE SET data = excluded.data, secret = excluded.secret`,
 			record.Kind, record.ID, []byte(record.Data), ciphertext); err != nil {
+			return err
+		}
+		if err := upsertSyncMeta(ctx, tx, record.Kind, record.ID, nowMs, 0); err != nil {
 			return err
 		}
 		if existed {
@@ -439,6 +445,9 @@ func applyBackupRecord(ctx context.Context, tx *sql.Tx, record backupRecord, mod
 			return nil
 		}
 		return fmt.Errorf("%w (%s)", ErrConflict, record.Kind)
+	}
+	if err := upsertSyncMeta(ctx, tx, record.Kind, record.ID, nowMs, 0); err != nil {
+		return err
 	}
 	report.Added++
 	return nil

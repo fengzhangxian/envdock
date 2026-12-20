@@ -1,7 +1,7 @@
 import {
   actions, button, cardBatchBar, check, checked, comboField, empty, field, filterStatus, formGrid, formSection, h, mutationId,
   iconButton, iconGlyph, isMacPlatform, loadTwoPhaseFavicons, pageSlice, pagination, panel, passwordField, radioCardGroup, requiredText, safeFavicon, search,
-  setPlatform, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
+  segmentedField, setPlatform, sharedFaviconCache, siteAvatarSpec, siteHostInfo, sortBy, table, textMatches, textOf, toggleRow, tokens, valueOf,
 } from './components.js';
 import { renderMarkdownDOM } from './markdown.js';
 
@@ -1242,12 +1242,536 @@ function formatImportSummary(result) {
   return `备份已导入：${parts.join('，')}。`;
 }
 
+function formatWebDAVTime(iso) {
+  if (!iso) return '尚未同步';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return ZH_DATETIME_FMT.format(d);
+}
+
+function formatWebDAVReportSummary(report) {
+  if (!report) return '';
+  const parts = [];
+  if (report.uploaded > 0) parts.push(`上传 ${report.uploaded}`);
+  if (report.downloaded > 0) parts.push(`下载 ${report.downloaded}`);
+  if (report.deleted > 0) parts.push(`删除 ${report.deleted}`);
+  if (report.conflicts > 0) parts.push(`冲突合并 ${report.conflicts}`);
+  const modeLabel = report.mode === 'push' ? '强制上传完成' : report.mode === 'pull' ? '强制拉取完成' : '同步完成';
+  const detail = parts.length ? parts.join(' · ') : '两端已一致';
+  return report.notice ? `${modeLabel}（${detail}）。${report.notice}` : `${modeLabel}（${detail}）。`;
+}
+
+function buildWebDAVPanel(ctx, initialStatus, counts) {
+  let status = initialStatus || {
+    config: {
+      enabled: false,
+      url: '',
+      username: '',
+      remotePath: '/EnvDock',
+      hasPassword: false,
+      hasEncryptionPassword: false,
+      scopes: { config: true, favorite: true, settings: true, middleware: false, scene: false },
+      configFilter: { mode: 'exclude', environments: ['本机'] },
+      autoSyncOnStartup: true,
+      autoSyncOnChange: true,
+      autoSyncIntervalMins: 15,
+    },
+    availableEnvs: [],
+    running: false,
+  };
+  const cfg = status.config || {};
+  const scopes = {
+    config: cfg.scopes?.config !== false,
+    favorite: cfg.scopes?.favorite !== false,
+    settings: cfg.scopes?.settings !== false,
+    middleware: Boolean(cfg.scopes?.middleware),
+    scene: Boolean(cfg.scopes?.scene),
+  };
+  let filterMode = cfg.configFilter?.mode === 'include' ? 'include' : 'exclude';
+  const selectedEnvs = new Set(
+    Array.isArray(cfg.configFilter?.environments) ? cfg.configFilter.environments.map((s) => String(s).trim()).filter(Boolean) : ['本机'],
+  );
+  const envCatalog = new Set(['本机', ...(Array.isArray(status.availableEnvs) ? status.availableEnvs : []), ...selectedEnvs]);
+  let dirty = false;
+  let busy = Boolean(status.running);
+  let menuOpen = false;
+
+  const markDirty = () => {
+    dirty = true;
+    syncBarState();
+  };
+
+  const statusBadge = h('span', { className: 'status stopped' });
+  const statusMeta = h('span', { className: 'muted webdav-status-meta' });
+  const errorBanner = h('div', { className: 'webdav-banner is-error', role: 'alert', hidden: true });
+  const noticeBanner = h('div', { className: 'webdav-banner is-notice', hidden: true });
+  const dirtyHint = h('span', { className: 'muted webdav-save-hint' });
+
+  const form = h('form', { className: 'webdav-form', autocomplete: 'off' });
+
+  const enabledToggle = toggleRow('enabled', '启用 WebDAV 同步', '开启后支持手动及自动跨设备加密同步', Boolean(cfg.enabled));
+  const urlField = field('url', '服务器地址', {
+    type: 'url',
+    mono: true,
+    full: true,
+    value: cfg.url || '',
+    placeholder: 'https://dav.jianguoyun.com/dav/',
+  });
+  const remotePathField = field('remotePath', '远端目录', {
+    mono: true,
+    value: cfg.remotePath || '/EnvDock',
+    placeholder: '/EnvDock',
+  });
+  const userField = field('username', '账号', {
+    value: cfg.username || '',
+    placeholder: 'WebDAV 用户名或邮箱',
+  });
+  const passField = passwordField('password', '密码 / 应用密码', {
+    autocomplete: 'new-password',
+    placeholder: cfg.hasPassword ? '已保存，留空保持不变' : '输入 WebDAV 密码或应用专用密码',
+  });
+  const encPassField = passwordField('encryptionPassword', '同步加密密码', {
+    minLength: 8,
+    maxLength: 4096,
+    autocomplete: 'new-password',
+    placeholder: cfg.hasEncryptionPassword ? '已保存，留空保持不变' : '至少 8 位，用于端到端加密',
+  });
+
+  // Scope selection cards
+  const scopeDefs = [
+    { key: 'config', title: '环境配置', meta: `${counts.configs} 条 · 含加密凭据`, icon: 'folder' },
+    { key: 'favorite', title: '网页收藏', meta: `${counts.favorites} 条`, icon: 'globe' },
+    { key: 'settings', title: '通用设置', meta: '外观与快捷键，不含本机路径与自启', icon: 'sparkles' },
+    { key: 'middleware', title: '中间件', meta: `${counts.middlewares} 条 · 绑定本机路径`, icon: 'server' },
+    { key: 'scene', title: '组合场景', meta: `${counts.scenes} 条 · 依赖中间件`, icon: 'layers' },
+  ];
+  const scopeInputs = {};
+  const scopeCards = scopeDefs.map((def) => {
+    const input = h('input', {
+      type: 'checkbox',
+      name: `scope_${def.key}`,
+      checked: scopes[def.key],
+      className: 'webdav-scope-checkbox',
+    });
+    scopeInputs[def.key] = input;
+    const card = h('label', { className: `webdav-scope-card${scopes[def.key] ? ' is-selected' : ''}` },
+      h('span', { className: 'webdav-scope-top' },
+        h('span', { className: 'webdav-scope-icon', 'aria-hidden': 'true' }, iconGlyph(def.icon, 15)),
+        h('strong', {}, def.title),
+        input,
+      ),
+      h('small', { className: 'muted' }, def.meta),
+    );
+    input.addEventListener('change', () => {
+      scopes[def.key] = input.checked;
+      card.classList.toggle('is-selected', input.checked);
+      if (def.key === 'scene' && input.checked && !scopes.middleware) {
+        scopes.middleware = true;
+        scopeInputs.middleware.checked = true;
+        scopeInputs.middleware.closest('.webdav-scope-card')?.classList.add('is-selected');
+      }
+      if (def.key === 'config') {
+        envFilterBox.hidden = !input.checked;
+      }
+      markDirty();
+    });
+    return card;
+  });
+
+  // Environment filter controls for config scope
+  const filterModeSeg = segmentedField('configFilterMode', '环境配置筛选', {
+    value: filterMode,
+    choices: [
+      ['exclude', '排除所选环境'],
+      ['include', '仅同步所选环境'],
+    ],
+  });
+  const envChipHost = h('div', { className: 'webdav-env-chips', role: 'group', 'aria-label': '环境列表' });
+  const customEnvInput = h('input', {
+    type: 'text',
+    className: 'webdav-env-input',
+    placeholder: '添加环境名…',
+    maxLength: 100,
+    'aria-label': '添加环境名称',
+  });
+  const addCustomEnv = () => {
+    const val = customEnvInput.value.trim();
+    if (!val) return;
+    const existing = [...envCatalog].find((item) => item.toLowerCase() === val.toLowerCase());
+    const canonical = existing || val;
+    envCatalog.add(canonical);
+    selectedEnvs.add(canonical);
+    customEnvInput.value = '';
+    renderEnvChips();
+    markDirty();
+  };
+  customEnvInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCustomEnv();
+    }
+  });
+  const addEnvBtn = button('添加', addCustomEnv, 'ghost webdav-env-add-btn');
+
+  const renderEnvChips = () => {
+    const list = [...envCatalog].sort((a, b) => (a === '本机' ? -1 : b === '本机' ? 1 : a.localeCompare(b, 'zh-CN')));
+    envChipHost.replaceChildren(...list.map((env) => {
+      const active = selectedEnvs.has(env);
+      const chip = h('button', {
+        type: 'button',
+        className: `webdav-env-chip${active ? ' is-active' : ''}`,
+        'aria-pressed': String(active),
+        onClick: () => {
+          if (selectedEnvs.has(env)) selectedEnvs.delete(env);
+          else selectedEnvs.add(env);
+          renderEnvChips();
+          markDirty();
+        },
+      }, env);
+      return chip;
+    }));
+  };
+  renderEnvChips();
+
+  filterModeSeg.addEventListener('change', () => {
+    filterMode = filterModeSeg.getValue();
+    markDirty();
+  });
+
+  const envFilterBox = h('div', { className: 'webdav-env-filter', hidden: !scopes.config },
+    filterModeSeg,
+    h('div', { className: 'webdav-env-row' },
+      envChipHost,
+      h('div', { className: 'webdav-env-add' }, customEnvInput, addEnvBtn),
+    ),
+  );
+
+  // Auto sync controls
+  const autoStartupCheck = check('autoSyncOnStartup', '启动时自动同步', cfg.autoSyncOnStartup !== false);
+  const autoChangeCheck = check('autoSyncOnChange', '数据修改后自动推送', cfg.autoSyncOnChange !== false);
+  const intervalChoices = [
+    ['0', '关闭定时'],
+    ['5', '每 5 分钟'],
+    ['15', '每 15 分钟'],
+    ['30', '每 30 分钟'],
+    ['60', '每 1 小时'],
+    ['360', '每 6 小时'],
+  ];
+  const currentInterval = String(cfg.autoSyncIntervalMins ?? 15);
+  if (!intervalChoices.some(([v]) => v === currentInterval)) {
+    intervalChoices.push([currentInterval, `每 ${currentInterval} 分钟`]);
+  }
+  const intervalSelect = h('select', { name: 'autoSyncIntervalMins', className: 'webdav-interval-select', 'aria-label': '定时同步间隔' },
+    intervalChoices.map(([val, label]) => h('option', { value: val }, label)),
+  );
+  intervalSelect.value = currentInterval;
+
+  form.addEventListener('input', (e) => {
+    if (e.target === customEnvInput) return;
+    markDirty();
+  });
+  form.addEventListener('change', (e) => {
+    if (e.target === customEnvInput) return;
+    markDirty();
+  });
+
+  const collectSavePayload = () => {
+    const payload = {
+      enabled: checked(form, 'enabled'),
+      url: textOf(form, 'url'),
+      username: textOf(form, 'username'),
+      remotePath: textOf(form, 'remotePath') || '/EnvDock',
+      scopes: { ...scopes },
+      configFilter: {
+        mode: filterMode,
+        environments: [...selectedEnvs],
+      },
+      autoSyncOnStartup: checked(form, 'autoSyncOnStartup'),
+      autoSyncOnChange: checked(form, 'autoSyncOnChange'),
+      autoSyncIntervalMins: Number(valueOf(form, 'autoSyncIntervalMins')) || 0,
+    };
+    const passVal = valueOf(form, 'password');
+    if (passVal) payload.password = passVal;
+    const encVal = valueOf(form, 'encryptionPassword');
+    if (encVal) payload.encryptionPassword = encVal;
+    return payload;
+  };
+
+  const applyStatus = (next) => {
+    if (!next) return;
+    status = next;
+    const c = status.config || {};
+    busy = Boolean(status.running);
+    if (c.hasPassword) {
+      const inp = form.elements.namedItem('password');
+      if (inp) {
+        inp.value = '';
+        inp.placeholder = '已保存，留空保持不变';
+      }
+    }
+    if (c.hasEncryptionPassword) {
+      const inp = form.elements.namedItem('encryptionPassword');
+      if (inp) {
+        inp.value = '';
+        inp.placeholder = '已保存，留空保持不变';
+      }
+    }
+    if (Array.isArray(status.availableEnvs)) {
+      for (const e of status.availableEnvs) envCatalog.add(e);
+      renderEnvChips();
+    }
+    syncBarState();
+  };
+
+  const syncNowBtn = button('立即同步', () => runSync('sync'), 'primary');
+  const testBtn = button('测试连接', () => runTest());
+  const saveBtn = button('保存配置', () => runSave(), 'primary');
+
+  // Overflow menu for secondary / destructive override actions
+  const menuPopup = h('div', { className: 'webdav-more-menu', role: 'menu', hidden: true });
+  const closeMenu = () => {
+    menuOpen = false;
+    menuPopup.hidden = true;
+    moreBtn.setAttribute('aria-expanded', 'false');
+  };
+  const moreBtn = button('更多 ▾', (e) => {
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+    menuPopup.hidden = !menuOpen;
+    moreBtn.setAttribute('aria-expanded', String(menuOpen));
+  }, 'ghost');
+  moreBtn.setAttribute('aria-haspopup', 'menu');
+  moreBtn.setAttribute('aria-expanded', 'false');
+
+  const menuItem = (label, onClick, danger = false) => h('button', {
+    type: 'button',
+    role: 'menuitem',
+    className: `webdav-more-item${danger ? ' is-danger' : ''}`,
+    onClick: () => {
+      closeMenu();
+      onClick();
+    },
+  }, label);
+
+  menuPopup.append(
+    menuItem('强制上传（以本机覆盖云端）', () => confirmForceSync('push'), true),
+    menuItem('强制拉取（以云端覆盖本机）', () => confirmForceSync('pull'), true),
+  );
+  const moreWrap = h('div', { className: 'webdav-more-wrap' }, moreBtn, menuPopup);
+  const onDocClick = (e) => {
+    if (menuOpen && !moreWrap.contains(e.target)) closeMenu();
+  };
+  const onDocKeyDown = (e) => {
+    if (menuOpen && e.key === 'Escape') {
+      closeMenu();
+      moreBtn.focus();
+    }
+  };
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onDocKeyDown);
+
+  const syncBarState = () => {
+    const c = status.config || {};
+    const hasEndpoint = Boolean(textOf(form, 'url'));
+    const typedEnc = valueOf(form, 'encryptionPassword').trim();
+    const hasEnc = typedEnc.length >= 8 || (typedEnc.length === 0 && Boolean(c.hasEncryptionPassword));
+    const anyScope = Object.values(scopes).some(Boolean);
+    const canSync = !busy && hasEndpoint && hasEnc && anyScope;
+
+    if (busy) {
+      statusBadge.className = 'status running';
+      statusBadge.textContent = '同步中…';
+    } else if (status.lastError) {
+      statusBadge.className = 'status stopped';
+      statusBadge.textContent = '同步异常';
+    } else if (c.enabled) {
+      statusBadge.className = 'status running';
+      statusBadge.textContent = '已启用';
+    } else {
+      statusBadge.className = 'status stopped';
+      statusBadge.textContent = '未启用';
+    }
+
+    const metaParts = [];
+    if (status.lastSyncAt) metaParts.push(`上次同步 ${formatWebDAVTime(status.lastSyncAt)}`);
+    else metaParts.push('尚未同步');
+    if (status.lastReport && !status.lastError) {
+      const r = status.lastReport;
+      const stats = [];
+      if (r.uploaded > 0) stats.push(`↑${r.uploaded}`);
+      if (r.downloaded > 0) stats.push(`↓${r.downloaded}`);
+      if (r.deleted > 0) stats.push(`删除 ${r.deleted}`);
+      if (r.conflicts > 0) stats.push(`合并 ${r.conflicts}`);
+      if (stats.length) metaParts.push(stats.join(' '));
+    }
+    statusMeta.textContent = metaParts.join(' · ');
+
+    if (status.lastError) {
+      errorBanner.textContent = status.lastError;
+      errorBanner.hidden = false;
+    } else {
+      errorBanner.hidden = true;
+    }
+
+    if (!status.lastError && status.lastReport?.notice) {
+      noticeBanner.textContent = status.lastReport.notice;
+      noticeBanner.hidden = false;
+    } else {
+      noticeBanner.hidden = true;
+    }
+
+    dirtyHint.textContent = dirty ? '有未保存的更改' : (c.hasEncryptionPassword ? '端到端 AES-256-GCM 加密' : '需设置至少 8 位同步加密密码');
+    syncNowBtn.disabled = !canSync;
+    testBtn.disabled = busy || !hasEndpoint;
+    saveBtn.disabled = busy;
+    moreBtn.disabled = !canSync;
+  };
+
+  const runSave = async ({ silent = false } = {}) => {
+    const payload = collectSavePayload();
+    busy = true;
+    syncBarState();
+    try {
+      const saveJob = async () => {
+        if (payload.encryptionPassword && payload.encryptionPassword.trim().length < 8) {
+          throw new Error('同步加密密码至少需要 8 个字符。');
+        }
+        return ctx.call('webdav.save', payload);
+      };
+      const next = silent
+        ? await saveJob()
+        : await ctx.run(saveJob, { success: 'WebDAV 同步配置已保存。' });
+      if (next) {
+        dirty = false;
+        applyStatus(next);
+      }
+      return next;
+    } finally {
+      busy = false;
+      syncBarState();
+    }
+  };
+
+  const runTest = () => {
+    const payload = {
+      url: textOf(form, 'url'),
+      username: textOf(form, 'username'),
+      remotePath: textOf(form, 'remotePath') || '/EnvDock',
+    };
+    const passVal = valueOf(form, 'password');
+    if (passVal) payload.password = passVal;
+    busy = true;
+    syncBarState();
+    void ctx.run(() => ctx.call('webdav.test', payload), {
+      success: (res) => res?.message || 'WebDAV 连接成功。',
+    }).finally(() => {
+      busy = false;
+      syncBarState();
+    });
+  };
+
+  const runSync = async (mode) => {
+    busy = true;
+    syncBarState();
+    try {
+      return await ctx.run(async () => {
+        if (dirty) {
+          const payload = collectSavePayload();
+          if (payload.encryptionPassword && payload.encryptionPassword.trim().length < 8) {
+            throw new Error('同步加密密码至少需要 8 个字符。');
+          }
+          await ctx.call('webdav.save', payload);
+          dirty = false;
+        }
+        const report = await ctx.call('webdav.sync', { mode });
+        if (report && (report.downloaded > 0 || report.deleted > 0)) {
+          const settings = await ctx.call('settings.get').catch(() => null);
+          if (settings) applyAppearance(settings);
+        }
+        return report;
+      }, {
+        success: formatWebDAVReportSummary,
+        reload: true,
+      });
+    } finally {
+      busy = false;
+      if (!ctx.active() || !form.isConnected) return;
+      const latest = await ctx.call('webdav.status').catch(() => null);
+      if (!ctx.active() || !form.isConnected) return;
+      if (latest) applyStatus(latest);
+      else syncBarState();
+    }
+  };
+
+  const confirmForceSync = (mode) => {
+    const isPush = mode === 'push';
+    ctx.prompt({
+      title: isPush ? '强制上传覆盖云端' : '强制拉取覆盖本机',
+      subtitle: '请确认覆盖方向，未勾选模块及筛选范围外的环境不受影响。',
+      fields: h('p', {}, isPush
+        ? '将以当前本机已勾选范围的数据覆盖云端对应文件，云端多出的同范围记录会被标记删除。'
+        : '将以云端已勾选范围的数据覆盖本机对应记录，本机多出的同范围记录会被删除，单机专属设置保持不变。'),
+      label: isPush ? '确认强制上传' : '确认强制拉取',
+      danger: true,
+      size: 'confirm',
+      onSubmit: async () => {
+        await runSync(mode);
+      },
+    });
+  };
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void runSave();
+  });
+
+  form.append(
+    enabledToggle,
+    h('div', { className: 'webdav-grid' }, urlField, userField, passField, remotePathField, encPassField),
+    h('div', { className: 'webdav-block' },
+      h('div', { className: 'webdav-block-head' }, h('strong', {}, '同步数据')),
+      h('div', { className: 'webdav-scope-grid' }, scopeCards),
+      envFilterBox,
+    ),
+    h('div', { className: 'webdav-block' },
+      h('div', { className: 'webdav-block-head' }, h('strong', {}, '自动同步')),
+      h('div', { className: 'webdav-auto-row' },
+        autoStartupCheck,
+        autoChangeCheck,
+        h('label', { className: 'webdav-interval-wrap' }, h('span', { className: 'muted' }, '定时轮询'), intervalSelect),
+      ),
+    ),
+    errorBanner,
+    noticeBanner,
+    h('div', { className: 'webdav-footer' },
+      dirtyHint,
+      h('div', { className: 'actions' }, testBtn, saveBtn),
+    ),
+  );
+
+  syncBarState();
+
+  const headerActions = h('div', { className: 'webdav-head-right' },
+    h('div', { className: 'webdav-status-line' }, statusBadge, statusMeta),
+    h('div', { className: 'actions' }, syncNowBtn, moreWrap),
+  );
+
+  return {
+    node: panel('WebDAV 云同步', h('div', { className: 'section-body webdav-stage' }, form), headerActions),
+    cleanup: () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onDocKeyDown);
+    },
+  };
+}
+
 async function backupView(ctx) {
-  const [configs, middlewares, scenes, favorites] = await Promise.all([
+  const [configs, middlewares, scenes, favorites, webdavStatus] = await Promise.all([
     ctx.list('config.list').catch(() => []),
     ctx.list('middleware.list').catch(() => []),
     ctx.list('scene.list').catch(() => []),
     ctx.list('favorite.list').catch(() => []),
+    ctx.call('webdav.status').catch(() => null),
   ]);
   const open = (operation) => {
     const exporting = operation === 'export';
@@ -1300,38 +1824,41 @@ async function backupView(ctx) {
     h('div', { className: 'metric metric-tone-violet' }, h('span', { className: 'metric-label' }, '组合场景'), h('strong', { className: 'metric-value' }, scenes.length), h('span', { className: 'metric-detail' }, '一键启停分组')),
     h('div', { className: 'metric metric-tone-cyan' }, h('span', { className: 'metric-label' }, '网页收藏'), h('strong', { className: 'metric-value' }, favorites.length), h('span', { className: 'metric-detail' }, '书签与标签分类')),
   );
+  const webdavSection = buildWebDAVPanel(ctx, webdavStatus, {
+    configs: configs.length,
+    middlewares: middlewares.length,
+    scenes: scenes.length,
+    favorites: favorites.length,
+  });
+  const localBackupPanel = panel('本地离线备份', h('div', { className: 'backup-stage-body' },
+    h('div', { className: 'backup-card-grid' },
+      h('article', { className: 'feature-card', 'data-accent': 'purple' },
+        h('div', { className: 'feature-card-head' },
+          h('div', { className: 'feature-card-id' },
+            h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('shield', 16)),
+            h('div', {}, h('h3', {}, '导出加密备份'), h('small', { className: 'muted' }, '完整打包本地工作台数据')),
+          ),
+          h('small', { className: 'tag' }, '离线加密'),
+        ),
+        h('p', { className: 'muted' }, '打包为密码保护的 ', h('code', { className: 'inline-pill-code' }, '.envdock'), ' 文件并保存至本机。'),
+        h('div', { className: 'actions' }, button('导出备份', () => open('export'), 'primary')),
+      ),
+      h('article', { className: 'feature-card', 'data-accent': 'cyan' },
+        h('div', { className: 'feature-card-head' },
+          h('div', { className: 'feature-card-id' },
+            h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('refresh', 16)),
+            h('div', {}, h('h3', {}, '从备份恢复'), h('small', { className: 'muted' }, '跨设备迁移或灾备回滚')),
+          ),
+          h('small', { className: 'tag', 'data-cat': 'env' }, '原子事务'),
+        ),
+        h('p', { className: 'muted' }, '支持跳过、覆盖或遇冲突中止三种恢复策略，校验失败自动回滚。'),
+        h('div', { className: 'actions' }, button('导入备份', () => open('import'))),
+      ),
+    ),
+  ));
   return {
-    sections: [summaryGrid, panel('迁移与恢复', h('div', { className: 'backup-stage-body' },
-      h('div', { className: 'backup-card-grid' },
-        h('article', { className: 'feature-card', 'data-accent': 'purple' },
-          h('div', { className: 'feature-card-head' },
-            h('div', { className: 'feature-card-id' },
-              h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('shield', 16)),
-              h('div', {}, h('h3', {}, '导出加密备份'), h('small', { className: 'muted' }, '完整打包本地工作台数据')),
-            ),
-            h('small', { className: 'tag' }, '离线加密'),
-          ),
-          h('p', { className: 'muted' }, '将环境配置（含加密凭据）、已登记中间件、场景、网页收藏及桌面外观设置打包为密码保护的 ', h('code', { className: 'inline-pill-code' }, '.envdock'), ' 文件，不上传云端。'),
-          h('div', { className: 'actions' }, button('导出备份', () => open('export'), 'primary')),
-        ),
-        h('article', { className: 'feature-card', 'data-accent': 'cyan' },
-          h('div', { className: 'feature-card-head' },
-            h('div', { className: 'feature-card-id' },
-              h('span', { className: 'favorite-card-avatar is-vector', 'aria-hidden': 'true' }, iconGlyph('refresh', 16)),
-              h('div', {}, h('h3', {}, '从备份恢复'), h('small', { className: 'muted' }, '跨设备迁移或灾备回滚')),
-            ),
-            h('small', { className: 'tag', 'data-cat': 'env' }, '原子事务'),
-          ),
-          h('p', { className: 'muted' }, '支持「跳过已存在」「覆盖已存在」「遇冲突中止」三种重复记录策略；如校验或写入出错，整批事务自动回滚。'),
-          h('div', { className: 'actions' }, button('导入备份', () => open('import'))),
-        ),
-      ),
-      h('div', { className: 'backup-trust-strip' },
-        h('div', { className: 'trust-item' }, h('strong', {}, 'AES-256-GCM 端到端加密'), h('span', {}, '密文与完整性标签校验，篡改即拒绝恢复')),
-        h('div', { className: 'trust-item' }, h('strong', {}, '原子级事务写入'), h('span', {}, '任一记录冲突或失败自动回滚，零脏数据')),
-        h('div', { className: 'trust-item' }, h('strong', {}, '100% 本地离线'), h('span', {}, '备份文件仅保存至您指定的本机路径')),
-      ),
-    ))],
+    sections: [summaryGrid, webdavSection.node, localBackupPanel],
+    restoreAppearance: webdavSection.cleanup,
   };
 }
 
@@ -2559,7 +3086,7 @@ export const workspacePages = {
   favorite: { list: true, title: '收藏', description: '按分组和标签整理常用网页，支持卡片浏览、自动图标、多浏览器导入与实时同步。', render: favoriteView },
   mcp: { title: 'MCP', description: '复制连接配置，仅用于受信任的本机客户端。', render: mcpView },
   audit: { list: true, title: '审计日志', description: '查看、筛选和导出 MCP 调用记录；保留期限在设置中调整。', render: auditView },
-  backup: { title: '备份', description: '导出受密码保护的备份，或从备份文件恢复。', render: backupView },
+  backup: { title: '备份与同步', description: 'WebDAV 云同步与本地加密备份。', render: backupView },
   settings: { title: '设置', description: '调整外观、Windows 托盘行为和审计保留规则。', render: settingsView },
   about: { title: '关于', description: '版本信息、开源仓库与 GitHub 自动更新。', render: aboutView },
 };

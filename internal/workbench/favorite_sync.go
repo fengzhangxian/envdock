@@ -508,6 +508,7 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 			s.recordSyncOutcome(0, skipped, len(order), trigger, err.Error())
 			return s.getFavoriteSyncStatus(ctx), err
 		}
+		s.wakeWebDAVSyncFor("favorite")
 	}
 	if len(newlyAdded) > 0 || len(matchedExisting) > 0 {
 		s.syncStateMu.Lock()
