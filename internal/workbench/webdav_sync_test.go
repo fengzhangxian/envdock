@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -170,12 +171,14 @@ func TestWebDAVTwoDevicesSelectiveSyncDeleteAndSettingsIsolation(t *testing.T) {
 	favA := must(t, devA, false, "favorite.save", map[string]any{
 		"name": "内网文档", "url": "https://docs.example.com", "group": "工作", "tags": []string{"doc"},
 	}).(Favorite)
+	dirA := filepath.Join(t.TempDir(), "DeviceAOnly")
+	dirB := filepath.Join(t.TempDir(), "DeviceBDir")
 	must(t, devA, false, "settings.save", map[string]any{
 		"patch": map[string]any{
 			"theme":                  "nord",
 			"fontSize":               17,
 			"everythingInstance":     "DeviceA-EV",
-			"fileSearchPriorityDirs": []string{`D:\DeviceAOnly`},
+			"fileSearchPriorityDirs": []string{dirA},
 		},
 	})
 
@@ -187,7 +190,7 @@ func TestWebDAVTwoDevicesSelectiveSyncDeleteAndSettingsIsolation(t *testing.T) {
 	must(t, devB, false, "settings.save", map[string]any{
 		"patch": map[string]any{
 			"everythingInstance":     "DeviceB-EV",
-			"fileSearchPriorityDirs": []string{`E:\DeviceBDir`},
+			"fileSearchPriorityDirs": []string{dirB},
 		},
 	})
 
@@ -239,7 +242,7 @@ func TestWebDAVTwoDevicesSelectiveSyncDeleteAndSettingsIsolation(t *testing.T) {
 	if bSettings.Theme != "tokyo" || bSettings.FontSize != 18 {
 		t.Fatalf("expected portable settings synced to Device B, got theme=%s fontSize=%d", bSettings.Theme, bSettings.FontSize)
 	}
-	if bSettings.EverythingInstance != "DeviceB-EV" || len(bSettings.FileSearchPriorityDirs) != 1 || bSettings.FileSearchPriorityDirs[0] != `E:\DeviceBDir` {
+	if bSettings.EverythingInstance != "DeviceB-EV" || len(bSettings.FileSearchPriorityDirs) != 1 || bSettings.FileSearchPriorityDirs[0] != dirB {
 		t.Fatalf("machine-local settings on Device B were overwritten: %+v", bSettings)
 	}
 
@@ -607,10 +610,11 @@ func TestWebDAVFreshDeviceLocalOnlySettingsDoesNotOverwriteCloud(t *testing.T) {
 
 	// Later, a brand-new device modifies ONLY machine-local settings (newer timestamp, default portable prefs).
 	time.Sleep(20 * time.Millisecond)
+	newPCDir := filepath.Join(t.TempDir(), "NewPCWork")
 	must(t, newDev, false, "settings.save", map[string]any{
 		"patch": map[string]any{
 			"everythingInstance":     "NewPC-EV",
-			"fileSearchPriorityDirs": []string{`C:\NewPCWork`},
+			"fileSearchPriorityDirs": []string{newPCDir},
 		},
 	})
 
@@ -623,7 +627,7 @@ func TestWebDAVFreshDeviceLocalOnlySettingsDoesNotOverwriteCloud(t *testing.T) {
 	if got.Theme != "tokyo" || got.FontSize != 19 {
 		t.Fatalf("expected cloud theme/fontSize applied, got theme=%s fontSize=%d", got.Theme, got.FontSize)
 	}
-	if got.EverythingInstance != "NewPC-EV" || len(got.FileSearchPriorityDirs) != 1 || got.FileSearchPriorityDirs[0] != `C:\NewPCWork` {
+	if got.EverythingInstance != "NewPC-EV" || len(got.FileSearchPriorityDirs) != 1 || got.FileSearchPriorityDirs[0] != newPCDir {
 		t.Fatalf("expected machine-local settings preserved, got %+v", got)
 	}
 }
