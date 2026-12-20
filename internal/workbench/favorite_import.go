@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"envdock/internal/store"
@@ -743,11 +744,11 @@ func parseChromiumBookmarks(data []byte) ([]ImportCandidate, int, error) {
 				skipped++
 				return
 			}
-			name := truncateUTF8(strings.TrimSpace(node.Name), 200)
+			name := sanitizeImportText(node.Name, 200)
 			if name == "" {
 				name = hostFromURL(rawURL)
 			}
-			group := truncateUTF8(strings.Join(path, " / "), 100)
+			group := sanitizeImportText(strings.Join(path, " / "), 100)
 			items = append(items, ImportCandidate{
 				Name:  name,
 				URL:   rawURL,
@@ -845,7 +846,17 @@ func parseInfinityBackup(data []byte) ([]ImportCandidate, int, error) {
 				skipped++
 				return
 			}
-			name := sanitizeImportText(mapStringField(v, "name", "title"), 200)
+			pageName := sanitizeImportText(mapStringField(v, "name", "title"), 200)
+			bgType := strings.ToLower(strings.TrimSpace(mapStringField(v, "bgType")))
+			bgLabel := cleanInfinityBgText(mapStringField(v, "bgText"))
+			name := pageName
+			desc := ""
+			if shouldPreferInfinityBgText(bgType, bgLabel, pageName) {
+				name = bgLabel
+				if pageName != "" && !strings.EqualFold(compactFold(pageName), compactFold(bgLabel)) {
+					desc = pageName
+				}
+			}
 			if name == "" {
 				name = hostFromURL(rawURL)
 			}
@@ -854,9 +865,10 @@ func parseInfinityBackup(data []byte) ([]ImportCandidate, int, error) {
 				group = truncateUTF8(strings.Join(folderPath, " / "), 100)
 			}
 			items = append(items, ImportCandidate{
-				Name:  name,
-				URL:   rawURL,
-				Group: group,
+				Name:        name,
+				URL:         rawURL,
+				Group:       group,
+				Description: desc,
 			})
 		}
 	}
@@ -1076,8 +1088,106 @@ func nonEmptyArray(v any) ([]any, bool) {
 	return arr, ok && len(arr) > 0
 }
 
+func hasInvisibleFormatRunes(s string) bool {
+	for _, r := range s {
+		if r == 0 || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripInvisibleFormatRunes(s string) string {
+	if !hasInvisibleFormatRunes(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == 0 || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isASCIIWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func cleanInfinityBgText(raw string) string {
+	cleaned := stripInvisibleFormatRunes(raw)
+	if strings.TrimSpace(cleaned) == "" {
+		return ""
+	}
+	lines := strings.FieldsFunc(cleaned, func(r rune) bool {
+		return r == '\r' || r == '\n'
+	})
+	var b strings.Builder
+	var lastRune rune
+	for _, line := range lines {
+		part := strings.Join(strings.Fields(line), " ")
+		if part == "" {
+			continue
+		}
+		firstRune, _ := utf8.DecodeRuneInString(part)
+		if b.Len() > 0 && isASCIIWordRune(lastRune) && isASCIIWordRune(firstRune) {
+			b.WriteByte(' ')
+		}
+		b.WriteString(part)
+		lastRune, _ = utf8.DecodeLastRuneInString(part)
+	}
+	return truncateUTF8(strings.TrimSpace(b.String()), 200)
+}
+
+func compactFold(s string) string {
+	cleaned := stripInvisibleFormatRunes(s)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+func shouldPreferInfinityBgText(bgType, bgLabel, pageName string) bool {
+	if bgLabel == "" {
+		return false
+	}
+	if pageName == "" {
+		return true
+	}
+	if bgType != "" && bgType != "color" {
+		return false
+	}
+	bgFold := compactFold(bgLabel)
+	nameFold := compactFold(pageName)
+	if bgFold == "" || strings.Contains(nameFold, bgFold) {
+		return false
+	}
+	runeCount := 0
+	hasNonASCII := false
+	for _, r := range bgLabel {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		runeCount++
+		if r > unicode.MaxASCII {
+			hasNonASCII = true
+		}
+	}
+	if hasNonASCII {
+		return runeCount >= 2
+	}
+	return runeCount >= 3
+}
+
 func sanitizeImportText(s string, maxBytes int) string {
-	s = strings.ReplaceAll(s, "\x00", "")
+	s = stripInvisibleFormatRunes(s)
 	return truncateUTF8(strings.TrimSpace(s), maxBytes)
 }
 

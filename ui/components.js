@@ -249,10 +249,11 @@ export function segmentedField(name, label, { value, choices = [], full = true }
   return wrapper;
 }
 
-export function radioCardGroup(name, label, { value, choices = [], full = true } = {}) {
+export function radioCardGroup(name, label, { value, choices = [], full = true, ariaLabel = '', columns = 1 } = {}) {
+  const listClasses = ['radio-card-list', columns === 2 && 'radio-card-list-cols-2'].filter(Boolean).join(' ');
   return h('div', { className: ['field', full && 'full'].filter(Boolean).join(' ') },
-    h('span', { className: 'field-group-label' }, label),
-    h('div', { className: 'radio-card-list', role: 'radiogroup', 'aria-label': label },
+    label && h('span', { className: 'field-group-label' }, label),
+    h('div', { className: listClasses, role: 'radiogroup', 'aria-label': ariaLabel || label || name },
       choices.map(([val, title, desc]) => h('label', { className: 'radio-card' },
         h('input', { type: 'radio', name, value: val, checked: val === value }),
         h('span', { className: 'radio-card-copy' },

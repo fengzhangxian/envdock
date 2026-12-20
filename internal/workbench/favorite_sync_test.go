@@ -256,3 +256,106 @@ func TestFavoriteMultiBrowserAndRealTimeFileWatchSync(t *testing.T) {
 		t.Fatal("expected NotifyFavoritesSynced to be invoked after real-time sync")
 	}
 }
+
+func TestFavoriteSyncInfinityBgTextEnrichmentAndDeduplication(t *testing.T) {
+	s, _ := setup(t)
+	fakeLocal := t.TempDir()
+	t.Setenv("LOCALAPPDATA", fakeLocal)
+
+	chromeDefault := testChromeProfileDir(fakeLocal, "Default")
+	leveldbDir := filepath.Join(chromeDefault, "Local Storage", "leveldb")
+	if err := os.MkdirAll(leveldbDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-populate legacy synced Infinity records (including a duplicate URL and a DingTalk zero-width corrupted name)
+	// plus a manually-authored favorite that must never be overwritten.
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "StarHelm Relay · 运维控制台", "url": "https://www.fengzx.net/starhelm-relay/admin/", "group": "Infinity", "tags": []string{"Infinity"},
+	})
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "StarHelm Relay · 运维控制台", "url": "https://www.fengzx.net/starhelm-relay/admin/", "group": "Infinity", "tags": []string{"Infinity", "运维"},
+	})
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "\u200b\u202c\ufeff\u2061\u2062", "url": "https://alidocs.dingtalk.com/i/nodes/abc", "group": "Infinity", "tags": []string{"Infinity"},
+	})
+	must(t, s, false, "favorite.save", map[string]any{
+		"name": "手工自定义名称", "url": "https://custom.example.com/", "group": "自建", "tags": []string{"手动"},
+	})
+
+	extKey := []byte("_chrome-extension://dbfmnekepjoapopniengjbcpnbljalfg\x00\x01store-site")
+	writeInf := func(seq uint64, jsonPayload string) {
+		val := append([]byte{1}, []byte(jsonPayload)...)
+		if err := os.WriteFile(filepath.Join(leveldbDir, "000001.log"), buildTestLevelDBLog(seq, []struct {
+			deleted bool
+			key     []byte
+			val     []byte
+		}{{key: extKey, val: val}}), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInf(1, `{"sites":[[
+		{"type":"web","bgType":"color","bgText":"星舵\n管理后台","name":"StarHelm Relay · 运维控制台","target":"https://www.fengzx.net/starhelm-relay/admin/"},
+		{"type":"web","bgType":"color","bgText":"","name":"\u200b\ufeff需求池文档","target":"https://alidocs.dingtalk.com/i/nodes/abc"},
+		{"type":"web","bgType":"color","bgText":"不会覆盖手工项","name":"Custom Site","target":"https://custom.example.com/"},
+		{"type":"web","bgType":"color","bgText":"赢他生\n产网关","name":"apigw route table","target":"https://apigw-web.pro.yingta.ai/"}
+	]]}`)
+
+	// Verify syncStatus reports InfinityCount and DuplicateCount.
+	st0 := must(t, s, false, "favorite.syncStatus", map[string]any{}).(FavoriteSyncStatus)
+	if st0.DuplicateCount != 1 {
+		t.Fatalf("duplicate count = %d, want 1", st0.DuplicateCount)
+	}
+	if len(st0.AvailableBrowsers) != 1 || st0.AvailableBrowsers[0].InfinityCount != 4 {
+		t.Fatalf("available browsers = %+v, want InfinityCount=4", st0.AvailableBrowsers)
+	}
+
+	// Sync: should add apigw (deterministic ID), upgrade StarHelm + DingTalk names, and leave manual favorite untouched.
+	st1 := must(t, s, false, "favorite.syncNow", map[string]any{}).(FavoriteSyncStatus)
+	if st1.LastAdded != 1 || st1.LastUpdated != 2 || st1.LastSkipped != 1 {
+		t.Fatalf("sync1 status = %+v, want added=1 updated=2 skipped=1", st1)
+	}
+
+	// Deduplicate: should merge the two StarHelm rows (keeping merged tags) and drop duplicate count to 0 without ignoring URL.
+	stDedup := must(t, s, false, "favorite.syncDeduplicate", map[string]any{}).(FavoriteSyncStatus)
+	if stDedup.LastDeduplicated != 1 || stDedup.DuplicateCount != 0 || stDedup.IgnoredCount != 0 {
+		t.Fatalf("dedup status = %+v, want lastDeduplicated=1 duplicateCount=0 ignored=0", stDedup)
+	}
+
+	// Edit Infinity bgText and sync again: should reflect the new bgText without overwriting manual favorite.
+	writeInf(2, `{"sites":[[
+		{"type":"web","bgType":"color","bgText":"星舵控制台","name":"StarHelm Relay · 运维控制台","target":"https://www.fengzx.net/starhelm-relay/admin/"},
+		{"type":"web","bgType":"color","bgText":"","name":"需求池文档","target":"https://alidocs.dingtalk.com/i/nodes/abc"},
+		{"type":"web","bgType":"color","bgText":"不会覆盖手工项","name":"Custom Site","target":"https://custom.example.com/"},
+		{"type":"web","bgType":"color","bgText":"赢他生\n产网关","name":"apigw route table","target":"https://apigw-web.pro.yingta.ai/"}
+	]]}`)
+	st2 := must(t, s, false, "favorite.syncNow", map[string]any{}).(FavoriteSyncStatus)
+	if st2.LastAdded != 0 || st2.LastUpdated != 1 {
+		t.Fatalf("sync2 after bgText edit = %+v, want added=0 updated=1", st2)
+	}
+
+	all, err := list[Favorite](t.Context(), s.store, "favorite")
+	if err != nil || len(all) != 4 {
+		t.Fatalf("favorites after dedup & edit = %+v (err %v)", all, err)
+	}
+	byURL := map[string]Favorite{}
+	for _, f := range all {
+		byURL[canonicalURL(f.URL)] = f
+	}
+	sh := byURL["https://www.fengzx.net/starhelm-relay/admin/"]
+	if sh.Name != "星舵控制台" || sh.Description != "StarHelm Relay · 运维控制台" || !hasFavoriteTag(sh.Tags, "运维") {
+		t.Fatalf("StarHelm favorite = %+v", sh)
+	}
+	dd := byURL["https://alidocs.dingtalk.com/i/nodes/abc"]
+	if dd.Name != "需求池文档" {
+		t.Fatalf("DingTalk favorite = %+v", dd)
+	}
+	custom := byURL["https://custom.example.com"]
+	if custom.Name != "手工自定义名称" || custom.Group != "自建" {
+		t.Fatalf("manual favorite was modified: %+v", custom)
+	}
+	apigw := byURL["https://apigw-web.pro.yingta.ai"]
+	if apigw.ID != syncedFavoriteID("https://apigw-web.pro.yingta.ai") || apigw.Name != "赢他生产网关" || apigw.Description != "apigw route table" {
+		t.Fatalf("apigw favorite = %+v", apigw)
+	}
+}

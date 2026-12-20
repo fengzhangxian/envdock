@@ -73,6 +73,46 @@ func TestParseInfinityBackupVariants(t *testing.T) {
 			t.Fatalf("legacy parse got (%+v, %v)", items, err)
 		}
 	})
+
+	t.Run("Infinity bgText custom icon label and zero-width cleanup", func(t *testing.T) {
+		raw := []byte(`{"sites":[[
+			{"type":"web","bgType":"color","bgText":"星舵\n管理后台","name":"StarHelm Relay · 运维控制台","target":"https://www.fengzx.net/starhelm-relay/admin/"},
+			{"type":"web","bgType":"color","bgText":"赢他生\n产网关","name":"apigw route table","target":"https://apigw-web.pro.yingta.ai/"},
+			{"type":"web","bgType":"color","bgText":"Cl","name":"Claude Code 平台","target":"https://claude.example.com/"},
+			{"type":"web","bgType":"color","bgText":"Minimax","name":"账户钱包 - MiniMax 开放平台","target":"https://platform.minimax.cn/"},
+			{"type":"web","bgType":"color","bgText":"阿里云服务器","name":"","target":"https://ecs.aliyun.com/"},
+			{"type":"web","bgType":"image","bgText":"隐藏文案","name":"图片图标站点","target":"https://img.example.com/"},
+			{"type":"web","bgType":"color","bgText":"","name":"\u200b\u202c\ufeff\u2061\u2062Darwin 需求池","target":"https://alidocs.dingtalk.com/i/nodes/test"}
+		]]}`)
+		items, _, err := parseInfinityBackup(raw)
+		if err != nil {
+			t.Fatalf("parseInfinityBackup failed: %v", err)
+		}
+		if len(items) != 7 {
+			t.Fatalf("got %d items, want 7: %+v", len(items), items)
+		}
+		if items[0].Name != "星舵管理后台" || items[0].Description != "StarHelm Relay · 运维控制台" {
+			t.Fatalf("item[0] = %+v", items[0])
+		}
+		if items[1].Name != "赢他生产网关" || items[1].Description != "apigw route table" {
+			t.Fatalf("item[1] = %+v", items[1])
+		}
+		if items[2].Name != "Claude Code 平台" || items[2].Description != "" {
+			t.Fatalf("short ASCII bgText should not replace name: %+v", items[2])
+		}
+		if items[3].Name != "账户钱包 - MiniMax 开放平台" || items[3].Description != "" {
+			t.Fatalf("contained bgText should not replace name: %+v", items[3])
+		}
+		if items[4].Name != "阿里云服务器" || items[4].Description != "" {
+			t.Fatalf("empty name should fall back to bgText: %+v", items[4])
+		}
+		if items[5].Name != "图片图标站点" || items[5].Description != "" {
+			t.Fatalf("image icon bgText should not replace name: %+v", items[5])
+		}
+		if items[6].Name != "Darwin 需求池" {
+			t.Fatalf("zero-width runes were not stripped: %q", items[6].Name)
+		}
+	})
 }
 
 func TestParseChromiumBookmarks(t *testing.T) {

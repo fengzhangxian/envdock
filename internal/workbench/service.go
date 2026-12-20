@@ -230,7 +230,7 @@ func (s *Service) call(ctx context.Context, action string, raw json.RawMessage, 
 		return s.favorite(ctx, action, raw)
 	case "favorite.importSources", "favorite.importParse", "favorite.importCommit":
 		return s.favoriteImport(ctx, action, raw)
-	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored":
+	case "favorite.syncStatus", "favorite.syncNow", "favorite.syncResetIgnored", "favorite.syncDeduplicate":
 		return s.favoriteSyncAction(ctx, action)
 	case "quick.snapshot", "quick.middlewareStatus", "quick.favicons", "quick.appIcons", "quick.fileIcons", "quick.filePreview", "quick.searchFiles", "quick.launchApp", "quick.openPath", "quick.revealPath", "quick.startFileDrag", "quick.copyFile", "quick.fileAction", "quick.explorerContext", "quick.quickSwitchContext", "quick.refreshApps", "quick.everythingStatus", "quick.startEverything", "quick.installEverything", "quick.everythingIndexOverview", "quick.syncEverythingFolders", "quick.recordUse", "quick.resetUse", "quick.excludeDir", "quick.openURL", "quick.copy", "quick.hide", "quick.resize", "quick.expandDialogDock", "quick.collapseDialogDock", "quick.openMain":
 		return s.quickSearch(ctx, action, raw)

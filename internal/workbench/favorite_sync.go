@@ -2,11 +2,14 @@ package workbench
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -29,6 +32,7 @@ type favoriteSyncDiskState struct {
 	LastSyncAt  string          `json:"lastSyncAt,omitempty"`
 	LastTrigger string          `json:"lastTrigger,omitempty"`
 	LastAdded   int             `json:"lastAdded"`
+	LastUpdated int             `json:"lastUpdated"`
 	LastSkipped int             `json:"lastSkipped"`
 	LastTotal   int             `json:"lastTotal"`
 	LastError   string          `json:"lastError,omitempty"`
@@ -42,6 +46,7 @@ type SyncBrowserInfo struct {
 	HasBookmarks  bool   `json:"hasBookmarks"`
 	HasInfinity   bool   `json:"hasInfinity"`
 	BookmarkCount int    `json:"bookmarkCount"`
+	InfinityCount int    `json:"infinityCount"`
 }
 
 type FavoriteSyncStatus struct {
@@ -58,10 +63,27 @@ type FavoriteSyncStatus struct {
 	LastSyncAt        string            `json:"lastSyncAt,omitempty"`
 	LastTrigger       string            `json:"lastTrigger,omitempty"`
 	LastAdded         int               `json:"lastAdded"`
+	LastUpdated       int               `json:"lastUpdated"`
 	LastSkipped       int               `json:"lastSkipped"`
 	LastTotal         int               `json:"lastTotal"`
 	LastError         string            `json:"lastError,omitempty"`
 	IgnoredCount      int               `json:"ignoredCount"`
+	DuplicateCount    int               `json:"duplicateCount"`
+	LastDeduplicated  int               `json:"lastDeduplicated,omitempty"`
+}
+
+func syncedFavoriteID(canonicalKey string) string {
+	sum := sha256.Sum256([]byte("envdock:favorite-sync:v1:" + canonicalKey))
+	return hex.EncodeToString(sum[:16])
+}
+
+func hasFavoriteTag(tags []string, target string) bool {
+	for _, t := range tags {
+		if strings.EqualFold(strings.TrimSpace(t), target) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeFavoriteSyncMode(raw string) string {
@@ -104,6 +126,7 @@ func discoverSyncBrowsers(localAppData string) []SyncBrowserInfo {
 			Name:         b.Name,
 			ProfileCount: len(profs),
 		}
+		infSeen := make(map[string]bool)
 		for _, profPath := range profs {
 			bmPath := filepath.Join(profPath, "Bookmarks")
 			if data, err := readImportFile(bmPath); err == nil {
@@ -115,7 +138,23 @@ func discoverSyncBrowsers(localAppData string) []SyncBrowserInfo {
 			ldbDir := filepath.Join(profPath, "Local Storage", "leveldb")
 			if st, err := os.Stat(ldbDir); err == nil && st.IsDir() {
 				if vals, err := readLevelDBLatestValues(ldbDir, isInfinityStoreSiteKey); err == nil && len(vals) > 0 {
-					info.HasInfinity = true
+					for _, raw := range vals {
+						txt := strings.TrimSpace(decodeChromeLocalStorageValue(raw))
+						if txt == "" {
+							continue
+						}
+						if items, _, err := parseInfinityBackup([]byte(txt)); err == nil && len(items) > 0 {
+							for _, item := range items {
+								if key := canonicalURL(item.URL); key != "" {
+									infSeen[key] = true
+								}
+							}
+						}
+					}
+					if len(infSeen) > 0 {
+						info.HasInfinity = true
+						info.InfinityCount = len(infSeen)
+					}
 				}
 			}
 		}
@@ -156,6 +195,8 @@ func (s *Service) favoriteSyncAction(ctx context.Context, action string) (any, e
 	case "favorite.syncResetIgnored":
 		s.resetFavoriteSyncIgnored()
 		return s.getFavoriteSyncStatus(ctx), nil
+	case "favorite.syncDeduplicate":
+		return s.DeduplicateFavorites(ctx)
 	default:
 		return nil, errors.New("未知收藏同步操作")
 	}
@@ -210,6 +251,7 @@ func (s *Service) loadFavoriteSyncStateLocked() {
 	s.syncStatus.LastSyncAt = loaded.LastSyncAt
 	s.syncStatus.LastTrigger = loaded.LastTrigger
 	s.syncStatus.LastAdded = loaded.LastAdded
+	s.syncStatus.LastUpdated = loaded.LastUpdated
 	s.syncStatus.LastSkipped = loaded.LastSkipped
 	s.syncStatus.LastTotal = loaded.LastTotal
 	s.syncStatus.LastError = loaded.LastError
@@ -308,6 +350,7 @@ func (s *Service) getFavoriteSyncStatus(ctx context.Context) FavoriteSyncStatus 
 	}
 	browsers := normalizeFavoriteSyncBrowsers(cfg.FavoriteSyncBrowsers)
 	available := discoverSyncBrowsers(browserDataBaseDir())
+	dupCount := s.countDuplicateFavorites(ctx)
 
 	s.syncStateMu.Lock()
 	defer s.syncStateMu.Unlock()
@@ -321,7 +364,155 @@ func (s *Service) getFavoriteSyncStatus(ctx context.Context) FavoriteSyncStatus 
 	st.ChromeBookmarks = cfg.FavoriteSyncChromeBookmarks
 	st.ChromeInfinity = cfg.FavoriteSyncChromeInfinity
 	st.IgnoredCount = len(s.syncState.IgnoredURLs)
+	st.DuplicateCount = dupCount
 	return st
+}
+
+func (s *Service) countDuplicateFavorites(ctx context.Context) int {
+	favs, err := list[Favorite](ctx, s.store, "favorite")
+	if err != nil || len(favs) <= 1 {
+		return 0
+	}
+	seen := make(map[string]bool, len(favs))
+	dups := 0
+	for _, fav := range favs {
+		key := canonicalURL(fav.URL)
+		if key == "" {
+			continue
+		}
+		if seen[key] {
+			dups++
+		} else {
+			seen[key] = true
+		}
+	}
+	return dups
+}
+
+func pickPrimaryFavorite(canonicalKey string, group []Favorite) int {
+	detID := syncedFavoriteID(canonicalKey)
+	score := func(f Favorite) int {
+		sc := 0
+		cleanName := sanitizeImportText(f.Name, 200)
+		if cleanName != "" && !hasInvisibleFormatRunes(f.Name) {
+			sc += 20
+		}
+		if cleanName != "" && !strings.EqualFold(cleanName, hostFromURL(f.URL)) {
+			sc += 10
+		}
+		if strings.TrimSpace(f.Description) != "" {
+			sc += 15
+		}
+		grp := strings.TrimSpace(f.Group)
+		if grp != "" && !strings.EqualFold(grp, "Infinity") {
+			sc += 8
+		} else if grp != "" {
+			sc += 2
+		}
+		if !hasFavoriteTag(f.Tags, "Infinity") && len(f.Tags) > 0 {
+			sc += 6
+		}
+		sc += min(len(f.Tags), 5)
+		if f.ID == detID {
+			sc += 4
+		}
+		return sc
+	}
+	bestIdx := 0
+	bestScore := score(group[0])
+	for i := 1; i < len(group); i++ {
+		sc := score(group[i])
+		if sc > bestScore || (sc == bestScore && group[i].ID < group[bestIdx].ID) {
+			bestIdx = i
+			bestScore = sc
+		}
+	}
+	return bestIdx
+}
+
+// DeduplicateFavorites merges duplicate favorite records that share the same
+// canonical URL, preserving tags/descriptions/groups and deleting redundant IDs
+// without adding their URLs to the sync ignored list.
+func (s *Service) DeduplicateFavorites(ctx context.Context) (FavoriteSyncStatus, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	favs, err := list[Favorite](ctx, s.store, "favorite")
+	if err != nil {
+		return s.getFavoriteSyncStatus(ctx), err
+	}
+	byURL := make(map[string][]Favorite, len(favs))
+	var urlOrder []string
+	for _, fav := range favs {
+		key := canonicalURL(fav.URL)
+		if key == "" {
+			continue
+		}
+		if _, ok := byURL[key]; !ok {
+			urlOrder = append(urlOrder, key)
+		}
+		byURL[key] = append(byURL[key], fav)
+	}
+
+	var (
+		updates   []store.Record
+		removeIDs []string
+	)
+	for _, key := range urlOrder {
+		group := byURL[key]
+		if len(group) <= 1 {
+			continue
+		}
+		keepIdx := pickPrimaryFavorite(key, group)
+		kept := group[keepIdx]
+		changed := false
+		for i, dup := range group {
+			if i == keepIdx {
+				continue
+			}
+			removeIDs = append(removeIDs, dup.ID)
+			mergedTags := mergeTags(kept.Tags, dup.Tags)
+			if len(mergedTags) != len(kept.Tags) {
+				kept.Tags = mergedTags
+				changed = true
+			}
+			if strings.TrimSpace(kept.Description) == "" && strings.TrimSpace(dup.Description) != "" {
+				kept.Description = sanitizeImportText(dup.Description, 8192)
+				changed = true
+			}
+			if (strings.TrimSpace(kept.Group) == "" || strings.EqualFold(strings.TrimSpace(kept.Group), "Infinity")) &&
+				strings.TrimSpace(dup.Group) != "" && !strings.EqualFold(strings.TrimSpace(dup.Group), "Infinity") {
+				kept.Group = sanitizeImportText(dup.Group, 100)
+				changed = true
+			}
+			if hasInvisibleFormatRunes(kept.Name) && !hasInvisibleFormatRunes(dup.Name) && strings.TrimSpace(dup.Name) != "" {
+				kept.Name = sanitizeImportText(dup.Name, 200)
+				changed = true
+			}
+		}
+		if changed {
+			rec, recErr := record("favorite", kept.ID, kept)
+			if recErr != nil {
+				return s.getFavoriteSyncStatus(ctx), recErr
+			}
+			updates = append(updates, rec)
+		}
+	}
+
+	if len(updates) > 0 {
+		if err := s.store.PutBatch(ctx, updates); err != nil {
+			return s.getFavoriteSyncStatus(ctx), err
+		}
+	}
+	if len(removeIDs) > 0 {
+		sort.Strings(removeIDs)
+		if err := s.store.Delete(ctx, "favorite", removeIDs); err != nil {
+			return s.getFavoriteSyncStatus(ctx), err
+		}
+	}
+	st := s.getFavoriteSyncStatus(ctx)
+	st.LastDeduplicated = len(removeIDs)
+	return st, nil
 }
 
 // SyncFavoritesNow performs a one-way incremental deduplicated sync from all
@@ -356,10 +547,12 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 	selectedRoots := selectedSyncBrowserRoots(localAppData, cfg.FavoriteSyncBrowsers)
 
 	type mergedCandidate struct {
-		name  string
-		url   string
-		group string
-		tags  []string
+		name         string
+		url          string
+		group        string
+		description  string
+		tags         []string
+		fromInfinity bool
 	}
 	mergedByURL := make(map[string]*mergedCandidate)
 	order := make([]string, 0)
@@ -378,25 +571,49 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 			name = hostFromURL(rawURL)
 		}
 		group := sanitizeImportText(item.Group, 100)
+		desc := sanitizeImportText(item.Description, 8192)
 		tags := normalizeImportTags(item.Tags, sourceTag)
 
 		if existing, ok := mergedByURL[key]; ok {
 			if preferMeta {
-				if name != "" {
-					existing.name = name
+				if existing.fromInfinity {
+					// Preserve richer Infinity custom bgText/description and specific folder groups across browsers.
+					if desc != "" || existing.description == "" {
+						if name != "" {
+							existing.name = name
+						}
+						if desc != "" {
+							existing.description = desc
+						}
+					}
+					if group != "" && (!strings.EqualFold(group, "Infinity") || existing.group == "") {
+						existing.group = group
+					}
+				} else {
+					if name != "" {
+						existing.name = name
+					}
+					if group != "" {
+						existing.group = group
+					}
+					if desc != "" {
+						existing.description = desc
+					}
+					existing.fromInfinity = true
 				}
-				if group != "" {
-					existing.group = group
-				}
+			} else if existing.description == "" && desc != "" {
+				existing.description = desc
 			}
 			existing.tags = mergeTags(existing.tags, tags)
 			return
 		}
 		mergedByURL[key] = &mergedCandidate{
-			name:  name,
-			url:   rawURL,
-			group: group,
-			tags:  tags,
+			name:         name,
+			url:          rawURL,
+			group:        group,
+			description:  desc,
+			tags:         tags,
+			fromInfinity: preferMeta,
 		}
 		order = append(order, key)
 	}
@@ -452,12 +669,14 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 
 	existingFavs, err := list[Favorite](ctx, s.store, "favorite")
 	if err != nil {
-		s.recordSyncOutcome(0, 0, len(order), trigger, err.Error())
+		s.recordSyncOutcome(0, 0, 0, len(order), trigger, err.Error())
 		return s.getFavoriteSyncStatus(ctx), err
 	}
-	existingURLs := make(map[string]bool, len(existingFavs))
+	existingByURL := make(map[string][]Favorite, len(existingFavs))
 	for _, fav := range existingFavs {
-		existingURLs[canonicalURL(fav.URL)] = true
+		if key := canonicalURL(fav.URL); key != "" {
+			existingByURL[key] = append(existingByURL[key], fav)
+		}
 	}
 
 	s.syncStateMu.Lock()
@@ -470,30 +689,48 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 	var (
 		batch           []store.Record
 		newlyAdded      []string
+		updatedCount    int
 		matchedExisting []string
 		skipped         int
 	)
 	for _, key := range order {
-		if existingURLs[key] {
+		cand := mergedByURL[key]
+		if existingList, exists := existingByURL[key]; exists {
 			matchedExisting = append(matchedExisting, key)
-			skipped++
+			enrichedAny := false
+			for _, prev := range existingList {
+				if upgraded, ok := enrichSyncedFavorite(prev, cand.name, cand.description, cand.tags, cand.fromInfinity); ok {
+					rec, recErr := record("favorite", upgraded.ID, upgraded)
+					if recErr != nil {
+						s.recordSyncOutcome(0, 0, skipped, len(order), trigger, recErr.Error())
+						return s.getFavoriteSyncStatus(ctx), recErr
+					}
+					batch = append(batch, rec)
+					enrichedAny = true
+				}
+			}
+			if enrichedAny {
+				updatedCount++
+			} else {
+				skipped++
+			}
 			continue
 		}
 		if ignoredSnapshot[key] {
 			skipped++
 			continue
 		}
-		cand := mergedByURL[key]
 		fav := Favorite{
-			ID:    newID(),
-			Name:  cand.name,
-			URL:   cand.url,
-			Group: cand.group,
-			Tags:  cand.tags,
+			ID:          syncedFavoriteID(key),
+			Name:        cand.name,
+			URL:         cand.url,
+			Group:       cand.group,
+			Tags:        cand.tags,
+			Description: cand.description,
 		}
 		rec, recErr := record("favorite", fav.ID, fav)
 		if recErr != nil {
-			s.recordSyncOutcome(0, skipped, len(order), trigger, recErr.Error())
+			s.recordSyncOutcome(0, 0, skipped, len(order), trigger, recErr.Error())
 			return s.getFavoriteSyncStatus(ctx), recErr
 		}
 		batch = append(batch, rec)
@@ -505,7 +742,7 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 
 	if len(batch) > 0 {
 		if err := s.store.PutBatch(ctx, batch); err != nil {
-			s.recordSyncOutcome(0, skipped, len(order), trigger, err.Error())
+			s.recordSyncOutcome(0, 0, skipped, len(order), trigger, err.Error())
 			return s.getFavoriteSyncStatus(ctx), err
 		}
 		s.wakeWebDAVSyncFor("favorite")
@@ -521,14 +758,66 @@ func (s *Service) syncFavoritesWithTrigger(ctx context.Context, trigger string) 
 		s.syncStateMu.Unlock()
 	}
 
-	s.recordSyncOutcome(len(batch), skipped, len(order), trigger, "")
-	if len(batch) > 0 && trigger != "manual" && s.platform != nil {
-		s.platform.NotifyFavoritesSynced(len(batch))
+	s.recordSyncOutcome(len(newlyAdded), updatedCount, skipped, len(order), trigger, "")
+	if (len(newlyAdded) > 0 || updatedCount > 0) && trigger != "manual" && s.platform != nil {
+		s.platform.NotifyFavoritesSynced(len(newlyAdded) + updatedCount)
 	}
 	return s.getFavoriteSyncStatus(ctx), nil
 }
 
-func (s *Service) recordSyncOutcome(added, skipped, total int, trigger, errMsg string) {
+// enrichSyncedFavorite updates previously auto-synced Infinity favorites when
+// Infinity provides a custom bgText label (or cleans DingTalk zero-width
+// watermarks / empty hostname fallbacks) without ever overwriting manually
+// authored favorites.
+func enrichSyncedFavorite(prev Favorite, candName, candDesc string, candTags []string, fromInfinity bool) (Favorite, bool) {
+	isInfinityFav := hasFavoriteTag(prev.Tags, "Infinity") || strings.EqualFold(strings.TrimSpace(prev.Group), "Infinity")
+	hasCorruptName := hasInvisibleFormatRunes(prev.Name)
+	if !hasCorruptName && (!fromInfinity || !isInfinityFav) {
+		return prev, false
+	}
+
+	next := prev
+	changed := false
+	prevNameFold := compactFold(prev.Name)
+	prevDescTrim := strings.TrimSpace(prev.Description)
+	prevHost := hostFromURL(prev.URL)
+
+	if hasCorruptName && candName != "" {
+		next.Name = candName
+		if prevDescTrim == "" && candDesc != "" {
+			next.Description = candDesc
+		}
+		changed = true
+	} else if fromInfinity && isInfinityFav {
+		switch {
+		case candDesc != "" && prevDescTrim == "" &&
+			(prevNameFold == compactFold(candDesc) || strings.EqualFold(strings.TrimSpace(prev.Name), prevHost) || prevNameFold == ""):
+			// Upgrade legacy Infinity import from webpage title to custom bgText + original title in description.
+			next.Name = candName
+			next.Description = candDesc
+			changed = true
+		case candDesc != "" && prevDescTrim != "" && compactFold(prevDescTrim) == compactFold(candDesc) && prev.Name != candName:
+			// Reflect user edits to Infinity custom bgText when description still matches the webpage title.
+			next.Name = candName
+			changed = true
+		case strings.EqualFold(strings.TrimSpace(prev.Name), prevHost) && candName != "" && !strings.EqualFold(candName, prevHost):
+			// Upgrade hostname fallback (when Infinity page name was empty) to bgText/title.
+			next.Name = candName
+			if prevDescTrim == "" && candDesc != "" {
+				next.Description = candDesc
+			}
+			changed = true
+		}
+	}
+
+	if !changed {
+		return prev, false
+	}
+	next.Tags = mergeTags(prev.Tags, candTags)
+	return next, true
+}
+
+func (s *Service) recordSyncOutcome(added, updated, skipped, total int, trigger, errMsg string) {
 	now := time.Now().Format(time.RFC3339)
 	s.syncStateMu.Lock()
 	defer s.syncStateMu.Unlock()
@@ -537,12 +826,14 @@ func (s *Service) recordSyncOutcome(added, skipped, total int, trigger, errMsg s
 	s.syncStatus.LastSyncAt = now
 	s.syncStatus.LastTrigger = trigger
 	s.syncStatus.LastAdded = added
+	s.syncStatus.LastUpdated = updated
 	s.syncStatus.LastSkipped = skipped
 	s.syncStatus.LastTotal = total
 	s.syncStatus.LastError = errMsg
 	s.syncState.LastSyncAt = now
 	s.syncState.LastTrigger = trigger
 	s.syncState.LastAdded = added
+	s.syncState.LastUpdated = updated
 	s.syncState.LastSkipped = skipped
 	s.syncState.LastTotal = total
 	s.syncState.LastError = errMsg
