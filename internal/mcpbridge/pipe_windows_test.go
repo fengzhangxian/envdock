@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -282,10 +283,11 @@ func TestLocalPipeSecurityAndCapacity(t *testing.T) {
 			windows.CloseHandle(h)
 		}
 	}()
-	for len(handles) < maxConnections {
+	const concurrentClients = 24
+	for len(handles) < concurrentClients {
 		h, err := testOpen(endpoint)
 		if errors.Is(err, windows.ERROR_PIPE_BUSY) {
-			// The readiness probe may still be disconnecting.
+			// A listener worker may still be creating its replacement pipe instance.
 			select {
 			case <-ctx.Done():
 				t.Fatalf("connect #%d: %v", len(handles)+1, err)
@@ -298,11 +300,8 @@ func TestLocalPipeSecurityAndCapacity(t *testing.T) {
 		}
 		handles = append(handles, h)
 	}
-	if h, err := testOpen(endpoint); !errors.Is(err, windows.ERROR_PIPE_BUSY) {
-		if err == nil {
-			windows.CloseHandle(h)
-		}
-		t.Fatalf("excess connection not rejected: %v", err)
+	if err := Serve(ctx, endpoint, nil, nil); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("duplicate pipe server under load: %v", err)
 	}
 	sd, err := windows.GetSecurityInfo(handles[0], windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -409,5 +408,98 @@ func TestFramesDoNotTruncate(t *testing.T) {
 				t.Fatalf("frame missing bytes: length=%d error=%v", len(out), err)
 			}
 		})
+	}
+}
+
+func TestUnlimitedConcurrentProxySessions(t *testing.T) {
+	t.Parallel()
+	endpoint, _, _ := testServe(t, []Tool{{Name: "echo"}}, func(_ context.Context, _ string, args json.RawMessage) (any, error) {
+		return map[string]any{"echo": string(args)}, nil
+	})
+
+	const clients = 16
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var ready sync.WaitGroup
+	ready.Add(clients)
+	release := make(chan struct{})
+	errCh := make(chan error, clients)
+
+	for i := range clients {
+		go func(id int) {
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			defer inR.Close()
+			defer inW.Close()
+			defer outR.Close()
+			defer outW.Close()
+			defer context.AfterFunc(ctx, func() {
+				_ = inR.CloseWithError(ctx.Err())
+				_ = outR.CloseWithError(ctx.Err())
+			})()
+
+			proxyDone := make(chan error, 1)
+			go func() {
+				err := Proxy(ctx, endpoint, inR, outW)
+				_ = outW.Close()
+				proxyDone <- err
+			}()
+
+			payload := setup + fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"client":%d}}}`+"\n", id)
+			if _, err := io.WriteString(inW, payload); err != nil {
+				ready.Done()
+				errCh <- fmt.Errorf("client %d write: %w", id, err)
+				return
+			}
+
+			rd := bufio.NewReader(outR)
+			// Expect initialize response + tools/call response.
+			for range 2 {
+				line, err := rd.ReadString('\n')
+				if err != nil {
+					ready.Done()
+					errCh <- fmt.Errorf("client %d read: %w", id, err)
+					return
+				}
+				if !strings.Contains(line, `"jsonrpc":"2.0"`) {
+					ready.Done()
+					errCh <- fmt.Errorf("client %d unexpected response: %q", id, line)
+					return
+				}
+			}
+
+			// Hold every session open until all clients have succeeded simultaneously.
+			ready.Done()
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			_ = inW.Close()
+			if err := <-proxyDone; err != nil {
+				errCh <- fmt.Errorf("client %d proxy exit: %w", id, err)
+				return
+			}
+			errCh <- nil
+		}(i)
+	}
+
+	readyDone := make(chan struct{})
+	go func() {
+		ready.Wait()
+		close(readyDone)
+	}()
+	select {
+	case <-readyDone:
+		close(release)
+	case <-ctx.Done():
+		close(release)
+		t.Fatal("timed out waiting for all concurrent MCP sessions")
+	}
+
+	for range clients {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -16,13 +16,12 @@ import (
 )
 
 const (
-	maxConnections = 8
-	maxCalls       = 8
-	maxFrame       = 1 << 20 // bytes, including newline
-	callTimeout    = 30 * time.Second
-	writeTimeout   = 10 * time.Second
-	initTimeout    = 10 * time.Second
-	latestVersion  = "2025-11-25"
+	maxCalls      = 8
+	maxFrame      = 1 << 20 // bytes, including newline
+	callTimeout   = 30 * time.Second
+	writeTimeout  = 10 * time.Second
+	initTimeout   = 10 * time.Second
+	latestVersion = "2025-11-25"
 )
 
 // Tool is an entry in the tool allowlist. A nil InputSchema means an object

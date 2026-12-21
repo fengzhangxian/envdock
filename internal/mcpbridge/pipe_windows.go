@@ -21,6 +21,7 @@ import (
 const (
 	pipePrefix      = `\\.\pipe\`
 	busyConnectWait = 250 * time.Millisecond
+	acceptWorkers   = 4
 )
 
 var (
@@ -214,15 +215,19 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 	}
 	sa := windows.SecurityAttributes{SecurityDescriptor: descriptor}
 	sa.Length = uint32(unsafe.Sizeof(sa))
-	// Keep all instances open and reuse each handle between clients. The first
-	// instance flag fails closed if the name is already served or squatted.
-	handles := make([]windows.Handle, 0, maxConnections)
-	for i := 0; i < maxConnections; i++ {
+	// Create a small pool of concurrent listener instances and spawn a fresh
+	// pipe instance on demand for every accepted client (PIPE_UNLIMITED_INSTANCES).
+	// The first instance flag fails closed if the name is already served or squatted.
+	createPipe := func(first bool) (windows.Handle, error) {
 		mode := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
-		if i == 0 {
+		if first {
 			mode |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 		}
-		h, err := windows.CreateNamedPipe(name, mode, windows.PIPE_REJECT_REMOTE_CLIENTS, maxConnections, 4096, 4096, 0, &sa)
+		return windows.CreateNamedPipe(name, mode, windows.PIPE_REJECT_REMOTE_CLIENTS, windows.PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, &sa)
+	}
+	handles := make([]windows.Handle, 0, acceptWorkers)
+	for i := 0; i < acceptWorkers; i++ {
+		h, err := createPipe(i == 0)
 		if err != nil {
 			for _, handle := range handles {
 				_ = windows.CloseHandle(handle)
@@ -234,17 +239,16 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var wg sync.WaitGroup
-	failures := make(chan error, maxConnections)
+	failures := make(chan error, acceptWorkers)
 	for _, h := range handles {
 		wg.Add(1)
-		go func() {
+		go func(listener windows.Handle) {
 			defer wg.Done()
-			defer windows.CloseHandle(h)
-			if err := s.servePipe(ctx, h); err != nil && ctx.Err() == nil {
+			if err := s.acceptLoop(ctx, listener, createPipe, &wg); err != nil && ctx.Err() == nil {
 				failures <- err
 				stop()
 			}
-		}()
+		}(h)
 	}
 	wg.Wait()
 	select {
@@ -255,7 +259,12 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 	}
 }
 
-func (s *server) servePipe(ctx context.Context, h windows.Handle) error {
+func (s *server) acceptLoop(ctx context.Context, h windows.Handle, createPipe func(first bool) (windows.Handle, error), wg *sync.WaitGroup) error {
+	defer func() {
+		if h != windows.InvalidHandle {
+			_ = windows.CloseHandle(h)
+		}
+	}()
 	for ctx.Err() == nil {
 		_, err := pipeIO(ctx, h, func(o *windows.Overlapped, _ *uint32) error { return windows.ConnectNamedPipe(h, o) })
 		switch {
@@ -263,25 +272,48 @@ func (s *server) servePipe(ctx context.Context, h windows.Handle) error {
 			return nil
 		case errors.Is(err, windows.ERROR_NO_DATA):
 			// A client opened and closed before ConnectNamedPipe ran.
-		case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
-			p := pipe{h}
-			peer := inspectPipeCaller(h)
-			if s.runWithPeer(ctx, peer, p.read, p.write) {
-				// DisconnectNamedPipe discards unread output. On orderly EOF,
-				// wait until the proxy consumes the EOF marker and closes.
-				wait, cancel := context.WithTimeout(ctx, writeTimeout)
-				var b [1]byte
-				_, _ = p.read(wait, b[:])
-				cancel()
+			if err := windows.DisconnectNamedPipe(h); err != nil && !errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+				return fmt.Errorf("disconnect MCP pipe: %w", err)
 			}
+		case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
+			if ctx.Err() != nil {
+				_ = windows.DisconnectNamedPipe(h)
+				return nil
+			}
+			// Create the replacement listener while h is still open so the pipe
+			// name always keeps at least one open handle against squatting.
+			next, createErr := createPipe(false)
+			if createErr != nil {
+				_ = windows.DisconnectNamedPipe(h)
+				return fmt.Errorf("create MCP pipe: %w", createErr)
+			}
+			conn := h
+			h = next
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.serveConn(ctx, conn)
+			}()
 		default:
 			return fmt.Errorf("accept MCP pipe: %w", err)
 		}
-		if err := windows.DisconnectNamedPipe(h); err != nil && !errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
-			return fmt.Errorf("disconnect MCP pipe: %w", err)
-		}
 	}
 	return nil
+}
+
+func (s *server) serveConn(ctx context.Context, h windows.Handle) {
+	defer windows.CloseHandle(h)
+	p := pipe{h}
+	peer := inspectPipeCaller(h)
+	if s.runWithPeer(ctx, peer, p.read, p.write) {
+		// DisconnectNamedPipe discards unread output. On orderly EOF,
+		// wait until the proxy consumes the EOF marker and closes.
+		wait, cancel := context.WithTimeout(ctx, writeTimeout)
+		var b [1]byte
+		_, _ = p.read(wait, b[:])
+		cancel()
+	}
+	_ = windows.DisconnectNamedPipe(h)
 }
 
 // Proxy connects one stdio session to an already running workbench. Streams

@@ -74,7 +74,6 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 	if err != nil {
 		return err
 	}
-	sem := make(chan struct{}, maxConnections)
 	var wg sync.WaitGroup
 
 	for {
@@ -85,17 +84,13 @@ func Serve(ctx context.Context, endpoint string, tools []Tool, call func(context
 			}
 			continue
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			_ = conn.Close()
-			wg.Wait()
-			return nil
+			break
 		}
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			defer func() { <-sem }()
 			defer c.Close()
 
 			peer := inspectUnixCaller(c)
