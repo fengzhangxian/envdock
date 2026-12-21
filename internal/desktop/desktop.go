@@ -130,8 +130,9 @@ func Run(assets fs.FS, options Options, call func(context.Context, string, json.
 			return
 		}
 		// 失去焦点时 Windows 会把 Acrylic 画成实色；保持激活外观，
-		// 让窗口在后台仍然是磨砂透明。
+		// 并通过原生 WM_NCACTIVATE 子类化让窗口在后台也始终保持磨砂透明。
 		win.SetActiveAppearance(true)
+		winsys.KeepBackdropActive(win.NativeHandle())
 		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
 			if !isFrontendURL(e.URL) {
 				e.PreventDefault()

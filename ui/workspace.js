@@ -17,11 +17,11 @@ function listSort(state, refresh) {
 
 function editFavorite(ctx, { groups, tags }, item) {
   const fields = h('div', { className: 'dialog-sections' },
-    formSection('网址信息', '自动匹配网站图标，支持快捷搜索直达', formGrid(
+    formSection({ title: '网址信息', subtitle: '自动匹配网站图标，支持快捷搜索直达', icon: 'globe', tone: 'blue' }, formGrid(
       field('name', '名称', { required: true, full: true, value: item?.name, placeholder: '例如 云效控制台' }),
       field('url', '网页地址', { type: 'url', required: true, full: true, mono: true, value: item?.url, placeholder: 'https://example.com' }),
     )),
-    formSection('整理与备注', '用于卡片分组、筛选和关键词搜索', formGrid(
+    formSection({ title: '整理与备注', subtitle: '用于卡片分组、筛选和关键词搜索', icon: 'layers', tone: 'violet' }, formGrid(
       comboField('group', '分组', { value: item?.group, options: groups, presets: groups.slice(0, 6), placeholder: '选择或输入分组' }),
       comboField('tags', '标签', { value: item?.tags?.join(', '), options: tags, placeholder: '多个标签用逗号分隔' }),
       field('description', '说明', { full: true, multiline: true, compact: true, value: item?.description, placeholder: '可选备注' }),
@@ -704,36 +704,42 @@ async function favoriteSyncDialog(ctx) {
   }
   const browserRows = available.map((b) => {
     const id = String(b.id).toLowerCase();
+    const badgeSpec = importBrowserBadgeSpec(b.name, 'browser');
+    const badgeEl = badgeSpec.icon
+      ? h('span', { className: 'import-row-badge', 'data-tone': badgeSpec.tone, 'aria-hidden': 'true' }, iconGlyph(badgeSpec.icon, 13))
+      : h('span', { className: 'import-row-badge', 'data-tone': badgeSpec.tone, 'aria-hidden': 'true' }, badgeSpec.glyph);
     const pills = [];
     if (b.hasBookmarks) {
-      pills.push(h('span', { className: 'sync-browser-pill' }, `书签 ${b.bookmarkCount}`));
+      pills.push(h('span', { className: 'sync-browser-pill mono' }, `书签 ${b.bookmarkCount}`));
     }
     if (b.hasInfinity) {
       const infLabel = b.infinityCount > 0 ? `Infinity ${b.infinityCount}` : 'Infinity';
-      pills.push(h('span', { className: 'sync-browser-pill is-accent' }, infLabel));
+      pills.push(h('span', { className: 'sync-browser-pill is-accent mono' }, infLabel));
     }
     if (!pills.length) {
-      pills.push(h('span', { className: 'sync-browser-pill' }, `${b.profileCount} 个配置`));
+      pills.push(h('span', { className: 'sync-browser-pill mono' }, `${b.profileCount} 个配置`));
     }
     return h('label', { className: 'sync-browser-card' },
       h('span', { className: 'sync-browser-head' },
-        h('input', { type: 'checkbox', name: 'favoriteSyncBrowser', value: id, checked: selectedSet.has(id) }),
+        badgeEl,
         h('span', { className: 'sync-browser-name' }, b.name),
-        b.profileCount > 1 && h('span', { className: 'sync-browser-profiles' }, `${b.profileCount} 配置`),
+        b.profileCount > 1 && h('span', { className: 'sync-browser-profiles mono' }, `${b.profileCount} 配置`),
+        h('input', { type: 'checkbox', name: 'favoriteSyncBrowser', value: id, checked: selectedSet.has(id) }),
       ),
       h('span', { className: 'sync-browser-pills' }, ...pills),
     );
   });
   const browserGrid = browserRows.length
     ? h('div', { className: 'sync-browser-grid' }, ...browserRows)
-    : h('p', { className: 'muted' }, '未在本机检测到已安装的 Chromium 浏览器配置。');
+    : h('p', { className: 'import-source-empty muted' }, '未在本机检测到已安装的 Chromium 浏览器配置。');
 
-  const syncTypeCard = (name, title, desc, isChecked) => h('label', { className: 'sync-type-card' },
-    h('input', { type: 'checkbox', name, checked: Boolean(isChecked) }),
+  const syncTypeCard = (name, title, desc, isChecked, iconName, tone) => h('label', { className: 'sync-type-card' },
+    h('span', { className: 'sync-type-icon', 'data-tone': tone, 'aria-hidden': 'true' }, iconGlyph(iconName, 14)),
     h('span', { className: 'sync-type-copy' },
       h('strong', {}, title),
       h('small', { className: 'muted' }, desc),
     ),
+    h('input', { type: 'checkbox', name, checked: Boolean(isChecked) }),
   );
   const syncTypeBlock = h('div', { className: 'sync-type-block' },
     h('div', { className: 'sync-type-head' },
@@ -741,8 +747,8 @@ async function favoriteSyncDialog(ctx) {
       h('small', { className: 'muted' }, '至少勾选一项'),
     ),
     h('div', { className: 'sync-type-grid' },
-      syncTypeCard('favoriteSyncChromeBookmarks', '浏览器书签', '同步书签栏与文件夹层级分组', status.chromeBookmarks),
-      syncTypeCard('favoriteSyncChromeInfinity', 'Infinity 新标签页', '优先保留图标自定义名称，网页原标题写入备注', status.chromeInfinity),
+      syncTypeCard('favoriteSyncChromeBookmarks', '浏览器书签', '同步书签栏与文件夹层级分组', status.chromeBookmarks, 'bookmark', 'blue'),
+      syncTypeCard('favoriteSyncChromeInfinity', 'Infinity 新标签页', '优先保留图标自定义名称，网页原标题写入备注', status.chromeInfinity, 'sparkles', 'violet'),
     ),
   );
 
@@ -774,42 +780,46 @@ async function favoriteSyncDialog(ctx) {
     .map((el) => el.value)
     .filter(Boolean);
 
-  const syncNowBtn = button('立即同步一次', async () => {
-    syncNowBtn.disabled = true;
-    const prevText = syncNowBtn.textContent;
-    syncNowBtn.textContent = '正在同步…';
-    try {
-      const form = syncNowBtn.closest('form');
-      const data = new FormData(form);
-      const browsers = collectBrowsers(form);
-      const patch = {
-        favoriteSyncBrowsers: browsers,
-        favoriteSyncMode: valueOf(data, 'favoriteSyncMode') || 'watch',
-        favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
-        favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
-      };
-      if (!patch.favoriteSyncBrowsers.length) {
-        throw new Error('请至少选择一个浏览器。');
+  const syncNowLabel = h('span', {}, '立即同步一次');
+  const syncNowBtn = h('button', {
+    type: 'button',
+    className: 'sync-action-btn',
+    onClick: async () => {
+      syncNowBtn.disabled = true;
+      syncNowLabel.textContent = '正在同步…';
+      try {
+        const form = syncNowBtn.closest('form');
+        const data = new FormData(form);
+        const browsers = collectBrowsers(form);
+        const patch = {
+          favoriteSyncBrowsers: browsers,
+          favoriteSyncMode: valueOf(data, 'favoriteSyncMode') || 'watch',
+          favoriteSyncChromeBookmarks: checked(data, 'favoriteSyncChromeBookmarks'),
+          favoriteSyncChromeInfinity: checked(data, 'favoriteSyncChromeInfinity'),
+        };
+        if (!patch.favoriteSyncBrowsers.length) {
+          throw new Error('请至少选择一个浏览器。');
+        }
+        if (!patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
+          throw new Error('请至少勾选一种同步内容（书签或 Infinity）。');
+        }
+        await ctx.call('settings.save', { patch });
+        const fresh = await ctx.call('favorite.syncNow');
+        status = fresh;
+        renderStatus(fresh);
+        ctx.notify(formatFavoriteSyncToast(fresh));
+        if (fresh.lastAdded > 0 || fresh.lastUpdated > 0) {
+          if (ctx.active()) void ctx.reload();
+          else document.dispatchEvent(new Event('envdock:reload'));
+        }
+      } catch (error) {
+        renderStatus({ ...status, lastError: error?.message || '同步未完成。' });
+      } finally {
+        syncNowBtn.disabled = false;
+        syncNowLabel.textContent = '立即同步一次';
       }
-      if (!patch.favoriteSyncChromeBookmarks && !patch.favoriteSyncChromeInfinity) {
-        throw new Error('请至少勾选一种同步内容（书签或 Infinity）。');
-      }
-      await ctx.call('settings.save', { patch });
-      const fresh = await ctx.call('favorite.syncNow');
-      status = fresh;
-      renderStatus(fresh);
-      ctx.notify(formatFavoriteSyncToast(fresh));
-      if (fresh.lastAdded > 0 || fresh.lastUpdated > 0) {
-        if (ctx.active()) void ctx.reload();
-        else document.dispatchEvent(new Event('envdock:reload'));
-      }
-    } catch (error) {
-      renderStatus({ ...status, lastError: error?.message || '同步未完成。' });
-    } finally {
-      syncNowBtn.disabled = false;
-      syncNowBtn.textContent = prevText;
-    }
-  });
+    },
+  }, iconGlyph('refresh', 13), syncNowLabel);
 
   const dedupBtn = button('清理重复收藏', async () => {
     dedupBtn.disabled = true;
@@ -844,11 +854,11 @@ async function favoriteSyncDialog(ctx) {
     } finally {
       resetIgnoredBtn.disabled = !status.ignoredCount;
     }
-  });
+  }, 'subtle-action-btn');
 
   const statusBody = h('div', { className: 'sync-status-body' });
   const statusActions = h('div', { className: 'sync-status-actions' }, syncNowBtn, dedupBtn, resetIgnoredBtn);
-  const statusBox = h('div', { className: 'sync-status-card' }, statusBody, statusActions);
+  const statusBox = h('section', { className: 'sync-status-card' }, statusBody, statusActions);
 
   const renderStatus = (st) => {
     const triggerText = formatSyncTriggerLabel(st.lastTrigger);
@@ -856,7 +866,7 @@ async function favoriteSyncDialog(ctx) {
       ? `上次同步：${formatSyncTime(st.lastSyncAt)}${triggerText ? ` · ${triggerText}` : ''}`
       : '尚未执行过自动同步。';
     let badgeText = '未开启';
-    let badgeClass = 'tag';
+    let badgeClass = 'import-card-badge';
     if (st.enabled) {
       badgeClass = 'audit-badge audit-badge-ok';
       if (st.mode === 'interval') {
@@ -867,20 +877,21 @@ async function favoriteSyncDialog(ctx) {
         badgeText = '实时监听已开启';
       }
     }
+    statusBox.classList.toggle('is-active', Boolean(st.enabled));
     const statChips = [];
     if (st.lastSyncAt) {
-      statChips.push(h('span', { className: 'sync-stat-chip' }, `扫描 ${st.lastTotal}`));
-      statChips.push(h('span', { className: st.lastAdded > 0 ? 'sync-stat-chip is-accent' : 'sync-stat-chip' }, `新增 ${st.lastAdded}`));
+      statChips.push(h('span', { className: 'sync-stat-chip mono' }, `扫描 ${st.lastTotal}`));
+      statChips.push(h('span', { className: st.lastAdded > 0 ? 'sync-stat-chip is-ready mono' : 'sync-stat-chip mono' }, `新增 ${st.lastAdded}`));
       if (st.lastUpdated > 0) {
-        statChips.push(h('span', { className: 'sync-stat-chip is-accent' }, `更新 ${st.lastUpdated}`));
+        statChips.push(h('span', { className: 'sync-stat-chip is-accent mono' }, `更新 ${st.lastUpdated}`));
       }
-      statChips.push(h('span', { className: 'sync-stat-chip' }, `跳过 ${st.lastSkipped}`));
+      statChips.push(h('span', { className: 'sync-stat-chip mono' }, `跳过 ${st.lastSkipped}`));
     }
     if (st.ignoredCount > 0) {
-      statChips.push(h('span', { className: 'sync-stat-chip' }, `忽略 ${st.ignoredCount}`));
+      statChips.push(h('span', { className: 'sync-stat-chip mono' }, `忽略 ${st.ignoredCount}`));
     }
     if (st.duplicateCount > 0) {
-      statChips.push(h('span', { className: 'sync-stat-chip is-warn' }, `重复 ${st.duplicateCount}`));
+      statChips.push(h('span', { className: 'sync-stat-chip is-warn mono' }, `重复 ${st.duplicateCount}`));
     }
     dedupBtn.hidden = !(st.duplicateCount > 0);
     dedupBtn.disabled = !(st.duplicateCount > 0);
@@ -890,11 +901,14 @@ async function favoriteSyncDialog(ctx) {
     resetIgnoredBtn.disabled = !(st.ignoredCount > 0);
 
     statusBody.replaceChildren(...[
-      h('div', { className: 'secret-card-head' },
-        h('strong', {}, '同步状态'),
+      h('header', { className: 'dialog-section-head has-icon' },
+        h('span', { className: 'dialog-section-icon', 'data-tone': st.enabled ? 'ready' : 'accent', 'aria-hidden': 'true' }, iconGlyph('activity', 15)),
+        h('div', { className: 'dialog-section-copy' },
+          h('h3', {}, '同步状态'),
+          h('p', { className: 'dialog-section-desc mono' }, timeLine),
+        ),
         h('span', { className: badgeClass }, badgeText),
       ),
-      h('p', { className: 'muted sync-status-time' }, timeLine),
       statChips.length > 0 && h('div', { className: 'sync-stat-row' }, ...statChips),
       st.lastError && h('p', { className: 'feedback', 'data-state': 'error', role: 'alert' }, `上次同步异常：${st.lastError}`),
     ].filter(Boolean));
@@ -908,11 +922,11 @@ async function favoriteSyncDialog(ctx) {
     size: 'wide',
     fields: h('div', { className: 'dialog-sections' },
       enabledRow,
-      formSection('同步来源', '支持多选，自动发现本机已安装浏览器',
+      formSection({ title: '同步来源', subtitle: '支持多选，自动发现本机已安装浏览器', icon: 'globe', tone: 'blue' },
         browserGrid,
         syncTypeBlock,
       ),
-      formSection('同步方式', '仅单向读取浏览器数据，不改写原始书签',
+      formSection({ title: '同步方式', subtitle: '仅单向读取浏览器数据，不改写原始书签', icon: 'zap', tone: 'violet' },
         modeField,
         intervalField,
       ),
@@ -2062,17 +2076,31 @@ async function backupView(ctx) {
       label,
       size: 'compact',
       fields: h('div', { className: 'dialog-sections' },
+        formSection({
+          title: exporting ? '加密密码' : '解锁凭据',
+          subtitle: exporting ? '使用密码加密保护离线备份文件' : '使用导出该备份文件时设置的密码',
+          icon: 'key',
+          tone: 'violet',
+        },
         passwordField('password', exporting ? '备份密码' : '解锁密码', {
           required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
           placeholder: exporting ? '至少 8 个字符' : '输入备份解锁密码',
-          help: exporting ? '至少 8 个字符，用于加密保护备份文件。' : '使用导出该备份文件时设置的密码。',
+          help: exporting ? '至少 8 个字符，请妥善保管，遗忘后无法找回。' : '',
         }),
         exporting && passwordField('confirmPassword', '确认密码', {
           required: true, minLength: 8, maxLength: 4096, autocomplete: 'new-password', full: true,
           placeholder: '再次输入备份密码',
           help: '避免输错密码导致后续无法解锁恢复。',
         }),
-        !exporting && radioCardGroup('mode', '遇到重复记录时', {
+        ),
+        !exporting && formSection({
+          title: '冲突处理策略',
+          subtitle: '遇到相同 ID 记录时的恢复方式',
+          icon: 'shield',
+          tone: 'blue',
+        },
+        radioCardGroup('mode', '', {
+          ariaLabel: '遇到重复记录时',
           value: 'skip',
           choices: [
             ['skip', '跳过已存在（推荐）', '保留本机已有项，仅导入备份中的新记录'],
@@ -2080,8 +2108,12 @@ async function backupView(ctx) {
             ['strict', '遇冲突中止', '任一记录 ID 重复则整批中止，不写入本机'],
           ],
         }),
-        !exporting && h('p', { className: 'muted' }, h('strong', {}, '只导入来源可信的备份。'),
-          '导入前会校验完整备份文件；如发生校验或写入错误，整批事务自动回滚。'),
+        ),
+        !exporting && h('div', { className: 'dialog-callout' },
+          h('span', { className: 'dialog-callout-icon', 'aria-hidden': 'true' }, iconGlyph('shield', 15)),
+          h('p', { className: 'muted' }, h('strong', {}, '只导入来源可信的备份。'),
+            '导入前会校验完整备份文件；如发生校验或写入错误，整批事务自动回滚。'),
+        ),
       ),
       onSubmit: (form) => ctx.task(async () => {
         const password = valueOf(form, 'password');

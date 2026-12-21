@@ -111,6 +111,7 @@ func createQuickSearchWindow(services *Services, quitting *bool, icon []byte) er
 	}
 	// 保持 Acrylic 磨砂激活外观，避免失去系统焦点或渲染切换时退化为实色块。
 	win.SetActiveAppearance(true)
+	winsys.KeepBackdropActive(win.NativeHandle())
 	if len(icon) > 0 {
 		_ = win.SetIcon(icon)
 	}

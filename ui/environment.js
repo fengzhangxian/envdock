@@ -57,12 +57,12 @@ function saveMiddleware(ctx, item, candidate = false) {
   mode.addEventListener('change', syncMode);
   syncMode();
   const fields = h('div', { className: 'dialog-sections' },
-    formSection('基础信息', '用于卡片识别与快速检索', formGrid(
+    formSection({ title: '基础信息', subtitle: '用于卡片识别与快速检索', icon: 'server', tone: 'blue' }, formGrid(
       field('name', '实例名称', { value: item?.name, required: true, full: true, placeholder: '例如 本地 Redis 7' }),
       field('kind', '中间件类型', { value: item?.kind, required: true, placeholder: '例如 Redis' }),
       field('version', '版本', { value: item?.version, placeholder: '可选，例如 8.10' }),
     )),
-    formSection('运行配置', `支持托管 ${serviceModeLabel()}或独立本地进程`, formGrid(mode, service, executable, workDir, args)),
+    formSection({ title: '运行配置', subtitle: `支持托管 ${serviceModeLabel()}或独立本地进程`, icon: 'terminal', tone: 'violet' }, formGrid(mode, service, executable, workDir, args)),
   );
   ctx.prompt({
     title: item?.id && !candidate ? '编辑中间件' : '登记中间件',
@@ -86,7 +86,7 @@ function saveMiddleware(ctx, item, candidate = false) {
 
 function saveScene(ctx, items, initialIds = [], item) {
   const selected = new Set(item?.ids || initialIds);
-  const countBadge = h('small', { className: 'tag' });
+  const countBadge = h('span', { className: 'import-card-badge is-accent' });
   const choices = items.map(({ id, name }) => {
     const node = check('ids', name, selected.has(id), id);
     const input = node.querySelector('input');
@@ -107,9 +107,10 @@ function saveScene(ctx, items, initialIds = [], item) {
     // 表单内的 Enter 会隐式提交；这里只用于过滤。
     onKeyDown: (event) => { if (event.key === 'Enter') event.preventDefault(); } });
   const fields = h('div', { className: 'dialog-sections' },
-    field('name', '场景名称', { required: true, value: item?.name, full: true, placeholder: '例如 本地研发基础栈' }),
-    formSection('', '',
-      h('header', { className: 'dialog-section-head' }, h('h3', {}, '包含的中间件'), countBadge),
+    formSection({ title: '场景信息', subtitle: '用于工作台卡片展示与快捷搜索', icon: 'layers', tone: 'blue' },
+      field('name', '场景名称', { required: true, value: item?.name, full: true, placeholder: '例如 本地研发基础栈' }),
+    ),
+    formSection({ title: '包含的中间件', subtitle: '勾选需要一起启动或停止的实例', icon: 'server', tone: 'violet', badge: countBadge },
       filter,
       list,
     ),
@@ -611,6 +612,10 @@ async function middlewareView(ctx) {
 
 function configFieldsEditor(item) {
   const rows = h('div', { className: 'kv-rows' });
+  const emptyHint = h('p', { className: 'kv-empty muted' }, '暂无自定义字段，可点击右上角按需添加端口、库名、AppKey 等键值。');
+  const syncEmpty = () => {
+    emptyHint.hidden = rows.children.length > 0;
+  };
   const add = (value = {}) => {
     const name = h('input', { value: value.name || '', placeholder: '字段名，如 appKey', 'aria-label': '自定义字段名', maxLength: 100, autocomplete: 'off' });
     const secret = h('input', { type: 'checkbox', checked: Boolean(value.secret) });
@@ -619,16 +624,19 @@ function configFieldsEditor(item) {
     secret.addEventListener('change', () => { content.type = secret.checked ? 'password' : 'text'; });
     const row = h('div', { className: 'kv-row' }, name, content,
       h('label', { className: 'check' }, secret, '敏感'),
-      iconButton('trash', '删除字段', () => row.remove()));
+      iconButton('trash', '删除字段', () => { row.remove(); syncEmpty(); }));
     rows.append(row);
+    syncEmpty();
   };
   for (const value of item?.fields || []) add(value);
+  syncEmpty();
   const editor = h('div', { className: 'kv-editor full' },
     h('div', { className: 'kv-head' },
       h('div', { className: 'kv-title' }, h('span', {}, '自定义字段'),
-        h('small', { className: 'muted' }, '用于端口、库名、AppKey 等；敏感值加密保存。')),
-      button('添加字段', () => add())),
-    h('small', { className: 'muted' }, '删除行、改名或取消敏感会删除已保存的值'), rows);
+        h('small', { className: 'muted' }, '敏感值加密保存；删除行、改名或取消敏感会清除已存值')),
+      button('添加字段', () => add(), 'import-quick-btn')),
+    emptyHint,
+    rows);
   const collect = () => [...rows.querySelectorAll('.kv-row')].map((row) => {
     const [name, content, secret] = row.querySelectorAll('input');
     return { name: name.value.trim(), value: content.value, secret: secret.checked };
@@ -643,13 +651,13 @@ function editConfig(ctx, item, items = []) {
   const typeOptions = suggestions(items.map((entry) => entry.type), builtinTypes);
   const environmentOptions = suggestions(items.map((entry) => entry.environment), builtinEnvironments);
   const fields = h('div', { className: 'dialog-sections' },
-    formSection('基础连接', '名称、地址与环境分类', formGrid(
+    formSection({ title: '基础连接', subtitle: '名称、地址与环境分类', icon: 'globe', tone: 'blue' }, formGrid(
       field('name', '名称', { required: true, full: true, value: item?.name, placeholder: '例如 测试环境 MySQL 或 管理后台' }),
       field('address', '地址', { value: item?.address, required: true, full: true, mono: true, placeholder: '例如 127.0.0.1:6379 或 https://example.com' }),
       comboField('type', '类型', { required: true, value: item?.type, options: typeOptions, presets: configTypePresets, placeholder: '选择或输入类型（web 表示网页）' }),
       comboField('environment', '环境', { required: true, value: item?.environment, options: environmentOptions, presets: builtinEnvironments, placeholder: '选择或输入环境' }),
     )),
-    formSection('认证与安全', '密码与敏感字段不在列表中明文展示', formGrid(
+    formSection({ title: '认证与安全', subtitle: '密码与敏感字段不在列表中明文展示', icon: 'shield', tone: 'violet' }, formGrid(
       field('username', '用户名', { value: item?.username, autocomplete: 'off', placeholder: '可选' }),
       passwordField('password', '秘密', {
         placeholder: item?.hasSecret ? '留空保留原秘密' : '可选，加密保存',
@@ -658,7 +666,7 @@ function editConfig(ctx, item, items = []) {
       item?.hasSecret && h('div', { className: 'full' }, check('clearSecret', '清除已保存的密码')),
       toggleRow('aiBlocked', '禁止 AI 读取此配置', '开启后 MCP 工具无法读取此条目的地址与凭据。', item?.aiBlocked),
     )),
-    formSection('备注与扩展字段', '补充说明以及端口、库名、AppKey 等键值',
+    formSection({ title: '备注与扩展字段', subtitle: '补充说明以及端口、库名、AppKey 等键值', icon: 'layers', tone: 'cyan' },
       field('note', '备注', { multiline: true, compact: true, full: true, value: item?.note, placeholder: '可选说明，支持关键词搜索' }),
       custom.editor,
     ),
@@ -725,13 +733,17 @@ async function configView(ctx) {
     subtitle: `将同步更新已选 ${ids.length} 项配置的环境归属。`,
     label: '应用',
     size: 'compact',
-    fields: comboField('environment', '目标环境', {
-      required: true,
-      full: true,
-      options: suggestions(items.map((item) => item.environment), builtinEnvironments),
-      presets: builtinEnvironments,
-      placeholder: '选择或输入目标环境',
-    }),
+    fields: h('div', { className: 'dialog-sections' },
+      formSection({ title: '目标环境', subtitle: '可直接选择常用环境或输入自定义名称', icon: 'folder', tone: 'blue' },
+        comboField('environment', '环境名称', {
+          required: true,
+          full: true,
+          options: suggestions(items.map((item) => item.environment), builtinEnvironments),
+          presets: builtinEnvironments,
+          placeholder: '选择或输入目标环境',
+        }),
+      ),
+    ),
     onSubmit: (form) => ctx.task(async () => {
       await ctx.call('config.batch', { ids, environment: requiredText(form, 'environment', '目标环境') });
       selection.clear();
@@ -1213,8 +1225,15 @@ function editEnv(ctx, scope, item) {
   valueField.hidden = defaultList;
 
   const fields = h('div', { className: 'dialog-sections' },
+    formSection({
+      title: '变量标识',
+      subtitle: scope === 'system' ? '作用于系统级环境变量' : '作用于当前用户环境变量',
+      icon: 'terminal',
+      tone: 'blue',
+    },
     field('name', '变量名', { required: true, readOnly: Boolean(item), value: item?.name, mono: true, full: true, placeholder: '例如 JAVA_HOME 或 PATH' }),
-    formSection('变量内容', '路径类变量支持按行增删、调序和一键去重',
+    ),
+    formSection({ title: '变量内容', subtitle: '路径类变量支持按行增删、调序和一键去重', icon: 'layers', tone: 'violet' },
       modeSwitch,
       listEditor.node,
       valueField,

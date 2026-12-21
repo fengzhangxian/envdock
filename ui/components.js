@@ -212,13 +212,40 @@ export function passwordField(name, label, options = {}) {
     help && h('small', { id: helpId }, help));
 }
 
-export function formSection(title, subtitle, ...children) {
-  return h('section', { className: 'dialog-section' },
-    (title || subtitle) && h('header', { className: 'dialog-section-head' },
-      title && h('h3', {}, title),
-      subtitle && h('small', { className: 'muted' }, subtitle),
-    ),
-    ...children,
+export function formSection(titleOrConfig, subtitleOrChild, ...children) {
+  let title = '';
+  let subtitle = '';
+  let icon = '';
+  let tone = 'accent';
+  let badge = null;
+  let body = children;
+  if (titleOrConfig && typeof titleOrConfig === 'object' && !(titleOrConfig instanceof Node)) {
+    ({ title = '', subtitle = '', icon = '', tone = 'accent', badge = null } = titleOrConfig);
+    body = [subtitleOrChild, ...children];
+  } else {
+    title = titleOrConfig || '';
+    subtitle = subtitleOrChild || '';
+  }
+  const hasHeader = Boolean(title || subtitle || icon || badge);
+  const head = hasHeader
+    ? (icon
+      ? h('header', { className: 'dialog-section-head has-icon' },
+        h('span', { className: 'dialog-section-icon', 'data-tone': tone, 'aria-hidden': 'true' }, iconGlyph(icon, 15)),
+        h('div', { className: 'dialog-section-copy' },
+          title && h('h3', {}, title),
+          subtitle && h('p', { className: 'dialog-section-desc' }, subtitle),
+        ),
+        badge,
+      )
+      : h('header', { className: 'dialog-section-head' },
+        title && h('h3', {}, title),
+        subtitle && h('small', { className: 'muted' }, subtitle),
+        badge,
+      ))
+    : null;
+  return h('section', { className: 'dialog-section', ...(icon ? { 'data-tone': tone } : {}) },
+    head,
+    ...body,
   );
 }
 
@@ -314,21 +341,33 @@ export function comboField(name, label, { value, options = [], presets = [], hel
 }
 
 export function secretFieldCard(label, value, onCopy) {
-  const copyBtn = button('复制', async () => {
-    const ok = await onCopy();
-    if (ok === false) return;
-    const orig = copyBtn.textContent;
-    copyBtn.textContent = '✓ 已复制';
-    copyBtn.classList.add('copied');
-    setTimeout(() => {
-      if (!copyBtn.isConnected) return;
-      copyBtn.textContent = orig;
-      copyBtn.classList.remove('copied');
-    }, 1400);
-  }, 'secret-copy-btn');
+  const copyLabel = h('span', {}, '复制');
+  const copyIcon = iconGlyph('copy', 13);
+  const copyBtn = h('button', {
+    type: 'button',
+    className: 'secret-copy-btn',
+    'aria-label': `复制 ${label}`,
+    onClick: async () => {
+      const ok = await onCopy();
+      if (ok === false) return;
+      copyBtn.replaceChildren(iconGlyph('check', 13), h('span', {}, '已复制'));
+      copyBtn.classList.add('copied');
+      setTimeout(() => {
+        if (!copyBtn.isConnected) return;
+        copyBtn.replaceChildren(copyIcon, copyLabel);
+        copyBtn.classList.remove('copied');
+      }, 1400);
+    },
+  }, copyIcon, copyLabel);
   return h('div', { className: 'secret-card' },
-    h('div', { className: 'secret-card-head' }, h('small', { className: 'muted' }, label), copyBtn),
-    h('code', { className: 'credential-value' }, value),
+    h('div', { className: 'secret-card-head' },
+      h('span', { className: 'secret-card-title' },
+        h('span', { className: 'secret-card-icon', 'aria-hidden': 'true' }, iconGlyph('key', 13)),
+        h('strong', {}, label),
+      ),
+      copyBtn,
+    ),
+    h('code', { className: 'credential-value secret-card-value' }, value),
   );
 }
 
